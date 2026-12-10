@@ -11,6 +11,9 @@ from app.models.cash import (
     SalePayment,
     SaleStatus,
 )
+from app.models.finance import Expense, Payable, PayableStatus, Supplier
+from app.models.fiscal import FiscalDocStatus, FiscalDocument
+from app.models.nfe import ImportedNFe, ProductSupplierMapping
 from app.models.product import (
     Batch,
     BatchStatus,
@@ -41,4 +44,12 @@ __all__ = [
     "SalePayment",
     "CashMovement",
     "CashMovementType",
+    "Supplier",
+    "Expense",
+    "Payable",
+    "PayableStatus",
+    "ImportedNFe",
+    "ProductSupplierMapping",
+    "FiscalDocument",
+    "FiscalDocStatus",
 ]

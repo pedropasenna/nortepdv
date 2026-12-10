@@ -1,0 +1,47 @@
+"""Schemas Pydantic do Módulo Fiscal (Seção 8)."""
+
+from __future__ import annotations
+
+from datetime import datetime
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class FiscalEmitRequest(BaseModel):
+    sale_id: int
+    cpf_cnpj: str | None = Field(default=None, max_length=20)
+    modelo: str = Field(default="65", description="'65'/nfce ou '55'/nfe")
+
+
+class FiscalCancelRequest(BaseModel):
+    fiscal_id: int | None = None
+    ref: str | None = None
+    justificativa: str = Field(..., min_length=15, max_length=255)
+
+
+class FiscalInutilizarRequest(BaseModel):
+    modelo: str = Field(default="65")
+    serie: int = Field(default=1, ge=1)
+    numero_inicial: int = Field(..., ge=1)
+    numero_final: int = Field(..., ge=1)
+    justificativa: str = Field(..., min_length=15, max_length=255)
+
+
+class FiscalDocumentOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    sale_id: int | None
+    ref: str
+    modelo: str
+    numero: int
+    serie: int
+    chave_acesso: str | None
+    cpf_cnpj: str | None
+    status: str
+    modo: str
+    protocolo: str | None
+    xml_path: str | None
+    danfe_path: str | None
+    justificativa_cancelamento: str | None
+    criado_em: datetime

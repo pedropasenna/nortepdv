@@ -1,0 +1,73 @@
+"""Aplicação FastAPI principal do PDV Próprio (Offline-First)."""
+
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+
+from app.auth import seed_default_users
+from app.config import STATIC_DIR, ensure_directories
+from app.database import SessionLocal, init_db
+from app.routes import audit, auth, cash, expiry, finance, fiscal, nfe, product, tax, traceability
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    ensure_directories()
+    init_db()
+    db = SessionLocal()
+    try:
+        seed_default_users(db)
+    finally:
+        db.close()
+    yield
+
+
+app = FastAPI(
+    title="PDV Próprio (Offline-First)",
+    description="Sistema completo de Frente de Caixa, Estoque FEFO, Validade, Financeiro/DRE, NF-e XML, Impostos, Fiscal Focus NFe e Auditoria.",
+    version="1.0.0",
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.get("/health", tags=["Sistema"])
+def health():
+    return {"status": "ok"}
+
+
+# Registro das rotas de todas as seções
+app.include_router(auth.router)
+app.include_router(cash.router)
+app.include_router(product.router)
+app.include_router(expiry.router)
+app.include_router(finance.router)
+app.include_router(nfe.router)
+app.include_router(tax.router)
+app.include_router(fiscal.router)
+app.include_router(audit.router)
+app.include_router(traceability.router)
+
+# Frontend HTML/CSS/JS puro servido em / e /static
+STATIC_DIR.mkdir(parents=True, exist_ok=True)
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+@app.get("/", include_in_schema=False)
+def serve_index():
+    index_file = STATIC_DIR / "index.html"
+    if index_file.exists():
+        return FileResponse(str(index_file))
+    return {"message": "PDV Próprio API ativa. Consulte /docs ou /health."}
