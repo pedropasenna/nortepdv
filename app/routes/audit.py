@@ -36,10 +36,10 @@ def post_backup(
     current_user: User = Depends(get_current_user),
 ):
     # Resolve o caminho real do SQLite atualmente conectado na sessão (suporta testes com DB temporário)
-    bind_url = str(db.get_bind().url)
+    bind_url = db.get_bind().url
     db_file = None
-    if bind_url.startswith("sqlite:///") and not bind_url.endswith(":memory:"):
-        db_file = bind_url.replace("sqlite:///", "", 1)
+    if bind_url.drivername.startswith("sqlite") and bind_url.database and bind_url.database != ":memory:":
+        db_file = bind_url.database
 
     result = create_sqlite_backup(db_path=db_file)
     log_audit(
