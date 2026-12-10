@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Dados locais e arquivos gerados em runtime
+data/*.db
+data/*.db-shm
+data/*.db-wal
+data/xml/*.xml
+data/danfe/*.pdf
+data/backups/*.db
+
+# Ambiente / IDE
+.env
+.env.local
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
