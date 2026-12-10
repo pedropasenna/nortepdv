@@ -48,6 +48,7 @@ class Sale(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True, index=True)
     sessao_id: Mapped[int] = mapped_column(Integer, ForeignKey("cash_sessions.id"), nullable=False, index=True)
+    customer_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("customers.id"), nullable=True, index=True)
     data: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=datetime.now, index=True)
     subtotal: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     desconto_geral_pct: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
@@ -66,6 +67,7 @@ class SaleItem(Base):
     id: Mapped[int] = mapped_column(primary_key=True, index=True)
     sale_id: Mapped[int] = mapped_column(Integer, ForeignKey("sales.id"), nullable=False, index=True)
     produto_id: Mapped[int] = mapped_column(Integer, ForeignKey("products.id"), nullable=False, index=True)
+    descricao_avulsa: Mapped[str | None] = mapped_column(String(200), nullable=True)
     batch_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("batches.id"), nullable=True)
     quantidade: Mapped[float] = mapped_column(Float, nullable=False)
     preco_unitario: Mapped[float] = mapped_column(Float, nullable=False)

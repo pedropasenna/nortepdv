@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
@@ -19,16 +19,32 @@ from app.schemas.fiscal import (
     FiscalInutilizarRequest,
 )
 from app.services.fiscal_service import FiscalService
+from app.services.settings_service import detect_pending_inutilizacao
 
 router = APIRouter(prefix="/fiscal", tags=["Fiscal (NFC-e / NF-e)"])
 
 
 @router.get("/documentos", response_model=list[FiscalDocumentOut])
 def list_fiscal_docs(
+    status_filtro: str | None = Query(default=None, alias="status"),
+    modelo: str | None = Query(default=None),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    return db.query(FiscalDocument).order_by(FiscalDocument.id.desc()).all()
+    query = db.query(FiscalDocument)
+    if status_filtro:
+        query = query.filter(FiscalDocument.status == status_filtro.upper())
+    if modelo:
+        query = query.filter(FiscalDocument.modelo == modelo)
+    return query.order_by(FiscalDocument.id.desc()).all()
+
+
+@router.get("/pendentes-inutilizacao")
+def get_pendentes_inutilizacao(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    return detect_pending_inutilizacao(db)
 
 
 @router.post("/emitir", response_model=FiscalDocumentOut, status_code=status.HTTP_201_CREATED)

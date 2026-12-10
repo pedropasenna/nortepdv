@@ -1,0 +1,261 @@
+"""Testes automatizados das melhorias v2 do NortePDV:
+Painel com gráficos, Clientes/Fiado, Produto Diverso, Mais Vendidos,
+Configurações da Loja/Saúde Fiscal, Grupos Fiscais, Contador (ZIP/Inventário/Livro Caixa com saldo anterior),
+NF-e Preview (IPI+frete-desc) + Planilha CSV, Validade financeira + ajuste de promoção, Estoque KPIs e PWA.
+"""
+
+from __future__ import annotations
+
+import io
+import zipfile
+from datetime import date, timedelta
+
+from tests.conftest import login_headers
+
+
+def test_store_settings_fiscal_health_and_groups(test_env):
+    client = test_env["client"]
+    gerente = login_headers(client, "gerente", "gerente123")
+
+    # Leitura pública de configurações (usada na tela de login)
+    r_pub = client.get("/configuracoes/loja")
+    assert r_pub.status_code == 200
+    assert r_pub.json()["regime_tributario"] == "SIMPLES"
+
+    # Atualização de configurações da loja e fiscal
+    r_upd = client.put(
+        "/configuracoes/loja",
+        headers=gerente,
+        json={
+            "nome_fantasia": "Supermercado Norte Teste",
+            "margem_padrao_pct": 40.0,
+            "dias_aviso_validade": 20,
+            "juros_fiado_mensal_pct": 3.0,
+            "emitir_nfce_ao_cobrar": True,
+        },
+    )
+    assert r_upd.status_code == 200, r_upd.text
+    assert r_upd.json()["nome_fantasia"] == "Supermercado Norte Teste"
+    assert r_upd.json()["margem_padrao_pct"] == 40.0
+    assert r_upd.json()["emitir_nfce_ao_cobrar"] is True
+
+    # Checklist de saúde fiscal e teste SEFAZ
+    r_health = client.get("/configuracoes/saude-fiscal", headers=gerente)
+    assert r_health.status_code == 200
+    assert len(r_health.json()["itens"]) >= 5
+    r_sefaz = client.post("/configuracoes/testar-sefaz", headers=gerente)
+    assert r_sefaz.status_code == 200
+    assert r_sefaz.json()["ok"] is True
+
+    # Grupos fiscais + presets por ramo + vínculo em massa
+    r_grps = client.get("/tributacao/grupos", headers=gerente)
+    assert r_grps.status_code == 200
+    assert r_grps.json()["total_grupos"] >= 4
+
+    r_preset = client.post("/tributacao/grupos/modelos-ramo", headers=gerente, json={"ramo": "PADARIA"})
+    assert r_preset.status_code == 200
+    assert r_preset.json()["criados"] >= 1
+
+    # Cadastra produto sem grupo e aplica em massa
+    p = client.post(
+        "/produtos",
+        headers=gerente,
+        json={"nome": "Refrigerante Cola 2L", "custo_atual": 5.0, "preco_venda": 8.5, "estoque_atual": 10},
+    ).json()
+    bebida_grp = next(g for g in r_grps.json()["grupos"] if g["monofasico"])
+    r_bulk = client.post(
+        "/tributacao/grupos/aplicar-em-massa",
+        headers=gerente,
+        json={"fiscal_group_id": bebida_grp["id"], "somente_sem_grupo": True},
+    )
+    assert r_bulk.status_code == 200
+    assert r_bulk.json()["produtos_atualizados"] == 1
+    assert client.get(f"/produtos/{p['id']}", headers=gerente).json()["fiscal_group_id"] == bebida_grp["id"]
+
+
+def test_fiado_diverso_bestsellers_dashboard_and_livro_caixa_saldo_anterior(test_env):
+    client = test_env["client"]
+    gerente = login_headers(client, "gerente", "gerente123")
+
+    # 1. Cadastra cliente e produto
+    cust = client.post(
+        "/clientes",
+        headers=gerente,
+        json={"nome": "Maria Silva", "cpf_cnpj": "123.456.789-00", "telefone": "(11) 99999-0000", "limite_credito": 300.0},
+    ).json()
+    prod = client.post(
+        "/produtos",
+        headers=gerente,
+        json={"nome": "Cafe Torrado 500g", "ean": "7891112223334", "custo_atual": 12.0, "preco_venda": 20.0, "estoque_atual": 15, "estoque_minimo": 5},
+    ).json()
+
+    # 2. Abre caixa e faz venda com item normal + Produto Diverso (avulso) + pagamento dividido (PIX + FIADO)
+    client.post("/caixa/abrir", headers=gerente, json={"valor_inicial": 50.0})
+    sale_r = client.post(
+        "/venda",
+        headers=gerente,
+        json={
+            "customer_id": cust["id"],
+            "itens": [
+                {"produto_id": prod["id"], "quantidade": 2},
+                {"produto_id": None, "descricao_avulsa": "Saco de Gelo 5kg", "quantidade": 1, "preco_unitario": 10.0},
+            ],
+            "pagamentos": [
+                {"forma": "PIX", "valor": 20.0},
+                {"forma": "FIADO", "valor": 30.0},
+            ],
+        },
+    )
+    assert sale_r.status_code == 201, sale_r.text
+    sale = sale_r.json()
+    assert sale["total"] == 50.0
+    assert sale["customer_id"] == cust["id"]
+    assert any(it["produto_nome"] == "Saco de Gelo 5kg" for it in sale["itens"])
+
+    # Verifica que __DIVERSO__ não vaza na listagem normal de produtos
+    prods_list = client.get("/produtos", headers=gerente).json()
+    assert all(p["codigo_interno"] != "__DIVERSO__" for p in prods_list)
+
+    # Mais vendidos inclui o Café
+    best = client.get("/caixa/mais-vendidos", headers=gerente).json()
+    assert any(b["id"] == prod["id"] for b in best)
+
+    # 3. Verifica resumo de Clientes/Fiado e recebe pagamento parcial/total
+    resumo = client.get("/clientes/resumo", headers=gerente).json()
+    assert resumo["total_na_rua"] == 30.0
+    assert resumo["clientes_devendo"] == 1
+
+    extrato = client.get(f"/clientes/{cust['id']}/fiado", headers=gerente).json()
+    rec_id = extrato["fiados"][0]["id"]
+    rec_pay = client.post(
+        f"/clientes/fiado/{rec_id}/receber",
+        headers=gerente,
+        json={"valor": 30.0, "forma_pagamento": "DINHEIRO", "cobrar_juros": True},
+    )
+    assert rec_pay.status_code == 200, rec_pay.text
+    assert rec_pay.json()["status_fiado"] == "PAGO"
+
+    # 4. Livro Caixa: hoje deve conter VENDA (R$ 20 PIX) + RECEBIMENTO_FIADO (R$ 30); amanhã deve transportar saldo_anterior = 50.0
+    hoje = date.today()
+    lc_today = client.get(
+        f"/financeiro/livro-caixa?data_inicio={hoje.isoformat()}&data_fim={hoje.isoformat()}",
+        headers=gerente,
+    ).json()
+    assert lc_today["saldo_anterior"] == 0.0
+    assert lc_today["total_entradas"] == 50.0
+    assert any(l["origem"] == "RECEBIMENTO_FIADO" for l in lc_today["lancamentos"])
+
+    amanha = hoje + timedelta(days=1)
+    lc_tomorrow = client.get(
+        f"/financeiro/livro-caixa?data_inicio={amanha.isoformat()}&data_fim={amanha.isoformat()}",
+        headers=gerente,
+    ).json()
+    assert lc_tomorrow["saldo_anterior"] == 50.0
+    assert lc_tomorrow["saldo_final"] == 50.0
+
+    # 5. Painel Gerencial com gráficos e Busca Global (Ctrl+K)
+    painel = client.get("/painel?periodo=30d", headers=gerente).json()
+    assert painel["kpis"]["faturado"] == 50.0
+    assert painel["kpis"]["vendas"] == 1
+    assert len(painel["faturamento_por_dia"]) == 30
+    assert len(painel["movimento_por_hora"]) == 17
+
+    bg = client.get("/busca-global?q=Maria", headers=gerente).json()
+    assert any(c["id"] == cust["id"] for c in bg["clientes"])
+
+
+def test_accountant_zip_inventory_nfe_preview_csv_and_expiry_financials(test_env):
+    client = test_env["client"]
+    gerente = login_headers(client, "gerente", "gerente123")
+
+    # 1. Entrada por Planilha CSV (download modelo + importação)
+    tpl = client.get("/nfe/modelo-planilha")
+    assert tpl.status_code == 200
+    assert "custo_unitario" in tpl.text
+
+    csv_data = (
+        "codigo;ean;nome;ncm;unidade;quantidade;custo_unitario;preco_venda;categoria;validade;lote\n"
+        f"SUC-01;7890009998881;Suco Uva 1L;20096900;UN;10;5.00;9.00;Bebidas;{(date.today() + timedelta(days=3)).isoformat()};L-UVA1\n"
+    )
+    r_csv = client.post("/nfe/importar-planilha", headers=gerente, json={"csv_content": csv_data})
+    assert r_csv.status_code == 201, r_csv.text
+    assert r_csv.json()["criados"] == 1
+    prod_id = r_csv.json()["itens"][0]["produto_id"]
+
+    # 2. NF-e Preview com IPI + Frete e alerta de prejuízo + Confirmação com override de preço
+    xml_nfe = """<?xml version="1.0" encoding="UTF-8"?>
+<nfeProc xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00">
+  <NFe><infNFe Id="NFe35261211222333000181550010000077771000000001" versao="4.00">
+    <ide><nNF>7777</nNF><serie>1</serie><dhEmi>2026-12-10T09:00:00-03:00</dhEmi></ide>
+    <emit><CNPJ>11222333000181</CNPJ><xNome>ATACADO NORTE LTDA</xNome></emit>
+    <det nItem="1"><prod><cProd>SUC-FORN</cProd><cEAN>7890009998881</cEAN><xProd>Suco Uva 1L</xProd><NCM>20096900</NCM><CFOP>5102</CFOP><uCom>UN</uCom><qCom>10</qCom><vUnCom>8.50</vUnCom><vProd>85.00</vProd><vFrete>10.00</vFrete></prod><imposto><IPI><IPITrib><vIPI>5.00</vIPI></IPITrib></IPI></imposto></det>
+    <total><ICMSTot><vNF>100.00</vNF></ICMSTot></total>
+  </infNFe></NFe>
+</nfeProc>"""
+
+    r_prev = client.post("/nfe/preview", headers=gerente, json={"xml_content": xml_nfe})
+    assert r_prev.status_code == 200, r_prev.text
+    prev = r_prev.json()
+    # Custo real = (85 + 10 frete + 5 IPI) / 10 = R$ 10,00 -> maior que preco_venda atual (R$ 9,00) => alerta de prejuízo!
+    assert prev["itens"][0]["custo_real_unitario"] == 10.0
+    assert prev["itens"][0]["alerta_prejuizo"] is True
+    assert prev["alertas_prejuizo"] == 1
+
+    r_conf = client.post(
+        "/nfe/confirmar",
+        headers=gerente,
+        json={"xml_content": xml_nfe, "overrides": {"SUC-FORN": {"preco_venda": 13.90}}},
+    )
+    assert r_conf.status_code == 201, r_conf.text
+    p_after = client.get(f"/produtos/{prod_id}", headers=gerente).json()
+    assert p_after["preco_venda"] == 13.90
+    assert p_after["estoque_atual"] == 20.0
+
+    # 3. Estoque KPIs (valor total a venda e a custo)
+    r_est = client.get("/produtos/resumo-estoque", headers=gerente)
+    assert r_est.status_code == 200
+    assert r_est.json()["kpis"]["valor_total_venda"] > 0
+    assert r_est.json()["kpis"]["valor_total_custo"] > 0
+
+    # 4. Validade financeira + ajuste manual de preço promocional
+    r_val = client.get("/validade/resumo?janela_dias=7", headers=gerente)
+    assert r_val.status_code == 200
+    val_data = r_val.json()
+    assert val_data["kpis"]["lotes_a_vencer"] == 1
+    assert val_data["kpis"]["dinheiro_em_risco"] == 50.0  # 10 * R$ 5,00
+    batch_id = val_data["lotes"][0]["batch_id"]
+
+    r_promo = client.post(f"/validade/lotes/{batch_id}/promocao", headers=gerente, json={"preco_promocional": 6.50})
+    assert r_promo.status_code == 200
+    assert r_promo.json()["preco_promocional"] == 6.50
+
+    # 5. Emite 1 NFC-e simulada e baixa Pacote ZIP do Contador + Livro de Inventário (JSON/PDF/CSV) + Livro Caixa PDF/CSV
+    client.post("/caixa/abrir", headers=gerente, json={"valor_inicial": 0.0})
+    sale = client.post(
+        "/venda",
+        headers=gerente,
+        json={"itens": [{"produto_id": prod_id, "quantidade": 1}], "pagamentos": [{"forma": "PIX", "valor": 6.50}]},
+    ).json()
+    client.post("/fiscal/emitir", headers=gerente, json={"sale_id": sale["id"], "modelo": "65"})
+
+    hoje = date.today()
+    r_zip = client.get(f"/contador/pacote-zip?ano={hoje.year}&mes={hoje.month}", headers=gerente)
+    assert r_zip.status_code == 200
+    assert r_zip.headers["content-type"] == "application/zip"
+    with zipfile.ZipFile(io.BytesIO(r_zip.content)) as zf:
+        names = zf.namelist()
+        assert any(n.endswith(".xml") for n in names)
+        assert any("resumo_notas" in n for n in names)
+
+    r_inv = client.get(f"/contador/inventario?data_corte={hoje.isoformat()}", headers=gerente)
+    assert r_inv.status_code == 200
+    assert r_inv.json()["produtos_com_estoque"] >= 1
+    assert client.get(f"/contador/inventario/pdf?data_corte={hoje.isoformat()}", headers=gerente).status_code == 200
+    assert client.get(f"/contador/inventario/csv?data_corte={hoje.isoformat()}", headers=gerente).status_code == 200
+    assert client.get("/contador/livro-caixa/pdf", headers=gerente).status_code == 200
+    assert client.get("/contador/livro-caixa/csv", headers=gerente).status_code == 200
+
+    # 6. Pendentes de inutilização e PWA manifest/sw
+    assert client.get("/fiscal/pendentes-inutilizacao", headers=gerente).status_code == 200
+    assert client.get("/static/manifest.json").status_code == 200
+    assert client.get("/static/sw.js").status_code == 200

@@ -35,4 +35,5 @@ class FiscalDocument(Base):
     xml_path: Mapped[str | None] = mapped_column(String(300), nullable=True)
     danfe_path: Mapped[str | None] = mapped_column(String(300), nullable=True)
     justificativa_cancelamento: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    motivo_recusa: Mapped[str | None] = mapped_column(String(255), nullable=True)
     criado_em: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=datetime.now, index=True)

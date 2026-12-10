@@ -109,6 +109,7 @@ def create_product(db: Session, data: dict[str, Any]) -> Product:
         estoque_atual=estoque_inicial,
         tipo_produto=data.get("tipo_produto", "CONSUMO_IMEDIATO"),
         status=data.get("status", "ATIVO"),
+        fiscal_group_id=data.get("fiscal_group_id"),
     )
     db.add(product)
     db.flush()

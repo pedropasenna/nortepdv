@@ -61,6 +61,9 @@ class Product(Base):
     status: Mapped[str] = mapped_column(
         String(30), nullable=False, default=ProductStatus.ATIVO.value, index=True
     )
+    fiscal_group_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("fiscal_groups.id"), nullable=True, index=True
+    )
     criado_em: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=datetime.now)
     atualizado_em: Mapped[datetime] = mapped_column(
         DateTime, nullable=False, default=datetime.now, onupdate=datetime.now

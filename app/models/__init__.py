@@ -11,6 +11,7 @@ from app.models.cash import (
     SalePayment,
     SaleStatus,
 )
+from app.models.customer import CreditPayment, CreditReceivable, Customer, ReceivableStatus
 from app.models.finance import Expense, Payable, PayableStatus, Supplier
 from app.models.fiscal import FiscalDocStatus, FiscalDocument
 from app.models.nfe import ImportedNFe, ProductSupplierMapping
@@ -23,6 +24,7 @@ from app.models.product import (
     StockMovement,
     StockMovementType,
 )
+from app.models.settings import FiscalGroup, StoreSettings
 from app.models.user import User, UserRole
 
 __all__ = [
@@ -52,4 +54,10 @@ __all__ = [
     "ProductSupplierMapping",
     "FiscalDocument",
     "FiscalDocStatus",
+    "StoreSettings",
+    "FiscalGroup",
+    "Customer",
+    "CreditReceivable",
+    "CreditPayment",
+    "ReceivableStatus",
 ]

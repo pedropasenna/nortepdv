@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from fastapi import HTTPException, status
@@ -22,6 +22,7 @@ from app.models.product import (
     StockMovementType,
 )
 from app.services.audit_service import log_audit
+from app.services.settings_service import get_or_create_store_settings
 from app.services.stock_service import sync_product_promo_price
 
 
@@ -266,4 +267,165 @@ def confirm_batch_discard(
         "valor_perda": round(qtd_descartada * custo_perda, 2),
         "movement_id": movement.id,
         "estoque_atual_produto": product.estoque_atual,
+    }
+
+
+def get_expiry_summary(
+    db: Session,
+    *,
+    janela_dias: int | None = None,
+    referencia_data: date | None = None,
+) -> dict[str, Any]:
+    """Retorna visão gerencial da validade com 4 KPIs financeiros e lotes ordenados por vencimento."""
+    hoje = referencia_data or date.today()
+    check_expiry(db, referencia_data=hoje)
+    st = get_or_create_store_settings(db)
+    janela = janela_dias if (janela_dias is not None and janela_dias > 0) else st.dias_aviso_validade
+    limite = hoje + timedelta(days=janela)
+
+    batches = (
+        db.query(Batch)
+        .join(Product, Batch.produto_id == Product.id)
+        .filter(
+            Batch.quantidade > 0,
+            Batch.status.in_([BatchStatus.ATIVO.value, BatchStatus.PROMOCAO.value, BatchStatus.DESCARTAR.value]),
+            Batch.data_validade <= limite,
+        )
+        .order_by(Batch.data_validade.asc(), Batch.id.asc())
+        .all()
+    )
+
+    ja_vencidos = 0
+    dinheiro_em_risco = 0.0
+    volta_com_promocao = 0.0
+    rows: list[dict[str, Any]] = []
+
+    for b in batches:
+        prod = b.product
+        dias_rest = (b.data_validade - hoje).days
+        custo_unit = b.custo_unitario if b.custo_unitario > 0 else prod.custo_atual
+        valor_risco = round(b.quantidade * custo_unit, 2)
+        dinheiro_em_risco = round(dinheiro_em_risco + valor_risco, 2)
+
+        vencido = dias_rest < 0
+        if vencido:
+            ja_vencidos += 1
+
+        pode_promo = (not vencido) and (prod.tipo_produto == ProductType.CONSUMO_IMEDIATO.value) and (b.status != BatchStatus.DESCARTAR.value)
+        if pode_promo:
+            if b.preco_promocional is not None:
+                preco_sugerido = round(b.preco_promocional, 2)
+            else:
+                # Sugestão progressiva: quanto mais perto do vencimento, mais perto do piso de custo
+                piso = calculate_promo_price(custo_unit, prod.fator_piso)
+                fator_prox = max(0.0, min(1.0, dias_rest / max(janela, 1)))
+                preco_sugerido = round(max(piso, piso + (prod.preco_venda - piso) * (fator_prox * 0.65)), 2)
+            volta_lote = round(b.quantidade * preco_sugerido, 2)
+            volta_com_promocao = round(volta_com_promocao + volta_lote, 2)
+            acao = "PROMOCAO"
+        else:
+            preco_sugerido = None
+            volta_lote = 0.0
+            acao = "DESCARTE"
+
+        rows.append(
+            {
+                "batch_id": b.id,
+                "produto_id": prod.id,
+                "produto_nome": prod.nome,
+                "tipo_produto": prod.tipo_produto,
+                "unidade": prod.unidade,
+                "codigo_lote": b.codigo_lote,
+                "quantidade": round(b.quantidade, 3),
+                "data_validade": b.data_validade.isoformat(),
+                "dias_restantes": dias_rest,
+                "vencido": vencido,
+                "status": b.status,
+                "custo_unitario": round(custo_unit, 2),
+                "valor_em_risco": valor_risco,
+                "preco_venda": round(prod.preco_venda, 2),
+                "preco_promocional": round(b.preco_promocional, 2) if b.preco_promocional is not None else None,
+                "preco_sugerido": preco_sugerido,
+                "volta_estimada": volta_lote,
+                "promocao_ativa": b.promocao_ativa,
+                "pode_promocao": pode_promo,
+                "acao_sugerida": acao,
+            }
+        )
+
+    return {
+        "data_referencia": hoje.isoformat(),
+        "janela_dias": janela,
+        "regra_loja_dias": st.dias_aviso_validade,
+        "kpis": {
+            "lotes_a_vencer": len(rows),
+            "ja_vencidos": ja_vencidos,
+            "dinheiro_em_risco": dinheiro_em_risco,
+            "volta_com_promocao": volta_com_promocao,
+        },
+        "lotes": rows,
+    }
+
+
+def apply_batch_promotion(
+    db: Session,
+    batch_id: int,
+    *,
+    preco_promocional: float,
+    user_id: int | None = None,
+    username: str | None = None,
+) -> dict[str, Any]:
+    """Aplica ou ajusta manualmente o preço promocional de um lote de CONSUMO_IMEDIATO antes do vencimento."""
+    batch = db.query(Batch).filter(Batch.id == batch_id).first()
+    if batch is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Lote não encontrado.")
+    product = batch.product
+    if product.tipo_produto == ProductType.PREPARO.value:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Produtos do tipo PREPARO não podem entrar em promoção de validade (regra sanitária: descarte obrigatório).",
+        )
+    if batch.data_validade < date.today() or batch.status == BatchStatus.DESCARTAR.value:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Lote vencido ou marcado para descarte não pode ser colocado em promoção.",
+        )
+    if batch.quantidade <= 0:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Lote sem saldo.")
+
+    custo_base = batch.custo_unitario if batch.custo_unitario > 0 else product.custo_atual
+    piso = calculate_promo_price(custo_base, product.fator_piso)
+    novo_preco = round(float(preco_promocional), 2)
+    if novo_preco <= 0:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Preço promocional deve ser maior que zero.")
+
+    batch.preco_promocional = novo_preco
+    batch.promocao_ativa = True
+    batch.status = BatchStatus.PROMOCAO.value
+    batch.data_inicio_promocao = batch.data_inicio_promocao or datetime.now()
+    batch.data_fim_promocao = None
+
+    sync_product_promo_price(db, product)
+    log_audit(
+        db,
+        acao="APLICAR_PROMOCAO_LOTE",
+        detalhes={
+            "batch_id": batch.id,
+            "produto_id": product.id,
+            "produto_nome": product.nome,
+            "preco_promocional": novo_preco,
+            "piso_calculado": piso,
+            "abaixo_piso": novo_preco < piso,
+        },
+        user_id=user_id,
+        username=username,
+    )
+    db.commit()
+    return {
+        "batch_id": batch.id,
+        "produto_id": product.id,
+        "preco_promocional": novo_preco,
+        "piso_sugerido": piso,
+        "abaixo_piso": novo_preco < piso,
+        "status": batch.status,
     }

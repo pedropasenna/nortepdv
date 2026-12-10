@@ -21,15 +21,39 @@ from app.models.cash import (
     SalePayment,
     SaleStatus,
 )
-from app.models.product import Product, StockMovement, StockMovementType
+from app.models.customer import CreditReceivable, Customer, ReceivableStatus
+from app.models.product import Product, ProductStatus, ProductType, StockMovement, StockMovementType
 from app.models.user import User
 from app.schemas.cash import SaleCreateRequest
 from app.services.audit_service import log_audit
+from app.services.customer_service import create_fiado_receivable
 from app.services.stock_service import (
     consume_stock_fefo,
     get_effective_price,
     restore_stock_return,
 )
+
+
+def _get_or_create_diverso_product(db: Session) -> Product:
+    """Garante registro interno para vendas rápidas de Produto Diverso (sem controle de estoque)."""
+    prod = db.query(Product).filter(Product.codigo_interno == "__DIVERSO__").first()
+    if prod is None:
+        prod = Product(
+            nome="Produto Diverso",
+            codigo_interno="__DIVERSO__",
+            custo_atual=0.0,
+            preco_venda=0.0,
+            margem=0.0,
+            categoria="Avulso",
+            unidade="UN",
+            estoque_minimo=0.0,
+            estoque_atual=0.0,
+            tipo_produto=ProductType.CONSUMO_IMEDIATO.value,
+            status=ProductStatus.ATIVO.value,
+        )
+        db.add(prod)
+        db.flush()
+    return prod
 
 
 def get_open_session(db: Session, sessao_id: int | None = None) -> CashSession:
@@ -179,10 +203,16 @@ def serialize_sale(db: Session, sale: Sale) -> dict[str, Any]:
 
     total_pago = sum(p.valor for p in sale.payments)
     troco = max(0.0, round(total_pago - sale.total, 2)) if sale.status == SaleStatus.CONCLUIDA.value else 0.0
+    customer_nome = None
+    if sale.customer_id is not None:
+        cust = db.query(Customer).filter(Customer.id == sale.customer_id).first()
+        customer_nome = cust.nome if cust else None
 
     return {
         "id": sale.id,
         "sessao_id": sale.sessao_id,
+        "customer_id": sale.customer_id,
+        "customer_nome": customer_nome,
         "data": sale.data,
         "subtotal": sale.subtotal,
         "desconto_geral_pct": sale.desconto_geral_pct,
@@ -195,7 +225,7 @@ def serialize_sale(db: Session, sale: Sale) -> dict[str, Any]:
                 "id": it.id,
                 "sale_id": it.sale_id,
                 "produto_id": it.produto_id,
-                "produto_nome": prod_map.get(it.produto_id),
+                "produto_nome": it.descricao_avulsa or prod_map.get(it.produto_id),
                 "batch_id": it.batch_id,
                 "quantidade": it.quantidade,
                 "preco_unitario": it.preco_unitario,
@@ -224,25 +254,38 @@ def create_sale(db: Session, payload: SaleCreateRequest, user: User) -> dict[str
     session = get_open_session(db, sessao_id=payload.sessao_id)
 
     # 1. Pré-valida itens e calcula subtotal
-    prepared_items: list[tuple[Product, float, float, float]] = []
+    prepared_items: list[tuple[Product, float, float, float, str | None, bool]] = []
     subtotal = 0.0
     bruto_total = 0.0
     max_item_discount_pct = 0.0
 
     for item_in in payload.itens:
-        product = db.query(Product).filter(Product.id == item_in.produto_id).first()
-        if product is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Produto ID {item_in.produto_id} não encontrado.",
-            )
-        preco_efetivo, _ = get_effective_price(product)
-        preco_unit = item_in.preco_unitario if item_in.preco_unitario is not None else preco_efetivo
+        is_avulso = item_in.produto_id is None
+        if is_avulso:
+            if not item_in.descricao_avulsa or item_in.preco_unitario is None or item_in.preco_unitario <= 0:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Para produto diverso, informe descricao_avulsa e preco_unitario > 0.",
+                )
+            product = _get_or_create_diverso_product(db)
+            preco_unit = round(float(item_in.preco_unitario), 2)
+            desc_avulsa = item_in.descricao_avulsa.strip()
+        else:
+            product = db.query(Product).filter(Product.id == item_in.produto_id).first()
+            if product is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Produto ID {item_in.produto_id} não encontrado.",
+                )
+            preco_efetivo, _ = get_effective_price(product)
+            preco_unit = item_in.preco_unitario if item_in.preco_unitario is not None else preco_efetivo
+            desc_avulsa = item_in.descricao_avulsa.strip() if item_in.descricao_avulsa else None
+
         bruto_item = round(preco_unit * item_in.quantidade, 2)
         if item_in.desconto_item > bruto_item:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Desconto do item '{product.nome}' excede o valor do item.",
+                detail=f"Desconto do item '{desc_avulsa or product.nome}' excede o valor do item.",
             )
         if bruto_item > 0 and item_in.desconto_item > 0:
             pct = (item_in.desconto_item / bruto_item) * 100.0
@@ -251,7 +294,9 @@ def create_sale(db: Session, payload: SaleCreateRequest, user: User) -> dict[str
         liquido_item = round(bruto_item - item_in.desconto_item, 2)
         bruto_total = round(bruto_total + bruto_item, 2)
         subtotal = round(subtotal + liquido_item, 2)
-        prepared_items.append((product, item_in.quantidade, preco_unit, item_in.desconto_item))
+        prepared_items.append(
+            (product, item_in.quantidade, preco_unit, item_in.desconto_item, desc_avulsa, is_avulso or product.codigo_interno == "__DIVERSO__")
+        )
 
     total = round(subtotal * (1.0 - payload.desconto_geral_pct / 100.0), 2)
     effective_total_discount_pct = (
@@ -292,9 +337,21 @@ def create_sale(db: Session, payload: SaleCreateRequest, user: User) -> dict[str
             ),
         )
 
+    total_fiado = round(sum(p.valor for p in payload.pagamentos if p.forma.upper() == "FIADO"), 2)
+    if total_fiado > 0 and payload.customer_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Para vender no FIADO, selecione um cliente cadastrado (customer_id).",
+        )
+    if payload.customer_id is not None:
+        cust = db.query(Customer).filter(Customer.id == payload.customer_id, Customer.ativo.is_(True)).first()
+        if cust is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Cliente ativo não encontrado.")
+
     # 4. Cria venda, executa baixa FEFO e persiste itens e pagamentos
     sale = Sale(
         sessao_id=session.id,
+        customer_id=payload.customer_id,
         data=datetime.now(),
         subtotal=subtotal,
         desconto_geral_pct=payload.desconto_geral_pct,
@@ -304,18 +361,22 @@ def create_sale(db: Session, payload: SaleCreateRequest, user: User) -> dict[str
     db.add(sale)
     db.flush()
 
-    for product, qty, preco_unit, desc_item in prepared_items:
-        batch_id, custo_unit, _ = consume_stock_fefo(
-            db,
-            product,
-            qty,
-            referencia=f"VENDA-{sale.id}",
-            motivo=f"Venda #{sale.id} (FEFO)",
-        )
+    for product, qty, preco_unit, desc_item, desc_avulsa, skip_stock in prepared_items:
+        if skip_stock:
+            batch_id, custo_unit = None, 0.0
+        else:
+            batch_id, custo_unit, _ = consume_stock_fefo(
+                db,
+                product,
+                qty,
+                referencia=f"VENDA-{sale.id}",
+                motivo=f"Venda #{sale.id} (FEFO)",
+            )
         db.add(
             SaleItem(
                 sale_id=sale.id,
                 produto_id=product.id,
+                descricao_avulsa=desc_avulsa,
                 batch_id=batch_id,
                 quantidade=qty,
                 preco_unitario=preco_unit,
@@ -333,6 +394,15 @@ def create_sale(db: Session, payload: SaleCreateRequest, user: User) -> dict[str
                 valor=round(pay.valor, 2),
                 parcelas=pay.parcelas,
             )
+        )
+
+    if total_fiado > 0 and payload.customer_id is not None:
+        create_fiado_receivable(
+            db,
+            customer_id=payload.customer_id,
+            valor=total_fiado,
+            descricao=f"Compra no Balcão — Venda #{sale.id}",
+            sale_id=sale.id,
         )
 
     if discount_exceeded:
@@ -436,7 +506,7 @@ def cancel_sale(
     for item in sale.items:
         if not item.cancelado:
             product = db.query(Product).filter(Product.id == item.produto_id).first()
-            if product is not None:
+            if product is not None and product.codigo_interno != "__DIVERSO__":
                 _restore_item_fefo_batches(
                     db,
                     sale,
@@ -447,6 +517,11 @@ def cancel_sale(
                 )
             item.cancelado = True
             item.motivo_cancelamento = motivo.strip()
+
+    # Cancela fiado vinculado à venda se ainda em aberto
+    for rec in db.query(CreditReceivable).filter(CreditReceivable.sale_id == sale.id).all():
+        if rec.status in (ReceivableStatus.ABERTO.value, ReceivableStatus.PARCIAL.value):
+            rec.status = ReceivableStatus.CANCELADO.value
 
     sale.status = SaleStatus.CANCELADA.value
     sale.motivo_cancelamento = motivo.strip()

@@ -5,15 +5,53 @@ from __future__ import annotations
 from datetime import date
 
 from fastapi import APIRouter, Depends, Query
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.auth import get_current_user, require_permission
 from app.database import get_db
 from app.models.user import User
 from app.schemas.expiry import CheckExpiryResponse, DiscardBatchRequest, ExpiryAlertOut
-from app.services.expiry_service import check_expiry, confirm_batch_discard, get_expiry_alerts
+from app.services.expiry_service import (
+    apply_batch_promotion,
+    check_expiry,
+    confirm_batch_discard,
+    get_expiry_alerts,
+    get_expiry_summary,
+)
 
 router = APIRouter(prefix="/validade", tags=["Validade & Promoções (FEFO)"])
+
+
+class ApplyPromoRequest(BaseModel):
+    preco_promocional: float = Field(..., gt=0)
+
+
+@router.get("/resumo")
+def validade_resumo(
+    janela_dias: int | None = Query(default=None, ge=1, le=180),
+    data_referencia: date | None = Query(default=None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    return get_expiry_summary(db, janela_dias=janela_dias, referencia_data=data_referencia)
+
+
+@router.post("/lotes/{batch_id}/promocao")
+@require_permission("GERENCIAR_PRODUTOS")
+def validade_aplicar_promocao(
+    batch_id: int,
+    payload: ApplyPromoRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    return apply_batch_promotion(
+        db,
+        batch_id,
+        preco_promocional=payload.preco_promocional,
+        user_id=current_user.id,
+        username=current_user.username,
+    )
 
 
 @router.get("/alertas", response_model=list[ExpiryAlertOut])

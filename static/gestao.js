@@ -1,0 +1,1585 @@
+/* NortePDV (Offline-First) — Módulo de Gestão (13 Telas + Gráficos SVG Puros) */
+
+async function switchTab(tabId) {
+  state.activeTab = tabId;
+  document.querySelectorAll("#gestaoNav .nav-item").forEach((b) => {
+    b.classList.toggle("active", b.getAttribute("data-tab") === tabId);
+  });
+  document.querySelectorAll(".tab-panel").forEach((p) => {
+    p.classList.toggle("active", p.id === `tab-${tabId}`);
+  });
+  const meta = TAB_META[tabId] || { title: "Gestão", sub: "" };
+  document.getElementById("gestaoPageTitle").textContent = meta.title;
+  document.getElementById("gestaoPageSubtitle").textContent = meta.sub;
+
+  switch (tabId) {
+    case "painel": return loadPainel();
+    case "clientes": return loadClientes();
+    case "produtos": return loadProdutosTab();
+    case "estoque": return loadEstoque();
+    case "validade": return loadValidade();
+    case "notas": return loadNotasFiscais();
+    case "entrada": return loadEntradaNfeTab();
+    case "financeiro": return loadFinanceiroTab();
+    case "tributacao": return loadTributacaoTab();
+    case "contador": return loadContadorTab();
+    case "empresa": return loadEmpresaFiscal();
+    case "loja": return loadLojaTab();
+    case "auditoria": return loadAuditoria();
+  }
+}
+
+/* ======================== 1. PAINEL GERENCIAL + GRÁFICOS SVG ======================== */
+function renderSvgBarChart(items, colorVar = "--chart-bar") {
+  if (!items || !items.length) {
+    return `<div class="muted" style="padding:24px;text-align:center;">Sem movimentação no período selecionado.</div>`;
+  }
+  const maxVal = Math.max(1, ...items.map((i) => Number(i.valor || 0)));
+  const W = 820;
+  const H = 200;
+  const padL = 58;
+  const padR = 14;
+  const padT = 16;
+  const padB = 34;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+  const step = plotW / items.length;
+  const barW = Math.max(6, Math.min(34, step * 0.65));
+
+  const gridLines = [0, 0.5, 1]
+    .map((f) => {
+      const y = padT + plotH * (1 - f);
+      const val = maxVal * f;
+      return `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="var(--chart-grid)" stroke-width="1"/>
+              <text x="${padL - 8}" y="${y + 4}" text-anchor="end" font-size="10.5" fill="var(--text-muted)">${fmtBRL(val).replace(",00", "")}</text>`;
+    })
+    .join("");
+
+  const labelEvery = Math.max(1, Math.ceil(items.length / 10));
+  const bars = items
+    .map((it, i) => {
+      const val = Number(it.valor || 0);
+      const bh = Math.max(val > 0 ? 4 : 2, (val / maxVal) * plotH);
+      const x = padL + i * step + (step - barW) / 2;
+      const y = padT + plotH - bh;
+      const showLbl = i % labelEvery === 0 || i === items.length - 1;
+      const lbl = showLbl
+        ? `<text x="${x + barW / 2}" y="${H - 10}" text-anchor="middle" font-size="10.5" fill="var(--text-muted)">${escapeHtml(it.label)}</text>`
+        : "";
+      return `<g>
+        <rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${bh.toFixed(1)}" rx="4" fill="var(${colorVar})" opacity="${val > 0 ? "0.92" : "0.18"}">
+          <title>${escapeHtml(it.label)}: ${fmtBRL(val)} (${it.vendas || 0} vendas)</title>
+        </rect>
+        ${lbl}
+      </g>`;
+    })
+    .join("");
+
+  return `<svg class="chart-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">${gridLines}${bars}</svg>`;
+}
+
+async function loadPainel(period = null) {
+  if (period) state.painelPeriod = period;
+  document.querySelectorAll("#painelPeriodTabs .pill-tab").forEach((b) => {
+    b.classList.toggle("active", b.getAttribute("data-period") === state.painelPeriod);
+  });
+
+  try {
+    const d = await api(`/painel?periodo=${encodeURIComponent(state.painelPeriod)}`);
+    const k = d.kpis;
+    const deltaHtml = (v) => {
+      const cls = v >= 0 ? "up" : "down";
+      const arrow = v >= 0 ? "▲" : "▼";
+      return `<div class="kpi-delta ${cls}">${arrow} ${Math.abs(v)}% vs período anterior</div>`;
+    };
+
+    document.getElementById("painelKpis").innerHTML = `
+      <div class="kpi">
+        <div class="kpi-label">Faturado</div>
+        <div class="kpi-val tabular">${fmtBRL(k.faturado)}</div>
+        ${deltaHtml(k.variacao_faturado_pct)}
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Vendas concluídas</div>
+        <div class="kpi-val tabular">${k.vendas}</div>
+        ${deltaHtml(k.variacao_vendas_pct)}
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Ticket médio</div>
+        <div class="kpi-val tabular">${fmtBRL(k.ticket_medio)}</div>
+        ${deltaHtml(k.variacao_ticket_pct)}
+      </div>
+      <div class="kpi" style="cursor:pointer;" onclick="switchTab('clientes')">
+        <div class="kpi-label">Fiado a receber</div>
+        <div class="kpi-val tabular">${fmtBRL(k.fiado_a_receber)}</div>
+        <div class="kpi-desc">${k.fiado_clientes} cliente(s) devendo · <strong>${k.fiado_em_atraso} em atraso</strong></div>
+      </div>
+    `;
+
+    const al = d.alertas_rapidos;
+    const alerts = [];
+    if (al.lotes_validade > 0) alerts.push(`<button type="button" class="btn btn-warning btn-sm" onclick="switchTab('validade')">◷ ${al.lotes_validade} lote(s) perto de vencer</button>`);
+    if (al.estoque_zerado > 0) alerts.push(`<button type="button" class="btn btn-danger btn-sm" onclick="setProdutosFilter('zerado');switchTab('produtos');">! ${al.estoque_zerado} produto(s) zerado(s)</button>`);
+    if (al.estoque_baixo > 0) alerts.push(`<button type="button" class="btn btn-outline btn-sm" onclick="setProdutosFilter('baixo');switchTab('produtos');">${al.estoque_baixo} abaixo do mínimo</button>`);
+    if (al.contas_vencidas > 0) alerts.push(`<button type="button" class="btn btn-danger btn-sm" onclick="switchTab('financeiro');switchFinSub('contas');">${al.contas_vencidas} conta(s) a pagar vencida(s)</button>`);
+    if (al.fiado_atrasado > 0) alerts.push(`<button type="button" class="btn btn-outline btn-sm" onclick="setClientesFilter('inadimplentes');switchTab('clientes');">${al.fiado_atrasado} fiado(s) em atraso</button>`);
+
+    document.getElementById("painelAlertStrip").innerHTML = alerts.length
+      ? `<div class="alert-box alert-warn" style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;"><strong>Atenção hoje na loja:</strong><div class="btn-row">${alerts.join("")}</div></div>`
+      : "";
+
+    document.getElementById("painelDaySubtitle").textContent = `${d.periodo_label} (${fmtShortDate(d.data_inicio)} a ${fmtShortDate(d.data_fim)}). Passe o mouse nas barras para ver os valores.`;
+    document.getElementById("painelDayChart").innerHTML = renderSvgBarChart(d.faturamento_por_dia, "--chart-bar");
+
+    const payBox = document.getElementById("painelPayChart");
+    if (!d.por_forma_pagamento.length) {
+      payBox.innerHTML = `<div class="muted" style="padding:20px 0;text-align:center;">Sem vendas registradas neste período.</div>`;
+    } else {
+      payBox.innerHTML = `<div class="bar-list">${d.por_forma_pagamento
+        .map(
+          (p) => `
+        <div>
+          <div class="bar-item-top">
+            <strong>${escapeHtml(p.forma)} <span class="muted">(${p.quantidade}x)</span></strong>
+            <span class="tabular"><strong>${fmtBRL(p.valor)}</strong> · ${p.percentual}%</span>
+          </div>
+          <div class="bar-track"><div class="bar-fill" style="width:${Math.max(3, p.percentual)}%;"></div></div>
+        </div>`
+        )
+        .join("")}</div>`;
+    }
+
+    document.getElementById("painelHourChart").innerHTML = renderSvgBarChart(d.movimento_por_hora, "--chart-bar-2");
+  } catch (err) {
+    toast(err.message, "error");
+  }
+}
+
+/* ======================== 2. CLIENTES & FIADO ======================== */
+function setClientesFilter(f) {
+  state.clientesFilter = f;
+  document.querySelectorAll("#clientesFilterTabs .pill-tab").forEach((b) => {
+    b.classList.toggle("active", b.getAttribute("data-cfilter") === f);
+  });
+  loadClientes();
+}
+
+async function loadClientes() {
+  try {
+    const q = document.getElementById("clientesSearch")?.value.trim() || "";
+    const [resumo, rows] = await Promise.all([
+      api("/clientes/resumo"),
+      api(`/clientes?filtro=${encodeURIComponent(state.clientesFilter)}${q ? `&q=${encodeURIComponent(q)}` : ""}`),
+    ]);
+    state.customers = rows;
+
+    document.getElementById("clientesKpis").innerHTML = `
+      <div class="kpi"><div class="kpi-label">Na rua (a receber)</div><div class="kpi-val tabular">${fmtBRL(resumo.total_na_rua)}</div><div class="kpi-desc">${resumo.clientes_devendo} cliente(s) devem à loja.</div></div>
+      <div class="kpi"><div class="kpi-label">Em atraso</div><div class="kpi-val tabular" style="color:${resumo.clientes_em_atraso > 0 ? "var(--danger)" : "var(--success)"};">${resumo.clientes_em_atraso}</div><div class="kpi-desc">Passaram da data combinada (+ ${fmtBRL(resumo.total_juros_atraso)} juros).</div></div>
+      <div class="kpi"><div class="kpi-label">Recebido no mês</div><div class="kpi-val tabular" style="color:var(--success);">${fmtBRL(resumo.recebido_mes)}</div><div class="kpi-desc">Entrou automaticamente no Livro Caixa.</div></div>
+      <div class="kpi"><div class="kpi-label">Cadastrados ativos</div><div class="kpi-val tabular">${resumo.total_cadastrados}</div><div class="kpi-desc">Total no cadastro da loja.</div></div>
+    `;
+
+    const body = document.getElementById("clientesBody");
+    if (!rows.length) {
+      body.innerHTML = `<tr><td colspan="6" class="muted" style="text-align:center;padding:22px;">Nenhum cliente encontrado neste filtro.</td></tr>`;
+      return;
+    }
+    body.innerHTML = rows
+      .map(
+        (c) => `<tr>
+        <td><strong>${escapeHtml(c.nome)}</strong><div class="muted" style="font-size:11.5px;">${escapeHtml(c.cpf_cnpj || "Sem CPF/CNPJ")}</div></td>
+        <td>${escapeHtml(c.telefone || "-")}</td>
+        <td class="tabular">${fmtBRL(c.limite_credito)}</td>
+        <td class="tabular"><strong>${fmtBRL(c.total_com_juros)}</strong>${c.juros_acumulados > 0 ? `<div class="muted" style="font-size:11px;">Principal ${fmtBRL(c.saldo_devedor)} + Juros ${fmtBRL(c.juros_acumulados)}</div>` : ""}</td>
+        <td><span class="badge ${c.dias_atraso > 0 ? "badge-red" : c.saldo_devedor > 0 ? "badge-amber" : "badge-green"}">${escapeHtml(c.situacao)}</span></td>
+        <td class="btn-row">
+          <button type="button" class="btn btn-primary btn-sm" onclick="openCustomerStatementModal(${c.id})">Extrato / Receber</button>
+          <button type="button" class="btn btn-outline btn-sm" onclick="toggleArchiveCustomer(${c.id})">${c.ativo ? "Arquivar" : "Reativar"}</button>
+        </td>
+      </tr>`
+      )
+      .join("");
+  } catch (err) {
+    toast(err.message, "error");
+  }
+}
+
+function openNewCustomerModal() {
+  openModal(
+    "Cadastrar Novo Cliente",
+    `<form id="newCustForm">
+      <div class="form-row">
+        <div class="field"><label>Nome completo</label><input id="ncNome" type="text" required /></div>
+        <div class="field"><label>CPF ou CNPJ</label><input id="ncDoc" type="text" placeholder="Opcional" /></div>
+      </div>
+      <div class="form-row">
+        <div class="field"><label>Telefone / WhatsApp</label><input id="ncTel" type="text" placeholder="(00) 90000-0000" /></div>
+        <div class="field"><label>Limite de Fiado (R$)</label><input id="ncLim" type="number" step="10" min="0" value="500" /></div>
+        <div class="field"><label>Prazo padrão (dias)</label><input id="ncPrazo" type="number" min="1" value="30" /></div>
+      </div>
+      <div class="field" style="margin-bottom:12px;"><label>Endereço / Observações</label><input id="ncEnd" type="text" /></div>
+      <button type="submit" class="btn btn-primary btn-block">Salvar Cliente</button>
+    </form>`
+  );
+  document.getElementById("newCustForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      await api("/clientes", {
+        method: "POST",
+        body: JSON.stringify({
+          nome: document.getElementById("ncNome").value.trim(),
+          cpf_cnpj: document.getElementById("ncDoc").value.trim() || null,
+          telefone: document.getElementById("ncTel").value.trim() || null,
+          limite_credito: Number(document.getElementById("ncLim").value || 500),
+          prazo_dias: Number(document.getElementById("ncPrazo").value || 30),
+          endereco: document.getElementById("ncEnd").value.trim() || null,
+        }),
+      });
+      closeModal();
+      await loadClientes();
+      toast("Cliente cadastrado!", "ok");
+    } catch (err) { toast(err.message, "error"); }
+  });
+}
+
+async function toggleArchiveCustomer(id) {
+  try {
+    await api(`/clientes/${id}/arquivar`, { method: "POST" });
+    await loadClientes();
+    toast("Situação do cliente atualizada.", "ok");
+  } catch (err) { toast(err.message, "error"); }
+}
+
+async function openCustomerStatementModal(customerId) {
+  try {
+    const st = await api(`/clientes/${customerId}/fiado`);
+    const c = st.cliente;
+    const rows = st.fiados.length
+      ? st.fiados
+          .map(
+            (f) => `<tr>
+          <td><strong>${escapeHtml(f.descricao)}</strong><div class="muted" style="font-size:11px;">Venc.: ${fmtShortDate(f.data_vencimento)} ${f.dias_atraso > 0 ? `(${f.dias_atraso}d atraso)` : ""}</div></td>
+          <td class="tabular">${fmtBRL(f.valor_original)}</td>
+          <td class="tabular">${fmtBRL(f.total_atualizado)}</td>
+          <td><span class="badge ${f.status === "PAGO" ? "badge-green" : f.em_atraso ? "badge-red" : "badge-amber"}">${escapeHtml(f.status)}</span></td>
+          <td>${f.status === "ABERTO" || f.status === "PARCIAL" ? `<button type="button" class="btn btn-success btn-sm" onclick="openReceiveFiadoModal(${f.id}, ${f.total_atualizado}, ${customerId})">Receber</button>` : "-"}</td>
+        </tr>`
+          )
+          .join("")
+      : `<tr><td colspan="5" class="muted">Nenhum lançamento de fiado.</td></tr>`;
+
+    openModal(
+      `Fiado & Extrato — ${c.nome}`,
+      `<div class="grid-3" style="margin-bottom:12px;">
+        <div class="kpi"><div class="kpi-label">Principal devido</div><div class="kpi-val tabular">${fmtBRL(c.saldo_devedor)}</div></div>
+        <div class="kpi"><div class="kpi-label">Juros atraso (${st.juros_mensal_pct}%/m)</div><div class="kpi-val tabular">${fmtBRL(c.juros_acumulados)}</div></div>
+        <div class="kpi"><div class="kpi-label">Total atualizado</div><div class="kpi-val tabular" style="color:var(--danger);">${fmtBRL(c.total_com_juros)}</div></div>
+      </div>
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+        <strong>Lançamentos em fiado</strong>
+        <button type="button" class="btn btn-outline btn-sm" onclick="openManualFiadoModal(${c.id})">+ Lançar fiado avulso</button>
+      </div>
+      <div class="table-wrap" style="margin-bottom:14px;">
+        <table><thead><tr><th>Descrição / Vencimento</th><th>Original</th><th>Atualizado</th><th>Status</th><th>Ação</th></tr></thead><tbody>${rows}</tbody></table>
+      </div>
+      ${st.pagamentos.length ? `<strong>Últimos recebimentos</strong><div class="table-wrap" style="margin-top:6px;"><table><thead><tr><th>Data</th><th>Forma</th><th>Valor</th><th>Juros</th><th>Operador</th></tr></thead><tbody>${st.pagamentos.map((p) => `<tr><td>${fmtDate(p.data_pagamento)}</td><td>${escapeHtml(p.forma_pagamento)}</td><td class="tabular">${fmtBRL(p.valor)}</td><td class="tabular">${fmtBRL(p.juros_cobrado)}</td><td>${escapeHtml(p.operador)}</td></tr>`).join("")}</tbody></table></div>` : ""}`,
+      true
+    );
+  } catch (err) { toast(err.message, "error"); }
+}
+
+function openManualFiadoModal(customerId) {
+  openModal(
+    "Lançar Fiado Manual",
+    `<form id="manFiadoForm">
+      <div class="field" style="margin-bottom:10px;"><label>Descrição</label><input id="mfDesc" type="text" required placeholder="Ex.: Compra anotada no caderno" /></div>
+      <div class="form-row">
+        <div class="field"><label>Valor (R$)</label><input id="mfVal" type="number" step="0.01" min="0.01" required /></div>
+        <div class="field"><label>Vencimento</label><input id="mfVenc" type="date" /></div>
+      </div>
+      <button type="submit" class="btn btn-primary btn-block">Registrar Fiado</button>
+    </form>`
+  );
+  document.getElementById("manFiadoForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      await api(`/clientes/${customerId}/fiado`, {
+        method: "POST",
+        body: JSON.stringify({
+          descricao: document.getElementById("mfDesc").value.trim(),
+          valor: Number(document.getElementById("mfVal").value),
+          data_vencimento: document.getElementById("mfVenc").value || null,
+        }),
+      });
+      await loadClientes();
+      openCustomerStatementModal(customerId);
+      toast("Fiado lançado!", "ok");
+    } catch (err) { toast(err.message, "error"); }
+  });
+}
+
+function openReceiveFiadoModal(recId, totalAtualizado, customerId) {
+  openModal(
+    `Receber Pagamento de Fiado (#${recId})`,
+    `<form id="recFiadoForm">
+      <div class="form-row">
+        <div class="field"><label>Valor recebido (R$)</label><input id="rfVal" type="number" step="0.01" min="0.01" value="${totalAtualizado.toFixed(2)}" required /></div>
+        <div class="field"><label>Forma de pagamento</label><select id="rfForma"><option value="DINHEIRO">DINHEIRO</option><option value="PIX">PIX</option><option value="DEBITO">DEBITO</option><option value="CREDITO">CREDITO</option></select></div>
+      </div>
+      <label class="switch-row" style="margin-bottom:12px;">
+        <div><strong>Incluir juros de atraso no recebimento</strong><span>Desmarque se quiser abonar os juros para este cliente.</span></div>
+        <input type="checkbox" id="rfJuros" checked />
+      </label>
+      <div class="field" style="margin-bottom:12px;"><label>Observação</label><input id="rfObs" type="text" placeholder="Opcional" /></div>
+      <button type="submit" class="btn btn-success btn-block">Confirmar Recebimento (entra no Livro Caixa)</button>
+    </form>`
+  );
+  document.getElementById("recFiadoForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      await api(`/clientes/fiado/${recId}/receber`, {
+        method: "POST",
+        body: JSON.stringify({
+          valor: Number(document.getElementById("rfVal").value),
+          forma_pagamento: document.getElementById("rfForma").value,
+          cobrar_juros: Boolean(document.getElementById("rfJuros").checked),
+          observacao: document.getElementById("rfObs").value.trim() || null,
+        }),
+      });
+      await loadClientes();
+      openCustomerStatementModal(customerId);
+      toast("Pagamento de fiado recebido!", "ok");
+    } catch (err) { toast(err.message, "error"); }
+  });
+}
+
+/* ======================== 3. PRODUTOS (ABAS + PAGINAÇÃO + GRUPO FISCAL) ======================== */
+function setProdutosFilter(f) {
+  state.produtosFilter = f;
+  state.produtosPage = 1;
+  document.querySelectorAll("#produtosFilterTabs .pill-tab").forEach((b) => {
+    b.classList.toggle("active", b.getAttribute("data-pfilter") === f);
+  });
+  renderProdutosTable();
+}
+
+function resetProdPageAndRender() {
+  state.produtosPage = 1;
+  renderProdutosTable();
+}
+
+function changeProdPage(delta) {
+  state.produtosPage = Math.max(1, state.produtosPage + delta);
+  renderProdutosTable();
+}
+
+async function loadProdutosTab() {
+  try {
+    const [prods, grpData] = await Promise.all([api("/produtos"), api("/tributacao/grupos")]);
+    state.products = prods;
+    state.fiscalGroups = grpData.grupos || [];
+    renderProdutosTable();
+  } catch (err) { toast(err.message, "error"); }
+}
+
+function renderProdutosTable() {
+  const q = (document.getElementById("produtosSearch")?.value || "").trim().toLowerCase();
+  let list = state.products.filter((p) => {
+    if (q && !(p.nome.toLowerCase().includes(q) || (p.ean || "").toLowerCase().includes(q) || (p.codigo_interno || "").toLowerCase().includes(q))) {
+      return false;
+    }
+    if (state.produtosFilter === "baixo") return p.estoque_atual > 0 && p.estoque_atual <= p.estoque_minimo;
+    if (state.produtosFilter === "zerado") return p.estoque_atual <= 0;
+    return true;
+  });
+
+  const sub = document.getElementById("produtosCountSubtitle");
+  if (sub) sub.textContent = `${list.length} item(ns) no filtro atual (${state.products.length} cadastrados). A margem bruta já vem calculada.`;
+
+  const pageSize = 15;
+  const totalPages = Math.max(1, Math.ceil(list.length / pageSize));
+  if (state.produtosPage > totalPages) state.produtosPage = totalPages;
+  const start = (state.produtosPage - 1) * pageSize;
+  const pageItems = list.slice(start, start + pageSize);
+
+  document.getElementById("produtosPageInfo").textContent = `Página ${state.produtosPage} de ${totalPages}`;
+  document.getElementById("btnProdPrev").disabled = state.produtosPage <= 1;
+  document.getElementById("btnProdNext").disabled = state.produtosPage >= totalPages;
+
+  const body = document.getElementById("produtosBody");
+  if (!pageItems.length) {
+    body.innerHTML = `<tr><td colspan="8" class="muted" style="text-align:center;padding:20px;">Nenhum produto encontrado.</td></tr>`;
+    return;
+  }
+
+  body.innerHTML = pageItems
+    .map((p) => {
+      const sit = p.estoque_atual <= 0 ? '<span class="badge badge-red">Zerado</span>' : p.estoque_atual <= p.estoque_minimo ? '<span class="badge badge-amber">Abaixo do mínimo</span>' : '<span class="badge badge-green">Em dia</span>';
+      return `<tr>
+        <td>
+          <strong>${escapeHtml(p.nome)}</strong>
+          ${p.status === "PENDENTE_REVISAO" ? ' <span class="badge badge-amber">Revisar</span>' : ""}
+          <div class="muted" style="font-size:11.5px;">${escapeHtml(p.ean || p.codigo_interno || "Sem código")} · ${escapeHtml(p.categoria)} · NCM ${escapeHtml(p.ncm || "-")}</div>
+        </td>
+        <td><span class="badge ${p.tipo_produto === "PREPARO" ? "badge-red" : "badge-blue"}">${p.tipo_produto === "PREPARO" ? "Preparo" : "Consumo"}</span></td>
+        <td class="tabular">${p.custo_atual !== null ? fmtBRL(p.custo_atual) : '<span class="muted">Restrito</span>'}</td>
+        <td class="tabular"><strong>${fmtBRL(p.preco_efetivo)}</strong>${p.preco_promocional ? ` <span class="badge badge-amber">PROMO</span>` : ""}</td>
+        <td class="tabular">${p.margem !== null ? `${p.margem}%` : "-"}</td>
+        <td class="tabular"><strong>${p.estoque_atual}</strong> ${escapeHtml(p.unidade)}</td>
+        <td>${sit}</td>
+        <td class="btn-row">
+          <button type="button" class="btn btn-outline btn-sm" onclick="openProductBatchModal(${p.id}, '${escapeHtml(p.nome)}')">+ Lote</button>
+          <button type="button" class="btn btn-outline btn-sm" onclick="openAdjustStockModal(${p.id}, '${escapeHtml(p.nome)}')">Ajuste</button>
+          <button type="button" class="btn btn-outline btn-sm" onclick="openKardexModal(${p.id})">Kardex</button>
+        </td>
+      </tr>`;
+    })
+    .join("");
+}
+
+function openNewProductModal() {
+  const grpOpts = state.fiscalGroups.map((g) => `<option value="${g.id}">${escapeHtml(g.nome)}</option>`).join("");
+  openModal(
+    "Cadastrar Novo Produto",
+    `<form id="newProdForm">
+      <div class="form-row">
+        <div class="field"><label>Nome</label><input id="npNome" type="text" required /></div>
+        <div class="field"><label>EAN / Código de barras</label><input id="npEan" type="text" /></div>
+        <div class="field"><label>NCM</label><input id="npNcm" type="text" placeholder="Ex.: 22021000" /></div>
+      </div>
+      <div class="form-row">
+        <div class="field"><label>Custo (R$)</label><input id="npCusto" type="number" step="0.01" min="0" value="0" required /></div>
+        <div class="field"><label>Preço de Venda (R$)</label><input id="npPreco" type="number" step="0.01" min="0.01" required /></div>
+        <div class="field"><label>Estoque Inicial</label><input id="npEst" type="number" step="0.01" min="0" value="0" /></div>
+        <div class="field"><label>Estoque Mínimo</label><input id="npMin" type="number" step="0.01" min="0" value="5" /></div>
+      </div>
+      <div class="form-row">
+        <div class="field"><label>Tipo (Validade FEFO)</label><select id="npTipo"><option value="CONSUMO_IMEDIATO">CONSUMO_IMEDIATO (promoção ≤ 1d)</option><option value="PREPARO">PREPARO (descarte ≤ 5d)</option></select></div>
+        <div class="field"><label>Grupo Fiscal</label><select id="npGrupo"><option value="">Usar grupo padrão da loja</option>${grpOpts}</select></div>
+        <div class="field"><label>Categoria</label><input id="npCat" type="text" value="Mercearia" /></div>
+        <div class="field"><label>Unidade</label><input id="npUn" type="text" value="UN" /></div>
+      </div>
+      <div class="form-row">
+        <div class="field"><label>Validade do lote inicial (opcional)</label><input id="npVal" type="date" /></div>
+        <div class="field"><label>Código do lote inicial</label><input id="npLote" type="text" placeholder="Ex.: L-001" /></div>
+      </div>
+      <button type="submit" class="btn btn-primary btn-block">Salvar Produto</button>
+    </form>`,
+    true
+  );
+  document.getElementById("newProdForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      const grp = document.getElementById("npGrupo").value;
+      await api("/produtos", {
+        method: "POST",
+        body: JSON.stringify({
+          nome: document.getElementById("npNome").value.trim(),
+          ean: document.getElementById("npEan").value.trim() || null,
+          ncm: document.getElementById("npNcm").value.trim() || null,
+          custo_atual: Number(document.getElementById("npCusto").value || 0),
+          preco_venda: Number(document.getElementById("npPreco").value),
+          estoque_atual: Number(document.getElementById("npEst").value || 0),
+          estoque_minimo: Number(document.getElementById("npMin").value || 0),
+          tipo_produto: document.getElementById("npTipo").value,
+          fiscal_group_id: grp ? Number(grp) : null,
+          categoria: document.getElementById("npCat").value.trim() || "Geral",
+          unidade: document.getElementById("npUn").value.trim() || "UN",
+          data_validade_inicial: document.getElementById("npVal").value || null,
+          codigo_lote_inicial: document.getElementById("npLote").value.trim() || null,
+        }),
+      });
+      closeModal();
+      await loadProdutosTab();
+      toast("Produto cadastrado!", "ok");
+    } catch (err) { toast(err.message, "error"); }
+  });
+}
+
+function openProductBatchModal(prodId, prodNome) {
+  openModal(
+    `Novo Lote FEFO — ${prodNome}`,
+    `<form id="newBatchForm">
+      <div class="form-row">
+        <div class="field"><label>Código do Lote</label><input id="nbCod" type="text" required placeholder="Ex.: L-2026-12" /></div>
+        <div class="field"><label>Quantidade</label><input id="nbQtd" type="number" step="0.01" min="0.01" required /></div>
+      </div>
+      <div class="form-row">
+        <div class="field"><label>Data de Validade</label><input id="nbVal" type="date" required /></div>
+        <div class="field"><label>Custo Unitário (R$)</label><input id="nbCusto" type="number" step="0.01" min="0" required /></div>
+      </div>
+      <button type="submit" class="btn btn-primary btn-block">Adicionar Lote</button>
+    </form>`
+  );
+  document.getElementById("newBatchForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      await api(`/produtos/${prodId}/lotes`, {
+        method: "POST",
+        body: JSON.stringify({
+          codigo_lote: document.getElementById("nbCod").value.trim(),
+          quantidade: Number(document.getElementById("nbQtd").value),
+          data_validade: document.getElementById("nbVal").value,
+          custo_unitario: Number(document.getElementById("nbCusto").value),
+        }),
+      });
+      closeModal();
+      await loadProdutosTab();
+      toast("Lote adicionado!", "ok");
+    } catch (err) { toast(err.message, "error"); }
+  });
+}
+
+function openAdjustStockModal(prodId, prodNome) {
+  openModal(
+    `Ajuste Manual de Estoque — ${prodNome}`,
+    `<form id="adjStockForm">
+      <div class="field" style="margin-bottom:10px;"><label>Quantidade (+ entrada ou − saída)</label><input id="asQtd" type="number" step="0.01" required placeholder="Ex.: 5 ou -2" /></div>
+      <div class="field" style="margin-bottom:12px;"><label>Motivo obrigatório</label><input id="asMotivo" type="text" minlength="3" required placeholder="Ex.: Inventário físico, quebra..." /></div>
+      <button type="submit" class="btn btn-primary btn-block">Registrar Ajuste</button>
+    </form>`
+  );
+  document.getElementById("adjStockForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      await api(`/produtos/${prodId}/ajuste`, {
+        method: "POST",
+        body: JSON.stringify({ quantidade: Number(document.getElementById("asQtd").value), motivo: document.getElementById("asMotivo").value.trim() }),
+      });
+      closeModal();
+      await loadProdutosTab();
+      toast("Ajuste de estoque registrado!", "ok");
+    } catch (err) { toast(err.message, "error"); }
+  });
+}
+
+async function openKardexModal(prodId) {
+  try {
+    const k = await api(`/produtos/${prodId}/kardex`);
+    const rows = k.movimentacoes.length
+      ? k.movimentacoes
+          .map(
+            (m) => `<tr>
+          <td>${fmtDate(m.data)}</td>
+          <td><span class="badge ${m.delta >= 0 ? "badge-green" : "badge-red"}">${escapeHtml(m.tipo)}</span></td>
+          <td class="tabular">${m.delta >= 0 ? "+" : ""}${m.delta}</td>
+          <td class="tabular">${m.saldo_anterior}</td>
+          <td class="tabular"><strong>${m.saldo_acumulado}</strong></td>
+          <td>${escapeHtml(m.motivo || "-")}</td>
+        </tr>`
+          )
+          .join("")
+      : `<tr><td colspan="6" class="muted">Sem movimentações registradas.</td></tr>`;
+    openModal(
+      `Ficha Kardex — ${k.produto_nome} (Saldo: ${k.estoque_atual})`,
+      `<div class="table-wrap"><table><thead><tr><th>Data</th><th>Tipo</th><th>Delta</th><th>Saldo Ant.</th><th>Saldo Acum.</th><th>Motivo</th></tr></thead><tbody>${rows}</tbody></table></div>`,
+      true
+    );
+  } catch (err) { toast(err.message, "error"); }
+}
+
+/* ======================== 4. ESTOQUE (KPIs VENDA + CUSTO + MOVIMENTAÇÕES) ======================== */
+async function loadEstoque() {
+  try {
+    const inc = Boolean(document.getElementById("chkEstoqueIncluirVendas")?.checked);
+    const r = await api(`/produtos/resumo-estoque?incluir_vendas=${inc}`);
+    const k = r.kpis;
+    document.getElementById("estoqueKpis").innerHTML = `
+      <div class="kpi"><div class="kpi-label">Produtos ativos</div><div class="kpi-val tabular">${k.produtos_ativos}</div><div class="kpi-desc">No cadastro e disponíveis para venda.</div></div>
+      <div class="kpi"><div class="kpi-label">Abaixo do mínimo</div><div class="kpi-val tabular" style="color:var(--warning);">${k.abaixo_minimo}</div><div class="kpi-desc">Ainda tem, mas é hora de repor sem correr.</div></div>
+      <div class="kpi"><div class="kpi-label">Sem estoque</div><div class="kpi-val tabular" style="color:var(--danger);">${k.sem_estoque}</div><div class="kpi-desc">Não dá para vender o que está zerado.</div></div>
+      <div class="kpi"><div class="kpi-label">Valor total em prateleira</div><div class="kpi-val tabular">${fmtBRL(k.valor_total_venda)}</div><div class="kpi-desc">A preço de venda.${k.valor_total_custo !== null ? ` A custo: <strong>${fmtBRL(k.valor_total_custo)}</strong> (usado pelo contador).` : ""}</div></div>
+    `;
+    const body = document.getElementById("estoqueMovsBody");
+    body.innerHTML = r.movimentacoes.length
+      ? r.movimentacoes
+          .map(
+            (m) => `<tr>
+          <td>${fmtDate(m.data)}</td>
+          <td><strong>${escapeHtml(m.produto_nome)}</strong><div class="muted" style="font-size:11px;">${escapeHtml(m.ean || "")}</div></td>
+          <td><span class="badge ${m.tipo === "ENTRADA" || m.tipo === "DEVOLUCAO" ? "badge-green" : m.tipo === "PERDA" ? "badge-red" : "badge-blue"}">${escapeHtml(m.tipo)}</span></td>
+          <td class="tabular"><strong>${m.quantidade} ${escapeHtml(m.unidade)}</strong></td>
+          <td>${escapeHtml(m.motivo || "-")}</td>
+          <td><button type="button" class="btn btn-outline btn-sm" onclick="openKardexModal(${m.produto_id})">Ver Kardex</button></td>
+        </tr>`
+          )
+          .join("")
+      : `<tr><td colspan="6" class="muted" style="text-align:center;padding:20px;">Nenhuma movimentação registrada ainda.</td></tr>`;
+  } catch (err) { toast(err.message, "error"); }
+}
+
+/* ======================== 5. VALIDADE COM 4 KPIs FINANCEIROS + AJUSTE DE PREÇO ======================== */
+async function loadValidade(win = undefined) {
+  if (win !== undefined) state.validadeWindow = win;
+  document.querySelectorAll("#validadeWindowTabs .pill-tab").forEach((b) => {
+    const bw = Number(b.getAttribute("data-vwin"));
+    const active = (state.validadeWindow === null && bw === 0) || (state.validadeWindow === bw);
+    b.classList.toggle("active", active);
+  });
+
+  try {
+    const qs = state.validadeWindow ? `?janela_dias=${state.validadeWindow}` : "";
+    const r = await api(`/validade/resumo${qs}`);
+    const k = r.kpis;
+    document.getElementById("validadeKpis").innerHTML = `
+      <div class="kpi"><div class="kpi-label">Lotes a vencer</div><div class="kpi-val tabular">${k.lotes_a_vencer}</div><div class="kpi-desc">Nos próximos ${r.janela_dias} dias, contando já vencidos.</div></div>
+      <div class="kpi"><div class="kpi-label">Já vencidos</div><div class="kpi-val tabular" style="color:${k.ja_vencidos > 0 ? "var(--danger)" : "var(--success)"};">${k.ja_vencidos}</div><div class="kpi-desc">Bloqueados no caixa: retire da prateleira e descarte.</div></div>
+      <div class="kpi"><div class="kpi-label">Dinheiro em risco</div><div class="kpi-val tabular" style="color:var(--danger);">${fmtBRL(k.dinheiro_em_risco)}</div><div class="kpi-desc">O que a loja pagou por estes lotes se nada for feito.</div></div>
+      <div class="kpi"><div class="kpi-label">Volta com a promoção</div><div class="kpi-val tabular" style="color:var(--success);">${fmtBRL(k.volta_com_promocao)}</div><div class="kpi-desc">Estimativa vendendo no preço promocional sugerido.</div></div>
+    `;
+
+    const body = document.getElementById("validadeBody");
+    if (!r.lotes.length) {
+      body.innerHTML = `<tr><td colspan="9" class="muted" style="text-align:center;padding:24px;">Nenhum lote vencendo nos próximos ${r.janela_dias} dias. Tudo em dia!</td></tr>`;
+      return;
+    }
+
+    body.innerHTML = r.lotes
+      .map((l) => {
+        const vencText = l.dias_restantes < 0
+          ? `<span class="badge badge-red">Venceu há ${Math.abs(l.dias_restantes)}d</span>`
+          : l.dias_restantes === 0
+          ? `<span class="badge badge-amber">Vence HOJE</span>`
+          : `<span class="badge badge-amber">Faltam ${l.dias_restantes}d</span>`;
+
+        const promoCell = l.pode_promocao
+          ? `<div style="display:flex;gap:6px;align-items:center;">
+               <input type="number" step="0.05" min="0.05" id="promoVal-${l.batch_id}" value="${(l.preco_sugerido || l.preco_venda).toFixed(2)}" style="width:86px;padding:5px;" />
+               ${l.promocao_ativa ? '<span class="badge badge-green">Ativa</span>' : ""}
+             </div>`
+          : `<span class="badge badge-red">Não vende</span>`;
+
+        const actionBtn = l.pode_promocao
+          ? `<div class="btn-row">
+               <button type="button" class="btn btn-warning btn-sm" onclick="applyCustomPromo(${l.batch_id})">Aplicar promo</button>
+               <button type="button" class="btn btn-outline btn-sm" onclick="discardBatchPrompt(${l.batch_id}, '${escapeHtml(l.produto_nome)}')">Descartar</button>
+             </div>`
+          : `<button type="button" class="btn btn-danger btn-sm" onclick="discardBatchPrompt(${l.batch_id}, '${escapeHtml(l.produto_nome)}')">Descartar</button>`;
+
+        return `<tr>
+          <td><strong>${escapeHtml(l.produto_nome)}</strong><div class="muted" style="font-size:11px;">Lote ${escapeHtml(l.codigo_lote)}</div></td>
+          <td><span class="badge ${l.tipo_produto === "PREPARO" ? "badge-red" : "badge-blue"}">${l.tipo_produto === "PREPARO" ? "Preparo" : "Consumo"}</span></td>
+          <td>${vencText}<div class="muted" style="font-size:11px;">${fmtShortDate(l.data_validade)}</div></td>
+          <td class="tabular">${l.quantidade} ${escapeHtml(l.unidade)}</td>
+          <td class="tabular">${fmtBRL(l.custo_unitario)}</td>
+          <td class="tabular">${fmtBRL(l.preco_venda)}</td>
+          <td>${promoCell}</td>
+          <td class="tabular"><strong>${fmtBRL(l.volta_estimada)}</strong></td>
+          <td>${actionBtn}</td>
+        </tr>`;
+      })
+      .join("");
+  } catch (err) { toast(err.message, "error"); }
+}
+
+async function runCheckExpiryNow() {
+  try {
+    const r = await api("/validade/verificar", { method: "POST" });
+    toast(`Verificação concluída: ${r.promocoes_ativadas} promo(s) ativada(s), ${r.marcados_descarte} para descarte.`, "ok");
+    await loadValidade();
+  } catch (err) { toast(err.message, "error"); }
+}
+
+async function applyCustomPromo(batchId) {
+  const val = Number(document.getElementById(`promoVal-${batchId}`)?.value || 0);
+  if (val <= 0) return toast("Informe um preço promocional válido.", "error");
+  try {
+    const r = await api(`/validade/lotes/${batchId}/promocao`, {
+      method: "POST",
+      body: JSON.stringify({ preco_promocional: val }),
+    });
+    toast(`Promoção aplicada (${fmtBRL(r.preco_promocional)})${r.abaixo_piso ? " — atenção: abaixo do piso configurado!" : ""}`, "ok");
+    await loadValidade();
+  } catch (err) { toast(err.message, "error"); }
+}
+
+function discardBatchPrompt(batchId, nome) {
+  openModal(
+    `Confirmar Descarte Sanitário — ${nome}`,
+    `<form id="discardForm">
+      <div class="alert-box alert-danger">Esta ação zera o lote e registra uma movimentação de estoque do tipo <strong>PERDA</strong> no Kardex e na Auditoria.</div>
+      <div class="field" style="margin-bottom:12px;"><label>Motivo do descarte</label><input id="discMotivo" type="text" value="Descarte por vencimento / regra sanitária" required minlength="3" /></div>
+      <button type="submit" class="btn btn-danger btn-block">Confirmar Descarte &amp; Registrar Perda</button>
+    </form>`
+  );
+  document.getElementById("discardForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      await api(`/validade/lotes/${batchId}/descartar`, {
+        method: "POST",
+        body: JSON.stringify({ motivo: document.getElementById("discMotivo").value.trim() }),
+      });
+      closeModal();
+      await loadValidade();
+      toast("Lote descartado e perda registrada!", "ok");
+    } catch (err) { toast(err.message, "error"); }
+  });
+}
+
+/* ======================== 6. NOTAS FISCAIS & INUTILIZAÇÃO ======================== */
+function setNotasFilter(key, val) {
+  state.notasFilter[key] = val;
+  if (key === "status") {
+    document.querySelectorAll("#notasStatusTabs .pill-tab").forEach((b) => b.classList.toggle("active", b.getAttribute("data-nstatus") === val));
+  } else {
+    document.querySelectorAll("#notasModelTabs .pill-tab").forEach((b) => b.classList.toggle("active", b.getAttribute("data-nmod") === val));
+  }
+  loadNotasFiscais();
+}
+
+async function loadNotasFiscais() {
+  try {
+    const qs = new URLSearchParams();
+    if (state.notasFilter.status) qs.set("status", state.notasFilter.status);
+    if (state.notasFilter.modelo) qs.set("modelo", state.notasFilter.modelo);
+    const [allDocs, filteredDocs, pend, health] = await Promise.all([
+      api("/fiscal/documentos"),
+      api(`/fiscal/documentos${qs.toString() ? `?${qs}` : ""}`),
+      api("/fiscal/pendentes-inutilizacao"),
+      api("/configuracoes/saude-fiscal"),
+    ]);
+
+    const banner = document.getElementById("notasSimuladorBanner");
+    banner.innerHTML = health.modo_simulador
+      ? `<strong>Simulador local SEFAZ ligado (${escapeHtml(health.ambiente)}).</strong> As notas geram XML e DANFE localmente sem valor fiscal. Configure <code>FOCUS_NFE_TOKEN</code> para emitir em produção.`
+      : `<strong>Focus NFe conectado (${escapeHtml(health.ambiente)}).</strong> Emissão real habilitada.`;
+
+    const aut = allDocs.filter((d) => d.status === "AUTORIZADO").length;
+    const rec = allDocs.filter((d) => d.status === "ERRO").length;
+    const canc = allDocs.filter((d) => d.status === "CANCELADO").length;
+    const taxaRec = allDocs.length ? ((rec / allDocs.length) * 100).toFixed(1) : "0.0";
+
+    document.getElementById("notasKpis").innerHTML = `
+      <div class="kpi"><div class="kpi-label">Autorizadas</div><div class="kpi-val tabular" style="color:var(--success);">${aut}</div><div class="kpi-desc">Notas emitidas com protocolo e XML salvos.</div></div>
+      <div class="kpi"><div class="kpi-label">Recusadas / Canceladas</div><div class="kpi-val tabular" style="color:${rec > 0 ? "var(--danger)" : "var(--text)"};">${rec} / ${canc}</div><div class="kpi-desc">Recusadas podem ser reenviadas ou inutilizadas.</div></div>
+      <div class="kpi"><div class="kpi-label">Taxa de recusa</div><div class="kpi-val tabular">${taxaRec}%</div><div class="kpi-desc">Sobre ${allDocs.length} documento(s) emitidos no total.</div></div>
+    `;
+
+    const pBody = document.getElementById("notasPendentesBody");
+    if (!pend.length) {
+      pBody.innerHTML = `<tr><td colspan="5" class="muted">Nenhuma faixa pulada ou nota recusada pendente de inutilização.</td></tr>`;
+    } else {
+      pBody.innerHTML = pend
+        .map(
+          (p) => `<tr>
+          <td><strong>${escapeHtml(p.modelo_label)}</strong></td>
+          <td>${p.serie}</td>
+          <td class="tabular">${p.numero_inicial === p.numero_final ? p.numero_inicial : `${p.numero_inicial} a ${p.numero_final}`}</td>
+          <td><span class="badge badge-amber">${escapeHtml(p.situacao)}</span><div class="muted" style="font-size:11px;">${escapeHtml(p.motivo)}</div></td>
+          <td><button type="button" class="btn btn-danger btn-sm" onclick="inutilizarFaixaRapida('${p.modelo}', ${p.serie}, ${p.numero_inicial}, ${p.numero_final})">Inutilizar</button></td>
+        </tr>`
+        )
+        .join("");
+    }
+
+    const body = document.getElementById("notasBody");
+    if (!filteredDocs.length) {
+      body.innerHTML = `<tr><td colspan="6" class="muted" style="text-align:center;padding:20px;">Nenhum documento fiscal neste filtro.</td></tr>`;
+      return;
+    }
+    body.innerHTML = filteredDocs
+      .map((d) => {
+        const stCls = d.status === "AUTORIZADO" ? "badge-green" : d.status === "CANCELADO" ? "badge-amber" : d.status === "ERRO" ? "badge-red" : "badge-gray";
+        return `<tr>
+          <td><strong>${d.modelo === "65" ? "NFC-e" : "NF-e"} #${d.numero}</strong><div class="muted" style="font-size:11px;">Série ${d.serie} · ${escapeHtml(d.modo)}</div></td>
+          <td>${fmtDate(d.criado_em)}</td>
+          <td>${d.sale_id ? `Venda #${d.sale_id}` : "-"}</td>
+          <td style="font-size:11.5px;max-width:240px;word-break:break-all;">${escapeHtml(d.chave_acesso || d.ref)}</td>
+          <td><span class="badge ${stCls}">${escapeHtml(d.status)}</span></td>
+          <td class="btn-row">
+            ${d.xml_path ? `<button type="button" class="btn btn-outline btn-sm" onclick="downloadAuthFile('/fiscal/documentos/${d.id}/xml', 'nota_${d.numero}.xml')">XML</button>` : ""}
+            ${d.danfe_path ? `<button type="button" class="btn btn-outline btn-sm" onclick="downloadAuthFile('/fiscal/documentos/${d.id}/danfe', 'danfe_${d.numero}.pdf')">DANFE</button>` : ""}
+            ${d.status === "AUTORIZADO" ? `<button type="button" class="btn btn-danger btn-sm" onclick="cancelFiscalModal(${d.id}, ${d.numero})">Cancelar</button>` : ""}
+          </td>
+        </tr>`;
+      })
+      .join("");
+  } catch (err) { toast(err.message, "error"); }
+}
+
+async function inutilizarFaixaRapida(modelo, serie, ini, fim) {
+  try {
+    await api("/fiscal/inutilizar", {
+      method: "POST",
+      body: JSON.stringify({ modelo, serie, numero_inicial: ini, numero_final: fim, justificativa: "Inutilizacao de numeracao recusada ou salto de sequencia" }),
+    });
+    toast(`Faixa ${ini}–${fim} inutilizada!`, "ok");
+    await loadNotasFiscais();
+  } catch (err) { toast(err.message, "error"); }
+}
+
+function openInutilizarManualModal() {
+  openModal(
+    "Inutilizar Faixa de Numeração",
+    `<form id="inutForm">
+      <div class="form-row">
+        <div class="field"><label>Modelo</label><select id="inMod"><option value="65">NFC-e (65)</option><option value="55">NF-e (55)</option></select></div>
+        <div class="field"><label>Série</label><input id="inSer" type="number" value="1" min="1" required /></div>
+      </div>
+      <div class="form-row">
+        <div class="field"><label>Número Inicial</label><input id="inIni" type="number" min="1" required /></div>
+        <div class="field"><label>Número Final</label><input id="inFim" type="number" min="1" required /></div>
+      </div>
+      <div class="field" style="margin-bottom:12px;"><label>Justificativa (mín. 15 caracteres)</label><input id="inJust" type="text" minlength="15" value="Salto de numeracao na sequencia de emissao" required /></div>
+      <button type="submit" class="btn btn-danger btn-block">Inutilizar Numeração</button>
+    </form>`
+  );
+  document.getElementById("inutForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      await api("/fiscal/inutilizar", {
+        method: "POST",
+        body: JSON.stringify({
+          modelo: document.getElementById("inMod").value,
+          serie: Number(document.getElementById("inSer").value),
+          numero_inicial: Number(document.getElementById("inIni").value),
+          numero_final: Number(document.getElementById("inFim").value),
+          justificativa: document.getElementById("inJust").value.trim(),
+        }),
+      });
+      closeModal();
+      await loadNotasFiscais();
+      toast("Numeração inutilizada!", "ok");
+    } catch (err) { toast(err.message, "error"); }
+  });
+}
+
+function openEmitFiscalModal() {
+  openModal(
+    "Emitir NFC-e / NF-e de Venda",
+    `<form id="emitFiscForm">
+      <div class="form-row">
+        <div class="field"><label>ID da Venda</label><input id="efSaleId" type="number" min="1" required /></div>
+        <div class="field"><label>Modelo</label><select id="efMod"><option value="65">NFC-e (65)</option><option value="55">NF-e (55)</option></select></div>
+      </div>
+      <div class="field" style="margin-bottom:12px;"><label>CPF/CNPJ do consumidor (opcional)</label><input id="efDoc" type="text" /></div>
+      <button type="submit" class="btn btn-primary btn-block">Emitir Documento Fiscal</button>
+    </form>`
+  );
+  document.getElementById("emitFiscForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      const doc = await api("/fiscal/emitir", {
+        method: "POST",
+        body: JSON.stringify({
+          sale_id: Number(document.getElementById("efSaleId").value),
+          modelo: document.getElementById("efMod").value,
+          cpf_cnpj: document.getElementById("efDoc").value.trim() || null,
+        }),
+      });
+      closeModal();
+      await loadNotasFiscais();
+      toast(`Nota #${doc.numero} emitida (${doc.modo})!`, "ok");
+    } catch (err) { toast(err.message, "error"); }
+  });
+}
+
+function cancelFiscalModal(docId, num) {
+  openModal(
+    `Cancelar Nota #${num}`,
+    `<form id="cancFiscForm">
+      <div class="field" style="margin-bottom:12px;"><label>Justificativa (mín. 15 caracteres)</label><input id="cfJust" type="text" minlength="15" value="Cancelamento solicitado pelo cliente no caixa" required /></div>
+      <button type="submit" class="btn btn-danger btn-block">Confirmar Cancelamento Fiscal</button>
+    </form>`
+  );
+  document.getElementById("cancFiscForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      await api("/fiscal/cancelar", {
+        method: "POST",
+        body: JSON.stringify({ fiscal_id: docId, justificativa: document.getElementById("cfJust").value.trim() }),
+      });
+      closeModal();
+      await loadNotasFiscais();
+      toast(`Nota #${num} cancelada.`, "ok");
+    } catch (err) { toast(err.message, "error"); }
+  });
+}
+
+/* ======================== 7. ENTRADA DE NF-e (DRAG-AND-DROP + CONFERÊNCIA + CSV) ======================== */
+function setupNfeDropzoneOnce() {
+  const dz = document.getElementById("nfeDropzone");
+  const inp = document.getElementById("nfeFileInput");
+  if (!dz || dz.dataset.bound) return;
+  dz.dataset.bound = "1";
+
+  dz.addEventListener("dragover", (e) => { e.preventDefault(); dz.classList.add("dragover"); });
+  dz.addEventListener("dragleave", () => dz.classList.remove("dragover"));
+  dz.addEventListener("drop", (e) => {
+    e.preventDefault();
+    dz.classList.remove("dragover");
+    const file = e.dataTransfer?.files?.[0];
+    if (file) handleEntradaFile(file);
+  });
+  inp.addEventListener("change", () => {
+    const file = inp.files?.[0];
+    if (file) handleEntradaFile(file);
+    inp.value = "";
+  });
+}
+
+async function loadEntradaNfeTab() {
+  setupNfeDropzoneOnce();
+  await loadImportedNfes();
+}
+
+async function handleEntradaFile(file) {
+  const name = (file.name || "").toLowerCase();
+  const text = await file.text();
+  if (name.endsWith(".csv")) {
+    try {
+      const res = await api("/nfe/importar-planilha", {
+        method: "POST",
+        body: JSON.stringify({ csv_content: text }),
+      });
+      toast(`Planilha importada: ${res.criados} criados, ${res.atualizados} atualizados!`, "ok");
+      await loadCatalogProducts();
+    } catch (err) { toast(err.message, "error"); }
+    return;
+  }
+  await runNfePreviewFromText(text);
+}
+
+async function runNfePreviewFromText(xmlText) {
+  try {
+    const prev = await api("/nfe/preview", {
+      method: "POST",
+      body: JSON.stringify({ xml_content: xmlText }),
+    });
+    state.pendingNfeXml = xmlText;
+    state.pendingNfePreview = prev;
+    renderNfePreviewCard(prev);
+  } catch (err) { toast(err.message, "error"); }
+}
+
+function renderNfePreviewCard(prev) {
+  const card = document.getElementById("nfePreviewCard");
+  card.classList.remove("hidden");
+  card.innerHTML = `
+    <div class="card-header">
+      <div>
+        <div class="card-title">Conferência prévia — NF-e nº ${escapeHtml(prev.numero)} (Série ${escapeHtml(prev.serie)})</div>
+        <div class="card-subtitle">Fornecedor: <strong>${escapeHtml(prev.fornecedor.nome)}</strong> (${fmtCnpj(prev.fornecedor.cnpj)}) · Total da nota: <strong>${fmtBRL(prev.valor_total)}</strong></div>
+      </div>
+      <div class="btn-row">
+        <button type="button" class="btn btn-outline btn-sm" onclick="document.getElementById('nfePreviewCard').classList.add('hidden')">Cancelar</button>
+        <button type="button" class="btn btn-success btn-sm" ${prev.ja_importada ? "disabled" : ""} onclick="confirmReviewedNfe()">Confirmar e subir estoque</button>
+      </div>
+    </div>
+    ${prev.ja_importada ? `<div class="alert-box alert-danger">Esta NF-e (chave ${escapeHtml(prev.chave_acesso)}) já foi importada antes e está bloqueada contra duplicidade.</div>` : ""}
+    ${prev.alertas_prejuizo > 0 ? `<div class="alert-box alert-warn"><strong>Atenção:</strong> ${prev.alertas_prejuizo} item(ns) estão com preço de venda abaixo do custo real! Ajuste o preço abaixo antes de confirmar.</div>` : ""}
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Item da Nota</th><th>Qtd</th><th>Custo Nota</th><th>IPI/Frete/Desc</th><th>Custo Real</th><th>Preço Venda (editável)</th><th>Situação</th></tr>
+        </thead>
+        <tbody>
+          ${prev.itens
+            .map(
+              (it) => `<tr style="${it.alerta_prejuizo ? "background:var(--danger-soft);" : ""}">
+              <td><strong>${escapeHtml(it.xProd)}</strong><div class="muted" style="font-size:11px;">Cód. ${escapeHtml(it.cProd)} · EAN ${escapeHtml(it.cEAN || "-")} · NCM ${escapeHtml(it.NCM || "-")}</div></td>
+              <td class="tabular">${it.qCom} ${escapeHtml(it.uCom)}</td>
+              <td class="tabular">${fmtBRL(it.vUnCom)}</td>
+              <td class="tabular muted">+${fmtBRL(it.vIPI + it.vFrete)} / −${fmtBRL(it.vDesc)}</td>
+              <td class="tabular"><strong>${fmtBRL(it.custo_real_unitario)}</strong></td>
+              <td><input type="number" step="0.01" min="0.01" class="js-nfe-price" data-cprod="${escapeHtml(it.cProd)}" value="${Number(it.preco_sugerido).toFixed(2)}" style="width:104px;padding:6px;" /></td>
+              <td>${it.alerta_prejuizo ? '<span class="badge badge-red">PREJUÍZO</span>' : `<span class="badge ${it.acao === "NOVO_PRODUTO" ? "badge-amber" : "badge-green"}">${it.acao === "NOVO_PRODUTO" ? "Novo" : "Atualiza"} (${it.margem_projetada_pct}%)</span>`}</td>
+            </tr>`
+            )
+            .join("")}
+        </tbody>
+      </table>
+    </div>
+  `;
+}
+
+async function confirmReviewedNfe() {
+  if (!state.pendingNfeXml) return;
+  const overrides = {};
+  document.querySelectorAll(".js-nfe-price").forEach((inp) => {
+    const cprod = inp.getAttribute("data-cprod");
+    overrides[cprod] = { preco_venda: Number(inp.value) };
+  });
+  try {
+    const res = await api("/nfe/confirmar", {
+      method: "POST",
+      body: JSON.stringify({ xml_content: state.pendingNfeXml, overrides }),
+    });
+    document.getElementById("nfePreviewCard").classList.add("hidden");
+    state.pendingNfeXml = null;
+    await loadImportedNfes();
+    toast(`NF-e #${res.numero} importada! ${res.produtos_criados.length} novo(s), ${res.produtos_atualizados.length} atualizado(s), ${res.contas_pagar_geradas.length} conta(s) gerada(s).`, "ok");
+  } catch (err) { toast(err.message, "error"); }
+}
+
+function downloadCsvTemplate() {
+  downloadAuthFile("/nfe/modelo-planilha", "modelo_entrada_nortepdv.csv");
+}
+
+function loadSampleNfePreview() {
+  const num = String(Math.floor(1000 + Math.random() * 8999));
+  const chave = `352612112223330001815500100000${num}1000000001`;
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<nfeProc xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00">
+  <NFe><infNFe Id="NFe${chave}" versao="4.00">
+    <ide><nNF>${num}</nNF><serie>1</serie><dhEmi>2026-12-10T10:00:00-03:00</dhEmi></ide>
+    <emit><CNPJ>11222333000181</CNPJ><xNome>DISTRIBUIDORA NORTE ALIMENTOS LTDA</xNome></emit>
+    <det nItem="1"><prod><cProd>REF-2L</cProd><cEAN>7894900011517</cEAN><xProd>Refrigerante Cola 2L</xProd><NCM>22021000</NCM><CFOP>5102</CFOP><uCom>UN</uCom><qCom>12</qCom><vUnCom>6.00</vUnCom><vProd>72.00</vProd><vFrete>6.00</vFrete></prod><imposto><IPI><IPITrib><vIPI>3.60</vIPI></IPITrib></IPI></imposto></det>
+    <total><ICMSTot><vNF>81.60</vNF></ICMSTot></total>
+    <cobr><dup><nDup>001</nDup><dVenc>2027-01-10</dVenc><vDup>81.60</vDup></dup></cobr>
+  </infNFe></NFe>
+</nfeProc>`;
+  runNfePreviewFromText(xml);
+}
+
+async function loadImportedNfes() {
+  try {
+    const rows = await api("/nfe/importadas");
+    const body = document.getElementById("nfeImportedBody");
+    body.innerHTML = rows.length
+      ? rows.map((n) => `<tr><td><strong>${escapeHtml(n.numero)} / ${escapeHtml(n.serie)}</strong></td><td>${escapeHtml(n.nome_emitente)}<div class="muted" style="font-size:11px;">${fmtCnpj(n.cnpj_emitente)}</div></td><td class="tabular"><strong>${fmtBRL(n.valor_total)}</strong></td><td style="font-size:11px;">${escapeHtml(n.chave_acesso)}</td><td>${fmtDate(n.data_importacao)}</td></tr>`).join("")
+      : `<tr><td colspan="5" class="muted" style="text-align:center;padding:18px;">Nenhuma NF-e importada ainda.</td></tr>`;
+  } catch (err) { toast(err.message, "error"); }
+}
+
+/* ======================== 8. FINANCEIRO & DRE ======================== */
+function switchFinSub(sub) {
+  document.querySelectorAll("#finSubTabs .pill-tab").forEach((b) => b.classList.toggle("active", b.getAttribute("data-fsub") === sub));
+  ["dre", "contas", "despesas", "fornecedores"].forEach((k) => {
+    document.getElementById(`fin-${k}`).classList.toggle("hidden", k !== sub);
+  });
+  if (sub === "dre") loadDre();
+  if (sub === "contas") loadPayables();
+  if (sub === "despesas") loadExpenses();
+  if (sub === "fornecedores") loadSuppliers();
+}
+
+async function loadFinanceiroTab() {
+  const now = new Date();
+  const yEl = document.getElementById("dreYear");
+  const mEl = document.getElementById("dreMonth");
+  if (yEl && !yEl.value) yEl.value = String(now.getFullYear());
+  if (mEl && !mEl.value) mEl.value = String(now.getMonth() + 1);
+  await loadDre();
+}
+
+async function loadDre() {
+  const ano = Number(document.getElementById("dreYear").value || new Date().getFullYear());
+  const mes = Number(document.getElementById("dreMonth").value || (new Date().getMonth() + 1));
+  try {
+    const r = await api(`/financeiro/dre?ano=${ano}&mes=${mes}`);
+    document.getElementById("dreKpis").innerHTML = `
+      <div class="kpi"><div class="kpi-label">Receita Bruta</div><div class="kpi-val tabular">${fmtBRL(r.receita_total)}</div><div class="kpi-desc">${r.quantidade_vendas} venda(s) concluída(s)</div></div>
+      <div class="kpi"><div class="kpi-label">CMV (Custo)</div><div class="kpi-val tabular">${fmtBRL(r.cmv)}</div><div class="kpi-desc">Lucro bruto: ${fmtBRL(r.lucro_bruto)} (${r.margem_bruta_pct}%)</div></div>
+      <div class="kpi"><div class="kpi-label">Despesas + Impostos</div><div class="kpi-val tabular">${fmtBRL(r.despesas_total + r.impostos)}</div><div class="kpi-desc">Desp.: ${fmtBRL(r.despesas_total)} · Imp. est.: ${fmtBRL(r.impostos)}</div></div>
+      <div class="kpi"><div class="kpi-label">Lucro Líquido</div><div class="kpi-val tabular" style="color:${r.lucro_liquido >= 0 ? "var(--success)" : "var(--danger)"};">${fmtBRL(r.lucro_liquido)}</div><div class="kpi-desc">Margem líquida: ${r.margem_liquida_pct}%</div></div>
+    `;
+    const cats = Object.entries(r.despesas_por_categoria || {});
+    document.getElementById("dreCategories").innerHTML = cats.length
+      ? `<table><thead><tr><th>Categoria de Despesa</th><th class="text-right">Total no Mês</th></tr></thead><tbody>${cats.map(([c, v]) => `<tr><td>${escapeHtml(c)}</td><td class="tabular text-right">${fmtBRL(v)}</td></tr>`).join("")}</tbody></table>`
+      : `<div class="muted">Sem despesas lançadas neste mês.</div>`;
+  } catch (err) { toast(err.message, "error"); }
+}
+
+async function loadPayables() {
+  try {
+    const rows = await api("/financeiro/contas-pagar");
+    const aberto = rows.filter((p) => p.status !== "PAGO").reduce((a, b) => a + (b.valor_original - b.valor_pago), 0);
+    const venc = rows.filter((p) => p.status === "VENCIDO").reduce((a, b) => a + (b.valor_original - b.valor_pago), 0);
+    const pagas = rows.filter((p) => p.status === "PAGO").reduce((a, b) => a + b.valor_pago, 0);
+    document.getElementById("payablesKpis").innerHTML = `
+      <div class="kpi"><div class="kpi-label">Em aberto</div><div class="kpi-val tabular">${fmtBRL(aberto)}</div></div>
+      <div class="kpi"><div class="kpi-label">Vencidas</div><div class="kpi-val tabular" style="color:var(--danger);">${fmtBRL(venc)}</div></div>
+      <div class="kpi"><div class="kpi-label">Pagas</div><div class="kpi-val tabular" style="color:var(--success);">${fmtBRL(pagas)}</div></div>
+    `;
+    document.getElementById("payablesBody").innerHTML = rows.length
+      ? rows.map((p) => `<tr><td><strong>${escapeHtml(p.numero_documento)}</strong></td><td>${fmtShortDate(p.data_vencimento)}</td><td class="tabular">${fmtBRL(p.valor_original)}</td><td class="tabular">${fmtBRL(p.valor_pago)}</td><td><span class="badge ${p.status === "PAGO" ? "badge-green" : p.status === "VENCIDO" ? "badge-red" : "badge-amber"}">${escapeHtml(p.status)}</span></td><td>${p.status !== "PAGO" ? `<button type="button" class="btn btn-success btn-sm" onclick="payPayable(${p.id}, ${p.valor_original})">Baixar pagamento</button>` : "-"}</td></tr>`).join("")
+      : `<tr><td colspan="6" class="muted">Nenhuma conta a pagar cadastrada.</td></tr>`;
+  } catch (err) { toast(err.message, "error"); }
+}
+
+async function payPayable(id, valor) {
+  try {
+    await api(`/financeiro/contas-pagar/${id}/pagar`, { method: "POST", body: JSON.stringify({ valor_pago: valor }) });
+    toast("Conta baixada (registrada no Livro Caixa)!", "ok");
+    await loadPayables();
+  } catch (err) { toast(err.message, "error"); }
+}
+
+function openNewPayableModal() {
+  openModal(
+    "Lançar Conta a Pagar",
+    `<form id="npayForm">
+      <div class="form-row">
+        <div class="field"><label>Documento / Descrição</label><input id="pyDoc" type="text" required placeholder="Ex.: Boleto distribuidora" /></div>
+        <div class="field"><label>Valor (R$)</label><input id="pyVal" type="number" step="0.01" min="0.01" required /></div>
+        <div class="field"><label>Vencimento</label><input id="pyVenc" type="date" required /></div>
+      </div>
+      <button type="submit" class="btn btn-primary btn-block">Lançar Conta</button>
+    </form>`
+  );
+  document.getElementById("npayForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      await api("/financeiro/contas-pagar", {
+        method: "POST",
+        body: JSON.stringify({
+          numero_documento: document.getElementById("pyDoc").value.trim(),
+          valor_original: Number(document.getElementById("pyVal").value),
+          data_vencimento: document.getElementById("pyVenc").value,
+        }),
+      });
+      closeModal();
+      await loadPayables();
+      toast("Conta a pagar lançada!", "ok");
+    } catch (err) { toast(err.message, "error"); }
+  });
+}
+
+async function loadExpenses() {
+  try {
+    const rows = await api("/financeiro/despesas");
+    document.getElementById("expensesBody").innerHTML = rows.length
+      ? rows.map((e) => `<tr><td><strong>${escapeHtml(e.descricao)}</strong></td><td>${escapeHtml(e.categoria)}</td><td>${fmtShortDate(e.data_vencimento)}</td><td class="tabular">${fmtBRL(e.valor)}</td><td>${e.recorrente ? escapeHtml(e.periodicidade || "Sim") : "Não"}</td><td>${e.data_pagamento ? fmtShortDate(e.data_pagamento) : '<span class="badge badge-amber">Aberto</span>'}</td></tr>`).join("")
+      : `<tr><td colspan="6" class="muted">Nenhuma despesa cadastrada.</td></tr>`;
+  } catch (err) { toast(err.message, "error"); }
+}
+
+function openNewExpenseModal() {
+  openModal(
+    "Nova Despesa Operacional",
+    `<form id="nexpForm">
+      <div class="form-row">
+        <div class="field"><label>Descrição</label><input id="exDesc" type="text" required /></div>
+        <div class="field"><label>Categoria</label><input id="exCat" type="text" value="Operacional" required /></div>
+      </div>
+      <div class="form-row">
+        <div class="field"><label>Valor (R$)</label><input id="exVal" type="number" step="0.01" min="0.01" required /></div>
+        <div class="field"><label>Vencimento</label><input id="exVenc" type="date" required /></div>
+        <div class="field"><label>Data pagamento (se paga)</label><input id="exPag" type="date" /></div>
+      </div>
+      <button type="submit" class="btn btn-primary btn-block">Salvar Despesa</button>
+    </form>`
+  );
+  document.getElementById("nexpForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      await api("/financeiro/despesas", {
+        method: "POST",
+        body: JSON.stringify({
+          descricao: document.getElementById("exDesc").value.trim(),
+          categoria: document.getElementById("exCat").value.trim(),
+          valor: Number(document.getElementById("exVal").value),
+          data_vencimento: document.getElementById("exVenc").value,
+          data_pagamento: document.getElementById("exPag").value || null,
+          gerar_conta_pagar: true,
+        }),
+      });
+      closeModal();
+      await loadExpenses();
+      toast("Despesa registrada!", "ok");
+    } catch (err) { toast(err.message, "error"); }
+  });
+}
+
+async function loadSuppliers() {
+  try {
+    const rows = await api("/financeiro/fornecedores");
+    document.getElementById("suppliersBody").innerHTML = rows.length
+      ? rows.map((s) => `<tr><td><strong>${escapeHtml(s.nome)}</strong></td><td>${fmtCnpj(s.cnpj)}</td><td>${escapeHtml(s.contato || "-")}</td><td>${s.prazo_pagamento} dias</td></tr>`).join("")
+      : `<tr><td colspan="4" class="muted">Nenhum fornecedor cadastrado.</td></tr>`;
+  } catch (err) { toast(err.message, "error"); }
+}
+
+function openNewSupplierModal() {
+  openModal(
+    "Novo Fornecedor",
+    `<form id="nsupForm">
+      <div class="form-row">
+        <div class="field"><label>Razão Social / Nome</label><input id="spNome" type="text" required /></div>
+        <div class="field"><label>CNPJ</label><input id="spCnpj" type="text" required /></div>
+      </div>
+      <div class="form-row">
+        <div class="field"><label>Contato</label><input id="spCont" type="text" /></div>
+        <div class="field"><label>Prazo (dias)</label><input id="spPrazo" type="number" value="30" /></div>
+      </div>
+      <button type="submit" class="btn btn-primary btn-block">Cadastrar Fornecedor</button>
+    </form>`
+  );
+  document.getElementById("nsupForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      await api("/financeiro/fornecedores", {
+        method: "POST",
+        body: JSON.stringify({
+          nome: document.getElementById("spNome").value.trim(),
+          cnpj: document.getElementById("spCnpj").value.trim(),
+          contato: document.getElementById("spCont").value.trim() || null,
+          prazo_pagamento: Number(document.getElementById("spPrazo").value || 30),
+        }),
+      });
+      closeModal();
+      await loadSuppliers();
+      toast("Fornecedor cadastrado!", "ok");
+    } catch (err) { toast(err.message, "error"); }
+  });
+}
+
+/* ======================== 9. TRIBUTAÇÃO (GRUPOS FISCAIS + MOTOR DE IMPOSTOS) ======================== */
+async function loadTributacaoTab() {
+  try {
+    const d = await api("/tributacao/grupos");
+    state.fiscalGroups = d.grupos || [];
+    document.getElementById("tribKpis").innerHTML = `
+      <div class="kpi"><div class="kpi-label">Grupos fiscais</div><div class="kpi-val tabular">${d.total_grupos}</div><div class="kpi-desc">${d.conferidos_contador} conferido(s) pelo contador.</div></div>
+      <div class="kpi"><div class="kpi-label">Grupo padrão</div><div class="kpi-val" style="font-size:17px;">${escapeHtml(d.grupo_padrao_nome)}</div><div class="kpi-desc">Aplicado a produtos sem classificação específica.</div></div>
+      <div class="kpi"><div class="kpi-label">Produtos sem grupo</div><div class="kpi-val tabular">${d.produtos_sem_grupo}</div><div class="kpi-desc">Saem automaticamente pelo grupo padrão.</div></div>
+    `;
+    document.getElementById("fiscalGroupsList").innerHTML = d.grupos
+      .map(
+        (g) => `
+      <div class="health-row">
+        <div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <strong>${escapeHtml(g.nome)}</strong>
+            ${g.padrao ? '<span class="badge badge-blue">Padrão</span>' : ""}
+            <span class="badge badge-gray">CSOSN/CST ${escapeHtml(g.csosn_cst)}</span>
+            <span class="badge badge-gray">CFOP ${escapeHtml(g.cfop_padrao)}</span>
+            <span class="badge badge-gray">PIS/COFINS ${escapeHtml(g.pis_cofins_cst)}</span>
+            ${g.st_recolhida ? '<span class="badge badge-green">ST recolhida</span>' : ""}
+            ${g.monofasico ? '<span class="badge badge-amber">Monofásico</span>' : ""}
+          </div>
+          <div class="muted" style="margin-top:4px;">${escapeHtml(g.descricao || "")}</div>
+        </div>
+        <div class="btn-row">
+          <span class="badge badge-blue">${g.quantidade_produtos} prod.</span>
+          <button type="button" class="btn btn-outline btn-sm" onclick="toggleGroupChecked(${g.id}, ${!g.conferido_contador})">${g.conferido_contador ? "✓ Conferido" : "Marcar conferido"}</button>
+          ${d.produtos_sem_grupo > 0 ? `<button type="button" class="btn btn-primary btn-sm" onclick="assignGroupToUnassigned(${g.id})">Aplicar aos sem grupo</button>` : ""}
+        </div>
+      </div>`
+      )
+      .join("");
+  } catch (err) { toast(err.message, "error"); }
+}
+
+async function applyRamoPreset() {
+  const ramo = document.getElementById("ramoPresetSelect").value;
+  try {
+    const r = await api("/tributacao/grupos/modelos-ramo", { method: "POST", body: JSON.stringify({ ramo }) });
+    toast(`Modelos de ${r.ramo} carregados (${r.criados} novo(s)).`, "ok");
+    await loadTributacaoTab();
+  } catch (err) { toast(err.message, "error"); }
+}
+
+async function toggleGroupChecked(id, checked) {
+  try {
+    await api(`/tributacao/grupos/${id}`, { method: "PUT", body: JSON.stringify({ conferido_contador: checked }) });
+    await loadTributacaoTab();
+  } catch (err) { toast(err.message, "error"); }
+}
+
+async function assignGroupToUnassigned(id) {
+  try {
+    const r = await api("/tributacao/grupos/aplicar-em-massa", { method: "POST", body: JSON.stringify({ fiscal_group_id: id, somente_sem_grupo: true }) });
+    toast(`${r.produtos_atualizados} produto(s) vinculado(s) a "${r.grupo_nome}"!`, "ok");
+    await loadTributacaoTab();
+  } catch (err) { toast(err.message, "error"); }
+}
+
+function openNewFiscalGroupModal() {
+  openModal(
+    "Novo Grupo Fiscal",
+    `<form id="nfgForm">
+      <div class="field" style="margin-bottom:10px;"><label>Nome do Grupo</label><input id="fgNome" type="text" required placeholder="Ex.: Bebidas geladas (ST)" /></div>
+      <div class="field" style="margin-bottom:10px;"><label>Descrição</label><input id="fgDesc" type="text" /></div>
+      <div class="form-row">
+        <div class="field"><label>CSOSN / CST ICMS</label><input id="fgCsosn" type="text" value="102" required /></div>
+        <div class="field"><label>CFOP Padrão</label><input id="fgCfop" type="text" value="5102" required /></div>
+        <div class="field"><label>CST PIS/COFINS</label><input id="fgPis" type="text" value="49" required /></div>
+      </div>
+      <div class="btn-row" style="margin-bottom:12px;">
+        <label style="display:flex;align-items:center;gap:6px;font-size:13px;"><input type="checkbox" id="fgSt" /> ICMS-ST recolhida</label>
+        <label style="display:flex;align-items:center;gap:6px;font-size:13px;"><input type="checkbox" id="fgMono" /> PIS/COFINS Monofásico</label>
+      </div>
+      <button type="submit" class="btn btn-primary btn-block">Criar Grupo Fiscal</button>
+    </form>`
+  );
+  document.getElementById("nfgForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      await api("/tributacao/grupos", {
+        method: "POST",
+        body: JSON.stringify({
+          nome: document.getElementById("fgNome").value.trim(),
+          descricao: document.getElementById("fgDesc").value.trim() || null,
+          csosn_cst: document.getElementById("fgCsosn").value.trim(),
+          cfop_padrao: document.getElementById("fgCfop").value.trim(),
+          pis_cofins_cst: document.getElementById("fgPis").value.trim(),
+          st_recolhida: Boolean(document.getElementById("fgSt").checked),
+          monofasico: Boolean(document.getElementById("fgMono").checked),
+        }),
+      });
+      closeModal();
+      await loadTributacaoTab();
+      toast("Grupo fiscal criado!", "ok");
+    } catch (err) { toast(err.message, "error"); }
+  });
+}
+
+async function runTaxComparison() {
+  try {
+    const r = await api("/impostos/comparar", {
+      method: "POST",
+      body: JSON.stringify({
+        receita_mes: Number(document.getElementById("taxReceita").value || 0),
+        faturamento_12m: Number(document.getElementById("taxRbt12").value || 0),
+        anexo: document.getElementById("taxAnexo").value,
+        despesas_dedutiveis: Number(document.getElementById("taxDespesas").value || 0),
+        creditos_pis_cofins: Number(document.getElementById("taxCreditos").value || 0),
+      }),
+    });
+    document.getElementById("taxResultBox").innerHTML = `
+      <div class="alert-box alert-success"><strong>Melhor regime estimado:</strong> ${escapeHtml(r.melhor_regime)} (${fmtBRL(r.menor_imposto)}/mês) · Economia máxima de <strong>${fmtBRL(r.economia_maxima_mensal)}/mês</strong>.</div>
+      <table><thead><tr><th>Regime</th><th>Elegível</th><th>Alíquota Efetiva</th><th>Imposto Mensal</th><th>Memória de Cálculo</th></tr></thead><tbody>
+        ${r.comparativo.map((c) => `<tr><td><strong>${escapeHtml(c.regime)}</strong></td><td><span class="badge ${c.elegivel ? "badge-green" : "badge-red"}">${c.elegivel ? "Sim" : "Excede teto"}</span></td><td class="tabular">${c.aliquota}%</td><td class="tabular"><strong>${fmtBRL(c.imposto)}</strong></td><td class="muted" style="font-size:11.5px;">${escapeHtml(c.memoria)}</td></tr>`).join("")}
+      </tbody></table>
+      <div class="muted" style="margin-top:8px;">${escapeHtml(r.aviso_contador)}</div>
+    `;
+  } catch (err) { toast(err.message, "error"); }
+}
+
+/* ======================== 10. CONTADOR (ZIP + INVENTÁRIO + LIVRO CAIXA) ======================== */
+async function loadContadorTab() {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, "0");
+  const todayIso = now.toISOString().slice(0, 10);
+  if (!document.getElementById("contZipYear").value) document.getElementById("contZipYear").value = String(y);
+  if (!document.getElementById("contZipMonth").value) document.getElementById("contZipMonth").value = String(now.getMonth() + 1);
+  if (!document.getElementById("contInvDate").value) document.getElementById("contInvDate").value = todayIso;
+  if (!document.getElementById("lcInicio").value) document.getElementById("lcInicio").value = `${y}-${m}-01`;
+  if (!document.getElementById("lcFim").value) document.getElementById("lcFim").value = todayIso;
+  await loadLivroCaixa();
+}
+
+function downloadAccountantZip() {
+  const ano = Number(document.getElementById("contZipYear").value || new Date().getFullYear());
+  const mes = Number(document.getElementById("contZipMonth").value || (new Date().getMonth() + 1));
+  downloadAuthFile(`/contador/pacote-zip?ano=${ano}&mes=${mes}`, `pacote_contador_${ano}_${String(mes).padStart(2, "0")}.zip`);
+}
+
+async function loadInventoryBook() {
+  const d = document.getElementById("contInvDate").value;
+  try {
+    const inv = await api(`/contador/inventario${d ? `?data_corte=${d}` : ""}`);
+    const card = document.getElementById("contInvResultCard");
+    card.classList.remove("hidden");
+    card.innerHTML = `
+      <div class="card-header">
+        <div>
+          <div class="card-title">Livro Registro de Inventário — Corte ${fmtShortDate(inv.data_corte)}</div>
+          <div class="card-subtitle">${inv.produtos_com_estoque} produto(s) com saldo positivo · Valor total a custo: <strong>${fmtBRL(inv.valor_total_inventario)}</strong></div>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table><thead><tr><th>Código</th><th>Produto</th><th>NCM</th><th>Qtd</th><th>Custo Un.</th><th class="text-right">Total</th></tr></thead><tbody>
+          ${inv.itens.length ? inv.itens.map((it) => `<tr><td>${escapeHtml(it.codigo)}</td><td><strong>${escapeHtml(it.nome)}</strong></td><td>${escapeHtml(it.ncm)}</td><td class="tabular">${it.quantidade} ${escapeHtml(it.unidade)}</td><td class="tabular">${fmtBRL(it.custo_unitario)}</td><td class="tabular text-right"><strong>${fmtBRL(it.valor_total)}</strong></td></tr>`).join("") : '<tr><td colspan="6" class="muted">Nenhum produto com estoque na data escolhida.</td></tr>'}
+        </tbody></table>
+      </div>`;
+  } catch (err) { toast(err.message, "error"); }
+}
+
+function downloadInventory(fmt) {
+  const d = document.getElementById("contInvDate").value;
+  downloadAuthFile(`/contador/inventario/${fmt}${d ? `?data_corte=${d}` : ""}`, `inventario.${fmt}`);
+}
+
+async function loadLivroCaixa() {
+  const ini = document.getElementById("lcInicio").value;
+  const fim = document.getElementById("lcFim").value;
+  try {
+    const r = await api(`/financeiro/livro-caixa?data_inicio=${ini}&data_fim=${fim}`);
+    document.getElementById("lcKpis").innerHTML = `
+      <div class="kpi"><div class="kpi-label">Saldo anterior</div><div class="kpi-val tabular">${fmtBRL(r.saldo_anterior || 0)}</div><div class="kpi-desc">Transportado de antes de ${fmtShortDate(r.data_inicio)}.</div></div>
+      <div class="kpi"><div class="kpi-label">Entradas</div><div class="kpi-val tabular" style="color:var(--success);">${fmtBRL(r.total_entradas)}</div><div class="kpi-desc">Vendas, fiado recebido e suprimentos.</div></div>
+      <div class="kpi"><div class="kpi-label">Saídas</div><div class="kpi-val tabular" style="color:var(--danger);">${fmtBRL(r.total_saidas)}</div><div class="kpi-desc">Sangrias, contas pagas e despesas.</div></div>
+      <div class="kpi"><div class="kpi-label">Saldo final</div><div class="kpi-val tabular">${fmtBRL(r.saldo_final)}</div><div class="kpi-desc">Posição ao fim de ${fmtShortDate(r.data_fim)}.</div></div>
+    `;
+    const body = document.getElementById("lcBody");
+    body.innerHTML = r.lancamentos.length
+      ? r.lancamentos.map((l) => `<tr><td>${fmtDate(l.data)}</td><td><span class="badge ${l.tipo === "ENTRADA" ? "badge-green" : "badge-red"}">${escapeHtml(l.tipo)}</span></td><td>${escapeHtml(l.origem)}</td><td>${escapeHtml(l.descricao)}</td><td class="tabular">${fmtBRL(l.valor)}</td><td class="tabular"><strong>${fmtBRL(l.saldo_acumulado)}</strong></td></tr>`).join("")
+      : `<tr><td colspan="6" class="muted" style="text-align:center;padding:18px;">Nenhum lançamento no período. Saldo transportado: ${fmtBRL(r.saldo_anterior || 0)}.</td></tr>`;
+  } catch (err) { toast(err.message, "error"); }
+}
+
+function downloadLivroCaixa(fmt) {
+  const ini = document.getElementById("lcInicio").value;
+  const fim = document.getElementById("lcFim").value;
+  downloadAuthFile(`/contador/livro-caixa/${fmt}?data_inicio=${ini}&data_fim=${fim}`, `livro_caixa.${fmt}`);
+}
+
+/* ======================== 11. EMPRESA E FISCAL ======================== */
+async function loadEmpresaFiscal() {
+  try {
+    const [st, health] = await Promise.all([api("/configuracoes/loja"), api("/configuracoes/saude-fiscal")]);
+    state.storeSettings = st;
+    applyStoreBranding(st);
+
+    document.getElementById("fiscalHealthList").innerHTML = health.itens
+      .map((i) => {
+        const cls = i.status === "OK" ? "badge-green" : i.status === "CRITICO" ? "badge-red" : "badge-amber";
+        const lbl = i.status === "OK" ? "Pronto" : i.status === "CRITICO" ? "Ação urgente" : "Atenção";
+        return `<div class="health-row"><div><strong>${escapeHtml(i.titulo)}</strong><div class="muted" style="margin-top:3px;">${escapeHtml(i.detalhe)}</div></div><span class="badge ${cls}">${lbl}</span></div>`;
+      })
+      .join("");
+
+    document.getElementById("cfgNomeFantasia").value = st.nome_fantasia || "";
+    document.getElementById("cfgRazaoSocial").value = st.razao_social || "";
+    document.getElementById("cfgCnpj").value = st.cnpj || "";
+    document.getElementById("cfgIe").value = st.inscricao_estadual || "";
+    document.getElementById("cfgEndereco").value = st.endereco || "";
+    document.getElementById("cfgCidadeUf").value = st.cidade_uf || "";
+    document.getElementById("cfgUf").value = st.uf || "SP";
+    document.getElementById("cfgTelefone").value = st.telefone || "";
+    document.getElementById("cfgRegime").value = st.regime_tributario || "SIMPLES";
+    document.getElementById("cfgAnexo").value = st.anexo_padrao || "I";
+    document.getElementById("cfgAmbiente").value = st.focus_ambiente || "homologacao";
+    document.getElementById("cfgSerieNfce").value = st.serie_nfce || 1;
+    document.getElementById("cfgFatAnt").value = st.faturamento_anterior_12m || 0;
+  } catch (err) { toast(err.message, "error"); }
+}
+
+async function testarSefaz() {
+  try {
+    const r = await api("/configuracoes/testar-sefaz", { method: "POST" });
+    toast(r.mensagem, "ok");
+  } catch (err) { toast(err.message, "error"); }
+}
+
+document.getElementById("empresaFiscalForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  try {
+    const st = await api("/configuracoes/loja", {
+      method: "PUT",
+      body: JSON.stringify({
+        nome_fantasia: document.getElementById("cfgNomeFantasia").value.trim(),
+        razao_social: document.getElementById("cfgRazaoSocial").value.trim(),
+        cnpj: document.getElementById("cfgCnpj").value.trim(),
+        inscricao_estadual: document.getElementById("cfgIe").value.trim() || null,
+        endereco: document.getElementById("cfgEndereco").value.trim(),
+        cidade_uf: document.getElementById("cfgCidadeUf").value.trim(),
+        uf: document.getElementById("cfgUf").value.trim().toUpperCase(),
+        telefone: document.getElementById("cfgTelefone").value.trim(),
+        regime_tributario: document.getElementById("cfgRegime").value,
+        anexo_padrao: document.getElementById("cfgAnexo").value,
+        focus_ambiente: document.getElementById("cfgAmbiente").value,
+        serie_nfce: Number(document.getElementById("cfgSerieNfce").value || 1),
+        faturamento_anterior_12m: Number(document.getElementById("cfgFatAnt").value || 0),
+      }),
+    });
+    state.storeSettings = st;
+    applyStoreBranding(st);
+    await loadEmpresaFiscal();
+    toast("Dados da empresa e fiscal gravados!", "ok");
+  } catch (err) { toast(err.message, "error"); }
+});
+
+/* ======================== 12. A LOJA (REGRAS, USUÁRIOS E BACKUP) ======================== */
+async function loadLojaTab() {
+  try {
+    const st = await api("/configuracoes/loja");
+    state.storeSettings = st;
+    document.getElementById("ruleMargem").value = st.margem_padrao_pct;
+    document.getElementById("ruleValidadeDias").value = st.dias_aviso_validade;
+    document.getElementById("ruleJurosFiado").value = st.juros_fiado_mensal_pct;
+    document.getElementById("rulePrazoFiado").value = st.prazo_fiado_padrao_dias;
+    document.getElementById("ruleEmitirNfce").checked = Boolean(st.emitir_nfce_ao_cobrar);
+    document.getElementById("ruleImprimirAuto").checked = Boolean(st.imprimir_automatico);
+
+    try {
+      const users = await api("/auth/users");
+      document.getElementById("usersBody").innerHTML = users
+        .map((u) => `<tr><td><strong>${escapeHtml(u.username)}</strong></td><td>${escapeHtml(u.nome)}</td><td><span class="badge badge-blue">${escapeHtml(u.role)}</span></td><td><span class="badge ${u.ativo ? "badge-green" : "badge-red"}">${u.ativo ? "Ativo" : "Inativo"}</span></td></tr>`)
+        .join("");
+    } catch {
+      document.getElementById("usersBody").innerHTML = `<tr><td colspan="4" class="muted">Apenas ADMIN visualiza a lista de usuários.</td></tr>`;
+    }
+  } catch (err) { toast(err.message, "error"); }
+}
+
+document.getElementById("lojaRulesForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  try {
+    const st = await api("/configuracoes/loja", {
+      method: "PUT",
+      body: JSON.stringify({
+        margem_padrao_pct: Number(document.getElementById("ruleMargem").value || 35),
+        dias_aviso_validade: Number(document.getElementById("ruleValidadeDias").value || 15),
+        juros_fiado_mensal_pct: Number(document.getElementById("ruleJurosFiado").value || 0),
+        prazo_fiado_padrao_dias: Number(document.getElementById("rulePrazoFiado").value || 30),
+        emitir_nfce_ao_cobrar: Boolean(document.getElementById("ruleEmitirNfce").checked),
+        imprimir_automatico: Boolean(document.getElementById("ruleImprimirAuto").checked),
+      }),
+    });
+    state.storeSettings = st;
+    toast("Regras operacionais da loja atualizadas!", "ok");
+  } catch (err) { toast(err.message, "error"); }
+});
+
+function openNewUserModal() {
+  openModal(
+    "Cadastrar Novo Usuário",
+    `<form id="newUsrForm">
+      <div class="form-row">
+        <div class="field"><label>Usuário (login)</label><input id="nuUser" type="text" required /></div>
+        <div class="field"><label>Nome</label><input id="nuNome" type="text" required /></div>
+      </div>
+      <div class="form-row">
+        <div class="field"><label>Senha</label><input id="nuPass" type="password" minlength="4" required /></div>
+        <div class="field"><label>Perfil</label><select id="nuRole"><option value="OPERADOR">OPERADOR</option><option value="GERENTE">GERENTE</option><option value="ADMIN">ADMIN</option></select></div>
+      </div>
+      <button type="submit" class="btn btn-primary btn-block">Criar Usuário</button>
+    </form>`
+  );
+  document.getElementById("newUsrForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      await api("/auth/users", {
+        method: "POST",
+        body: JSON.stringify({
+          username: document.getElementById("nuUser").value.trim(),
+          nome: document.getElementById("nuNome").value.trim(),
+          password: document.getElementById("nuPass").value,
+          role: document.getElementById("nuRole").value,
+        }),
+      });
+      closeModal();
+      await loadLojaTab();
+      toast("Usuário criado!", "ok");
+    } catch (err) { toast(err.message, "error"); }
+  });
+}
+
+async function runSqliteBackup() {
+  try {
+    const r = await api("/backup", { method: "POST" });
+    document.getElementById("backupResultBox").innerHTML = `<div class="alert-box alert-success"><strong>Backup concluído!</strong><br/>Arquivo: <code>${escapeHtml(r.arquivo)}</code> (${(r.tamanho_bytes / 1024).toFixed(1)} KB)</div>`;
+    toast("Backup SQLite criado!", "ok");
+  } catch (err) { toast(err.message, "error"); }
+}
+
+/* ======================== 13. AUDITORIA & 25 PONTOS ======================== */
+async function loadAuditoria() {
+  try {
+    const [trace, logs] = await Promise.all([api("/rastreabilidade"), api("/auditoria").catch(() => [])]);
+    document.getElementById("traceSummaryLine").textContent = `${trace.total_pontos} pontos mapeados · ${trace.cobertura_pct}% implementados no NortePDV.`;
+    document.getElementById("traceBody").innerHTML = trace.pontos
+      .map((p) => `<tr><td>${p.numero}</td><td><strong>${escapeHtml(p.ponto)}</strong></td><td>Seção ${escapeHtml(p.secao)}</td><td><span class="badge badge-green">${escapeHtml(p.status)}</span></td></tr>`)
+      .join("");
+
+    document.getElementById("auditBody").innerHTML = logs.length
+      ? logs.slice(0, 60).map((a) => `<tr><td>${fmtDate(a.data)}</td><td><span class="badge badge-blue">${escapeHtml(a.acao)}</span></td><td>${escapeHtml(a.username || "-")}</td><td>${escapeHtml(a.autorizado_por || "-")}</td><td class="muted" style="font-size:11.5px;max-width:360px;word-break:break-word;">${escapeHtml(a.detalhes)}</td></tr>`).join("")
+      : `<tr><td colspan="5" class="muted">Sem registros ou permissão restrita a GERENTE/ADMIN.</td></tr>`;
+  } catch (err) { toast(err.message, "error"); }
+}

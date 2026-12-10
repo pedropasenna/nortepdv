@@ -12,7 +12,23 @@ from fastapi.staticfiles import StaticFiles
 from app.auth import seed_default_users
 from app.config import STATIC_DIR, ensure_directories
 from app.database import SessionLocal, init_db
-from app.routes import audit, auth, cash, expiry, finance, fiscal, nfe, product, tax, traceability
+from app.routes import (
+    accountant,
+    audit,
+    auth,
+    cash,
+    customer,
+    dashboard,
+    expiry,
+    finance,
+    fiscal,
+    nfe,
+    product,
+    settings,
+    tax,
+    traceability,
+)
+from app.services.settings_service import seed_store_and_fiscal_defaults
 
 
 @asynccontextmanager
@@ -22,6 +38,7 @@ async def lifespan(_app: FastAPI):
     db = SessionLocal()
     try:
         seed_default_users(db)
+        seed_store_and_fiscal_defaults(db)
     finally:
         db.close()
     yield
@@ -50,13 +67,17 @@ def health():
 
 # Registro das rotas de todas as seções
 app.include_router(auth.router)
+app.include_router(dashboard.router)
 app.include_router(cash.router)
+app.include_router(customer.router)
 app.include_router(product.router)
 app.include_router(expiry.router)
 app.include_router(finance.router)
 app.include_router(nfe.router)
 app.include_router(tax.router)
 app.include_router(fiscal.router)
+app.include_router(accountant.router)
+app.include_router(settings.router)
 app.include_router(audit.router)
 app.include_router(traceability.router)
 

@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 
 from app.auth import get_current_user, require_permission, user_has_permission
 from app.database import get_db
-from app.models.product import Batch, Product, ProductStatus
+from app.models.product import Batch, Product, ProductStatus, StockMovement, StockMovementType
 from app.models.user import User
 from app.schemas.product import (
     BatchCreate,
@@ -52,6 +52,7 @@ def _serialize_product(product: Product, can_view_cost: bool) -> ProductOut:
         estoque_atual=product.estoque_atual,
         tipo_produto=product.tipo_produto,
         status=product.status,
+        fiscal_group_id=product.fiscal_group_id,
         batches=[BatchOut.model_validate(b) for b in product.batches],
     )
 
@@ -62,10 +63,12 @@ def list_products(
     categoria: str | None = Query(default=None),
     status_filtro: str | None = Query(default=None, alias="status"),
     tipo_produto: str | None = Query(default=None),
+    estoque_filtro: str | None = Query(default=None, description="todos | baixo | zerado"),
+    fiscal_group_id: int | None = Query(default=None),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    query = db.query(Product)
+    query = db.query(Product).filter(or_(Product.codigo_interno.is_(None), Product.codigo_interno != "__DIVERSO__"))
     if q:
         like = f"%{q.strip()}%"
         query = query.filter(
@@ -81,10 +84,71 @@ def list_products(
         query = query.filter(Product.status == status_filtro)
     if tipo_produto:
         query = query.filter(Product.tipo_produto == tipo_produto)
+    if estoque_filtro == "baixo":
+        query = query.filter(Product.estoque_atual > 0, Product.estoque_atual <= Product.estoque_minimo)
+    elif estoque_filtro == "zerado":
+        query = query.filter(Product.estoque_atual <= 0)
+    if fiscal_group_id is not None:
+        if fiscal_group_id == 0:
+            query = query.filter(Product.fiscal_group_id.is_(None))
+        else:
+            query = query.filter(Product.fiscal_group_id == fiscal_group_id)
 
     can_view_cost = user_has_permission(current_user, "VISUALIZAR_CUSTO")
     products = query.order_by(Product.nome.asc()).all()
     return [_serialize_product(p, can_view_cost) for p in products]
+
+
+@router.get("/resumo-estoque")
+def stock_summary_and_movements(
+    incluir_vendas: bool = Query(default=False),
+    limit: int = Query(default=60, ge=1, le=300),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """KPIs de estoque (ativos, abaixo do mínimo, zerados, valor a venda e a custo) + movimentações recentes."""
+    can_view_cost = user_has_permission(current_user, "VISUALIZAR_CUSTO")
+    products = (
+        db.query(Product)
+        .filter(or_(Product.codigo_interno.is_(None), Product.codigo_interno != "__DIVERSO__"))
+        .all()
+    )
+    ativos = [p for p in products if p.status == ProductStatus.ATIVO.value]
+    abaixo_minimo = sum(1 for p in ativos if 0 < p.estoque_atual <= p.estoque_minimo)
+    sem_estoque = sum(1 for p in ativos if p.estoque_atual <= 0)
+    valor_venda = round(sum(max(0.0, p.estoque_atual) * p.preco_venda for p in ativos), 2)
+    valor_custo = round(sum(max(0.0, p.estoque_atual) * p.custo_atual for p in ativos), 2) if can_view_cost else None
+
+    mov_query = db.query(StockMovement).join(Product, StockMovement.produto_id == Product.id)
+    if not incluir_vendas:
+        mov_query = mov_query.filter(StockMovement.tipo != StockMovementType.SAIDA_VENDA.value)
+    movs = mov_query.order_by(StockMovement.data.desc(), StockMovement.id.desc()).limit(limit).all()
+
+    return {
+        "kpis": {
+            "produtos_ativos": len(ativos),
+            "abaixo_minimo": abaixo_minimo,
+            "sem_estoque": sem_estoque,
+            "valor_total_venda": valor_venda,
+            "valor_total_custo": valor_custo,
+        },
+        "movimentacoes": [
+            {
+                "id": m.id,
+                "data": m.data.isoformat(),
+                "produto_id": m.produto_id,
+                "produto_nome": m.product.nome if m.product else f"Produto #{m.produto_id}",
+                "ean": m.product.ean if m.product else None,
+                "unidade": m.product.unidade if m.product else "UN",
+                "tipo": m.tipo,
+                "quantidade": m.quantidade,
+                "custo_unitario": m.custo_unitario if can_view_cost else None,
+                "motivo": m.motivo,
+                "referencia": m.referencia,
+            }
+            for m in movs
+        ],
+    }
 
 
 @router.get("/estoque-baixo", response_model=list[ProductOut])
@@ -96,6 +160,7 @@ def low_stock_alerts(
     products = (
         db.query(Product)
         .filter(
+            or_(Product.codigo_interno.is_(None), Product.codigo_interno != "__DIVERSO__"),
             Product.status == ProductStatus.ATIVO.value,
             Product.estoque_atual <= Product.estoque_minimo,
         )

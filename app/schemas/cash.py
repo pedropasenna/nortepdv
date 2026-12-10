@@ -43,7 +43,8 @@ class CloseCashResponse(CashSessionOut):
 
 
 class SaleItemIn(BaseModel):
-    produto_id: int
+    produto_id: int | None = None
+    descricao_avulsa: str | None = Field(default=None, max_length=200)
     quantidade: float = Field(..., gt=0)
     preco_unitario: float | None = Field(default=None, ge=0)
     desconto_item: float = Field(default=0.0, ge=0)
@@ -57,6 +58,7 @@ class SalePaymentIn(BaseModel):
 
 class SaleCreateRequest(ManagerAuthFields):
     sessao_id: int | None = None
+    customer_id: int | None = None
     itens: list[SaleItemIn] = Field(..., min_length=1)
     desconto_geral_pct: float = Field(default=0.0, ge=0, le=100)
     pagamentos: list[SalePaymentIn] = Field(..., min_length=1)
@@ -93,6 +95,8 @@ class SaleOut(BaseModel):
 
     id: int
     sessao_id: int
+    customer_id: int | None = None
+    customer_nome: str | None = None
     data: datetime
     subtotal: float
     desconto_geral_pct: float

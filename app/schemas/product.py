@@ -48,6 +48,7 @@ class ProductCreate(BaseModel):
     estoque_atual: float = Field(default=0.0, ge=0)
     tipo_produto: Literal["CONSUMO_IMEDIATO", "PREPARO"] = "CONSUMO_IMEDIATO"
     status: Literal["ATIVO", "PENDENTE_REVISAO"] = "ATIVO"
+    fiscal_group_id: int | None = None
     data_validade_inicial: date | None = None
     codigo_lote_inicial: str | None = None
 
@@ -66,6 +67,7 @@ class ProductUpdate(BaseModel):
     estoque_minimo: float | None = Field(default=None, ge=0)
     tipo_produto: Literal["CONSUMO_IMEDIATO", "PREPARO"] | None = None
     status: Literal["ATIVO", "PENDENTE_REVISAO"] | None = None
+    fiscal_group_id: int | None = None
 
 
 class ProductOut(BaseModel):
@@ -88,6 +90,7 @@ class ProductOut(BaseModel):
     estoque_atual: float
     tipo_produto: str
     status: str
+    fiscal_group_id: int | None = None
     batches: list[BatchOut] = []
 
 

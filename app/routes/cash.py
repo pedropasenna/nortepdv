@@ -259,3 +259,75 @@ def caixa_consulta_preco(
             )
         )
     return out
+
+
+@router.get("/caixa/mais-vendidos")
+def caixa_mais_vendidos(
+    limit: int = Query(default=8, ge=1, le=20),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Retorna produtos mais vendidos para atalho de 1 toque no Balcão (com fallback para catálogo ativo)."""
+    from sqlalchemy import func
+    from app.models.cash import SaleItem, SaleStatus
+    from app.models.product import ProductStatus
+
+    ranked = (
+        db.query(SaleItem.produto_id, func.sum(SaleItem.quantidade).label("qtd_vendida"))
+        .join(Sale, SaleItem.sale_id == Sale.id)
+        .filter(Sale.status == SaleStatus.CONCLUIDA.value, SaleItem.cancelado.is_(False))
+        .group_by(SaleItem.produto_id)
+        .order_by(func.sum(SaleItem.quantidade).desc())
+        .limit(limit)
+        .all()
+    )
+    ranked_ids = [r[0] for r in ranked]
+    qty_map = {r[0]: float(r[1]) for r in ranked}
+
+    products: list[Product] = []
+    if ranked_ids:
+        by_id = {
+            p.id: p
+            for p in db.query(Product)
+            .filter(
+                Product.id.in_(ranked_ids),
+                or_(Product.codigo_interno.is_(None), Product.codigo_interno != "__DIVERSO__"),
+            )
+            .all()
+        }
+        products = [by_id[pid] for pid in ranked_ids if pid in by_id]
+
+    if len(products) < limit:
+        existing_ids = {p.id for p in products}
+        extras = (
+            db.query(Product)
+            .filter(
+                Product.status == ProductStatus.ATIVO.value,
+                or_(Product.codigo_interno.is_(None), Product.codigo_interno != "__DIVERSO__"),
+                ~Product.id.in_(existing_ids) if existing_ids else True,
+            )
+            .order_by(Product.estoque_atual.desc(), Product.nome.asc())
+            .limit(limit - len(products))
+            .all()
+        )
+        products.extend(extras)
+
+    result = []
+    for p in products:
+        preco_efetivo, promo_ativa = get_effective_price(p)
+        result.append(
+            {
+                "id": p.id,
+                "nome": p.nome,
+                "ean": p.ean,
+                "codigo_interno": p.codigo_interno,
+                "preco_venda": p.preco_venda,
+                "preco_efetivo": preco_efetivo,
+                "promocao_ativa": promo_ativa,
+                "estoque_atual": p.estoque_atual,
+                "unidade": p.unidade,
+                "categoria": p.categoria,
+                "qtd_vendida": round(qty_map.get(p.id, 0.0), 2),
+            }
+        )
+    return result

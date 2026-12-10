@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import xml.etree.ElementTree as ET
 from datetime import date, datetime
 from typing import Any
@@ -24,6 +26,7 @@ from app.models.product import (
 from app.models.user import User
 from app.services.audit_service import log_audit
 from app.services.finance_service import normalize_cnpj
+from app.services.settings_service import get_or_create_store_settings
 from app.services.stock_service import calculate_margin
 
 
@@ -124,6 +127,20 @@ def parse_nfe_xml(xml_bytes: bytes | str) -> dict[str, Any]:
         u_com = _text(prod, "uCom") or "UN"
         q_com = float(_text(prod, "qCom", "0").replace(",", "."))
         v_un_com = float(_text(prod, "vUnCom", "0").replace(",", "."))
+        v_prod = float(_text(prod, "vProd", str(round(q_com * v_un_com, 2))).replace(",", "."))
+        v_frete = float(_text(prod, "vFrete", "0").replace(",", "."))
+        v_desc = float(_text(prod, "vDesc", "0").replace(",", "."))
+        v_outro = float(_text(prod, "vOutro", "0").replace(",", "."))
+
+        imposto_el = _find_child(det, "imposto")
+        v_ipi = 0.0
+        if imposto_el is not None:
+            ipi_val_el = _find_first_descendant(imposto_el, "vIPI")
+            if ipi_val_el is not None and ipi_val_el.text:
+                v_ipi = float(ipi_val_el.text.strip().replace(",", "."))
+
+        custo_total_real = max(0.0, v_prod + v_ipi + v_frete + v_outro - v_desc)
+        custo_real_unit = round(custo_total_real / q_com, 4) if q_com > 0 else v_un_com
 
         rastros: list[dict[str, Any]] = []
         for rastro in [c for c in prod if _strip_ns(c.tag) == "rastro"]:
@@ -143,6 +160,11 @@ def parse_nfe_xml(xml_bytes: bytes | str) -> dict[str, Any]:
                 "uCom": u_com,
                 "qCom": q_com,
                 "vUnCom": v_un_com,
+                "vIPI": round(v_ipi, 2),
+                "vFrete": round(v_frete, 2),
+                "vDesc": round(v_desc, 2),
+                "vOutro": round(v_outro, 2),
+                "custo_real_unitario": custo_real_unit,
                 "rastros": rastros,
             }
         )
@@ -187,10 +209,114 @@ def parse_nfe_xml(xml_bytes: bytes | str) -> dict[str, Any]:
     }
 
 
-def import_nfe_xml(db: Session, xml_bytes: bytes, user: User) -> dict[str, Any]:
+def preview_nfe_xml(db: Session, xml_bytes: bytes) -> dict[str, Any]:
+    """Faz pré-visualização da NF-e SEM gravar: calcula custo real (IPI+frete-desc), margem sugerida e alerta de prejuízo."""
+    parsed = parse_nfe_xml(xml_bytes)
+    chave = parsed["chave_acesso"]
+    ja_importada = db.query(ImportedNFe).filter(ImportedNFe.chave_acesso == chave).first() is not None
+    supplier = db.query(Supplier).filter(Supplier.cnpj == parsed["cnpj_emitente"]).first()
+    st = get_or_create_store_settings(db)
+    margem_padrao = max(0.0, float(st.margem_padrao_pct or 35.0))
+
+    itens_preview: list[dict[str, Any]] = []
+    alertas_prejuizo = 0
+    for item in parsed["itens"]:
+        c_prod = item["cProd"]
+        q_nova = float(item["qCom"])
+        custo_real = float(item["custo_real_unitario"])
+
+        mapping = (
+            db.query(ProductSupplierMapping)
+            .filter(
+                ProductSupplierMapping.fornecedor_cnpj == parsed["cnpj_emitente"],
+                ProductSupplierMapping.codigo_fornecedor == c_prod,
+            )
+            .first()
+        )
+        product: Product | None = None
+        if mapping is not None:
+            product = db.query(Product).filter(Product.id == mapping.produto_id).first()
+        if product is None and item["cEAN"]:
+            product = db.query(Product).filter(Product.ean == item["cEAN"]).first()
+
+        # Preço sugerido pela margem padrão sobre custo (markup: custo * (1 + margem/100))
+        preco_sugerido = round(custo_real * (1.0 + margem_padrao / 100.0), 2)
+        if product is not None:
+            estoque_ant = max(0.0, float(product.estoque_atual))
+            custo_medio_proj = (
+                round(((estoque_ant * product.custo_atual) + (q_nova * custo_real)) / (estoque_ant + q_nova), 4)
+                if (estoque_ant + q_nova) > 0
+                else custo_real
+            )
+            preco_atual = round(product.preco_venda, 2)
+            preco_final_sug = preco_atual if preco_atual >= custo_real else preco_sugerido
+            alerta_prejuizo = preco_atual < custo_real
+        else:
+            custo_medio_proj = custo_real
+            preco_atual = None
+            preco_final_sug = preco_sugerido
+            alerta_prejuizo = False
+
+        if alerta_prejuizo:
+            alertas_prejuizo += 1
+
+        margem_proj = calculate_margin(preco_final_sug, custo_real)
+        itens_preview.append(
+            {
+                "cProd": c_prod,
+                "cEAN": item["cEAN"],
+                "xProd": item["xProd"],
+                "NCM": item["NCM"],
+                "uCom": item["uCom"],
+                "qCom": q_nova,
+                "vUnCom": item["vUnCom"],
+                "vIPI": item["vIPI"],
+                "vFrete": item["vFrete"],
+                "vDesc": item["vDesc"],
+                "custo_real_unitario": custo_real,
+                "custo_medio_projetado": custo_medio_proj,
+                "produto_existente_id": product.id if product else None,
+                "produto_existente_nome": product.nome if product else None,
+                "preco_atual": preco_atual,
+                "preco_sugerido": preco_final_sug,
+                "margem_projetada_pct": margem_proj,
+                "alerta_prejuizo": alerta_prejuizo,
+                "acao": "ATUALIZAR" if product else "NOVO_PRODUTO",
+            }
+        )
+
+    return {
+        "chave_acesso": chave,
+        "ja_importada": ja_importada,
+        "numero": parsed["numero"],
+        "serie": parsed["serie"],
+        "data_emissao": parsed["data_emissao"],
+        "valor_total": parsed["valor_total"],
+        "fornecedor": {
+            "cnpj": parsed["cnpj_emitente"],
+            "nome": parsed["nome_emitente"],
+            "ja_cadastrado": supplier is not None,
+        },
+        "margem_padrao_loja_pct": margem_padrao,
+        "alertas_prejuizo": alertas_prejuizo,
+        "itens": itens_preview,
+        "duplicatas": [
+            {"nDup": d["nDup"], "dVenc": d["dVenc"].isoformat(), "vDup": d["vDup"]}
+            for d in parsed["duplicatas"]
+        ],
+    }
+
+
+def import_nfe_xml(
+    db: Session,
+    xml_bytes: bytes,
+    user: User,
+    overrides: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     """Importa XML da NF-e: bloqueia duplicata (409), cadastra fornecedor/produtos, calcula custo médio ponderado e gera contas a pagar."""
     parsed = parse_nfe_xml(xml_bytes)
     chave = parsed["chave_acesso"]
+    ov_map = overrides or {}
 
     # 1. Bloqueio de chave duplicada (HTTP 409)
     if db.query(ImportedNFe).filter(ImportedNFe.chave_acesso == chave).first() is not None:
@@ -220,7 +346,8 @@ def import_nfe_xml(db: Session, xml_bytes: bytes, user: User) -> dict[str, Any]:
     for item in parsed["itens"]:
         c_prod = item["cProd"]
         q_nova = float(item["qCom"])
-        custo_novo = float(item["vUnCom"])
+        custo_novo = float(item.get("custo_real_unitario", item["vUnCom"]))
+        item_ov = ov_map.get(c_prod, {})
 
         mapping = (
             db.query(ProductSupplierMapping)
@@ -247,20 +374,26 @@ def import_nfe_xml(db: Session, xml_bytes: bytes, user: User) -> dict[str, Any]:
 
         criado_agora = False
         if product is None:
+            st = get_or_create_store_settings(db)
+            default_price = round(custo_novo * (1.0 + max(0.0, st.margem_padrao_pct) / 100.0), 2)
+            chosen_price = float(item_ov["preco_venda"]) if item_ov.get("preco_venda") is not None else default_price
+            chosen_name = str(item_ov["nome"]).strip() if item_ov.get("nome") else item["xProd"]
+            chosen_type = item_ov.get("tipo_produto") or ProductType.CONSUMO_IMEDIATO.value
+            chosen_status = ProductStatus.ATIVO.value if item_ov else ProductStatus.PENDENTE_REVISAO.value
             product = Product(
-                nome=item["xProd"],
+                nome=chosen_name,
                 ean=item["cEAN"],
                 ncm=item["NCM"],
                 custo_atual=custo_novo,
-                preco_venda=round(custo_novo * 1.4, 2),
+                preco_venda=round(chosen_price, 2),
                 fator_piso=0.7,
-                margem=calculate_margin(round(custo_novo * 1.4, 2), custo_novo),
-                categoria="Importado NF-e",
+                margem=calculate_margin(round(chosen_price, 2), custo_novo),
+                categoria=str(item_ov.get("categoria") or "Importado NF-e"),
                 unidade=item["uCom"],
                 estoque_minimo=0.0,
                 estoque_atual=0.0,
-                tipo_produto=ProductType.CONSUMO_IMEDIATO.value,
-                status=ProductStatus.PENDENTE_REVISAO.value,
+                tipo_produto=chosen_type,
+                status=chosen_status,
             )
             db.add(product)
             db.flush()
@@ -272,6 +405,8 @@ def import_nfe_xml(db: Session, xml_bytes: bytes, user: User) -> dict[str, Any]:
                 )
             )
             criado_agora = True
+        elif item_ov.get("preco_venda") is not None:
+            product.preco_venda = round(float(item_ov["preco_venda"]), 2)
 
         # Custo médio ponderado: (estoque_atual * custo_atual + qtd_nova * custo_novo) / (estoque_atual + qtd_nova)
         estoque_ant = max(0.0, float(product.estoque_atual))
@@ -429,4 +564,153 @@ def import_nfe_xml(db: Session, xml_bytes: bytes, user: User) -> dict[str, Any]:
         "produtos_criados": produtos_criados,
         "produtos_atualizados": produtos_atualizados,
         "contas_pagar_geradas": contas_geradas,
+    }
+
+
+def build_spreadsheet_template_csv() -> bytes:
+    """Gera planilha CSV modelo para entrada de mercadorias sem NF-e (compatível com Excel)."""
+    buf = io.StringIO()
+    writer = csv.writer(buf, delimiter=";")
+    writer.writerow(["codigo", "ean", "nome", "ncm", "unidade", "quantidade", "custo_unitario", "preco_venda", "categoria", "validade", "lote"])
+    writer.writerow(["ARZ-001", "7891000100103", "Arroz Tipo 1 5kg", "10063021", "UN", "20", "21.50", "28.90", "Mercearia", "", ""])
+    writer.writerow(["IOG-170", "7891000200201", "Iogurte Natural 170g", "04032000", "UN", "12", "2.40", "4.90", "Laticinios", "2026-12-30", "L-DEC26"])
+    return buf.getvalue().encode("utf-8-sig")
+
+
+def import_spreadsheet_csv(db: Session, csv_bytes: bytes, user: User) -> dict[str, Any]:
+    """Importa entrada de mercadoria via planilha CSV (compra sem nota), atualizando custo médio e estoque."""
+    try:
+        text = csv_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = csv_bytes.decode("latin-1", errors="ignore")
+
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if len(lines) < 2:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Planilha vazia ou sem linhas de dados.")
+
+    delim = ";" if lines[0].count(";") >= lines[0].count(",") else ","
+    reader = csv.DictReader(io.StringIO("\n".join(lines)), delimiter=delim)
+    st = get_or_create_store_settings(db)
+
+    criados = 0
+    atualizados = 0
+    itens_resumo: list[dict[str, Any]] = []
+
+    for idx, row in enumerate(reader, start=2):
+        norm = {(k or "").strip().lower(): (v or "").strip() for k, v in row.items()}
+        nome = norm.get("nome") or norm.get("produto") or ""
+        if not nome:
+            continue
+        ean = norm.get("ean") or None
+        codigo = norm.get("codigo") or norm.get("codigo_interno") or None
+        ncm = norm.get("ncm") or None
+        unidade = norm.get("unidade") or "UN"
+        categoria = norm.get("categoria") or "Planilha"
+        qtd = float((norm.get("quantidade") or "0").replace(",", "."))
+        custo = float((norm.get("custo_unitario") or norm.get("custo") or "0").replace(",", "."))
+        preco_str = norm.get("preco_venda") or norm.get("preco") or ""
+        preco = (
+            float(preco_str.replace(",", "."))
+            if preco_str
+            else round(custo * (1.0 + max(0.0, st.margem_padrao_pct) / 100.0), 2)
+        )
+        validade_str = norm.get("validade") or ""
+        lote_str = norm.get("lote") or ""
+
+        if qtd <= 0:
+            continue
+
+        product = None
+        if ean:
+            product = db.query(Product).filter(Product.ean == ean).first()
+        if product is None and codigo:
+            product = db.query(Product).filter(Product.codigo_interno == codigo).first()
+        if product is None:
+            product = db.query(Product).filter(Product.nome == nome).first()
+
+        if product is None:
+            product = Product(
+                nome=nome,
+                ean=ean,
+                codigo_interno=codigo,
+                ncm=ncm,
+                custo_atual=custo,
+                preco_venda=round(preco, 2),
+                margem=calculate_margin(round(preco, 2), custo),
+                categoria=categoria,
+                unidade=unidade,
+                estoque_minimo=0.0,
+                estoque_atual=0.0,
+                tipo_produto=ProductType.CONSUMO_IMEDIATO.value,
+                status=ProductStatus.ATIVO.value,
+            )
+            db.add(product)
+            db.flush()
+            criados += 1
+        else:
+            if preco_str:
+                product.preco_venda = round(preco, 2)
+            atualizados += 1
+
+        est_ant = max(0.0, float(product.estoque_atual))
+        novo_est = round(est_ant + qtd, 4)
+        if novo_est > 0:
+            product.custo_atual = round(((est_ant * product.custo_atual) + (qtd * custo)) / novo_est, 4)
+        product.estoque_atual = round(product.estoque_atual + qtd, 4)
+        product.margem = calculate_margin(product.preco_venda, product.custo_atual)
+
+        batch_id = None
+        if validade_str:
+            try:
+                d_val = date.fromisoformat(validade_str[:10])
+                batch = Batch(
+                    produto_id=product.id,
+                    codigo_lote=lote_str or f"PLAN-{idx}",
+                    quantidade=qtd,
+                    data_validade=d_val,
+                    custo_unitario=custo,
+                    status=BatchStatus.ATIVO.value,
+                )
+                db.add(batch)
+                db.flush()
+                batch_id = batch.id
+            except ValueError:
+                pass
+
+        db.add(
+            StockMovement(
+                produto_id=product.id,
+                batch_id=batch_id,
+                tipo=StockMovementType.ENTRADA.value,
+                quantidade=qtd,
+                custo_unitario=custo,
+                motivo="Entrada via Planilha CSV (compra sem NF-e)",
+                referencia=f"PLANILHA-{datetime.now().strftime('%Y%m%d%H%M')}",
+                data=datetime.now(),
+            )
+        )
+        itens_resumo.append(
+            {
+                "produto_id": product.id,
+                "nome": product.nome,
+                "quantidade": qtd,
+                "custo_medio": product.custo_atual,
+                "preco_venda": product.preco_venda,
+                "estoque_atual": product.estoque_atual,
+            }
+        )
+
+    log_audit(
+        db,
+        acao="IMPORTAR_PLANILHA_ESTOQUE",
+        detalhes={"criados": criados, "atualizados": atualizados, "total_itens": len(itens_resumo)},
+        user_id=user.id,
+        username=user.username,
+    )
+    db.commit()
+    return {
+        "criados": criados,
+        "atualizados": atualizados,
+        "total_itens": len(itens_resumo),
+        "itens": itens_resumo,
     }

@@ -12,7 +12,9 @@ from sqlalchemy.orm import Session
 
 from app.config import EMPRESA_ANEXO_PADRAO
 from app.models.cash import CashMovement, CashMovementType, Sale, SaleStatus
+from app.models.customer import CreditPayment
 from app.models.finance import Expense, Payable, PayableStatus, Supplier
+from app.services.settings_service import get_or_create_store_settings
 from app.services.tax_service import TaxCalculator
 
 
@@ -93,37 +95,105 @@ def get_dre(db: Session, ano: int, mes: int) -> dict[str, Any]:
     }
 
 
+def _compute_prior_cash_balance(db: Session, d_ini: date) -> float:
+    """Calcula o saldo acumulado de todas as entradas e saídas estritamente anteriores a d_ini."""
+    dt_ini = datetime.combine(d_ini, time.min)
+    saldo = 0.0
+
+    prev_sales = (
+        db.query(Sale)
+        .filter(Sale.status == SaleStatus.CONCLUIDA.value, Sale.data < dt_ini)
+        .all()
+    )
+    for s in prev_sales:
+        # Exclui parcela fiado ainda não recebida do caixa efetivo
+        fiado_val = sum(p.valor for p in s.payments if p.forma.upper() == "FIADO")
+        saldo = round(saldo + max(0.0, s.total - fiado_val), 2)
+
+    prev_fiado_pays = db.query(CreditPayment).filter(CreditPayment.data_pagamento < dt_ini).all()
+    for fp in prev_fiado_pays:
+        saldo = round(saldo + fp.valor, 2)
+
+    prev_movs = db.query(CashMovement).filter(CashMovement.data < dt_ini).all()
+    for m in prev_movs:
+        is_in = m.tipo == CashMovementType.SUPRIMENTO.value
+        saldo = round(saldo + (m.valor if is_in else -m.valor), 2)
+
+    prev_payables = (
+        db.query(Payable)
+        .filter(Payable.data_pagamento.is_not(None), Payable.data_pagamento < d_ini, Payable.valor_pago > 0)
+        .all()
+    )
+    for pay in prev_payables:
+        saldo = round(saldo - pay.valor_pago, 2)
+
+    prev_exps = (
+        db.query(Expense)
+        .filter(Expense.data_pagamento.is_not(None), Expense.data_pagamento < d_ini)
+        .all()
+    )
+    for exp in prev_exps:
+        if not exp.payables:
+            saldo = round(saldo - exp.valor, 2)
+
+    return round(saldo, 2)
+
+
 def get_livro_caixa(
     db: Session,
     *,
     data_inicio: date | None = None,
     data_fim: date | None = None,
 ) -> dict[str, Any]:
-    """Monta o Livro Caixa cronológico consolidando vendas, movimentações de caixa e pagamentos."""
+    """Monta o Livro Caixa cronológico com saldo anterior transportado, vendas, fiado recebido, caixa e pagamentos."""
     hoje = date.today()
     d_ini = data_inicio or date(hoje.year, hoje.month, 1)
     d_fim = data_fim or hoje
     dt_ini = datetime.combine(d_ini, time.min)
     dt_fim = datetime.combine(d_fim, time.max)
 
+    saldo_anterior = _compute_prior_cash_balance(db, d_ini)
     lancamentos: list[dict[str, Any]] = []
 
-    # 1. Entradas de vendas concluídas
+    # 1. Entradas de vendas concluídas (descontando parcela em FIADO, que entra no recebimento)
     sales = (
         db.query(Sale)
         .filter(Sale.status == SaleStatus.CONCLUIDA.value, Sale.data >= dt_ini, Sale.data <= dt_fim)
         .all()
     )
     for sale in sales:
-        formas = ", ".join(sorted({p.forma for p in sale.payments}))
+        fiado_val = round(sum(p.valor for p in sale.payments if p.forma.upper() == "FIADO"), 2)
+        valor_caixa = round(max(0.0, sale.total - fiado_val), 2)
+        if valor_caixa <= 0:
+            continue
+        formas = ", ".join(sorted({p.forma for p in sale.payments if p.forma.upper() != "FIADO"}))
         lancamentos.append(
             {
                 "data": sale.data.isoformat(),
                 "tipo": "ENTRADA",
                 "origem": "VENDA",
-                "descricao": f"Venda #{sale.id} ({formas})",
-                "valor": round(sale.total, 2),
-                "signed_valor": round(sale.total, 2),
+                "descricao": f"Venda #{sale.id} ({formas or 'CAIXA'})",
+                "valor": valor_caixa,
+                "signed_valor": valor_caixa,
+            }
+        )
+
+    # 1b. Recebimentos de fiado
+    fiado_pays = (
+        db.query(CreditPayment)
+        .filter(CreditPayment.data_pagamento >= dt_ini, CreditPayment.data_pagamento <= dt_fim)
+        .all()
+    )
+    for fp in fiado_pays:
+        cli_nome = fp.customer.nome if fp.customer else f"Cliente #{fp.customer_id}"
+        lancamentos.append(
+            {
+                "data": fp.data_pagamento.isoformat(),
+                "tipo": "ENTRADA",
+                "origem": "RECEBIMENTO_FIADO",
+                "descricao": f"Recebimento fiado - {cli_nome} ({fp.forma_pagamento})",
+                "valor": round(fp.valor, 2),
+                "signed_valor": round(fp.valor, 2),
             }
         )
 
@@ -193,7 +263,7 @@ def get_livro_caixa(
 
     lancamentos.sort(key=lambda item: item["data"])
 
-    saldo = 0.0
+    saldo = saldo_anterior
     total_entradas = 0.0
     total_saidas = 0.0
     for item in lancamentos:
@@ -208,6 +278,7 @@ def get_livro_caixa(
     return {
         "data_inicio": d_ini.isoformat(),
         "data_fim": d_fim.isoformat(),
+        "saldo_anterior": saldo_anterior,
         "total_entradas": total_entradas,
         "total_saidas": total_saidas,
         "saldo_final": saldo,

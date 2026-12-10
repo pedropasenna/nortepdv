@@ -44,10 +44,29 @@ def get_db() -> Generator[Session, None, None]:
         db.close()
 
 
+def ensure_schema_migrations(target_engine=None) -> None:
+    """Aplica migrações aditivas seguras (ALTER TABLE ADD COLUMN) em bancos SQLite já existentes."""
+    eng = target_engine or engine
+    if not str(eng.url).startswith("sqlite"):
+        return
+    migrations: list[tuple[str, str, str]] = [
+        ("products", "fiscal_group_id", "INTEGER REFERENCES fiscal_groups(id)"),
+        ("sales", "customer_id", "INTEGER REFERENCES customers(id)"),
+        ("sale_items", "descricao_avulsa", "VARCHAR(200)"),
+        ("fiscal_documents", "motivo_recusa", "VARCHAR(255)"),
+    ]
+    with eng.begin() as conn:
+        for table, column, col_def in migrations:
+            existing_cols = {row[1] for row in conn.exec_driver_sql(f"PRAGMA table_info({table})").fetchall()}
+            if existing_cols and column not in existing_cols:
+                conn.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {column} {col_def}")
+
+
 def init_db() -> None:
-    """Cria todas as tabelas registradas em Base.metadata."""
+    """Cria todas as tabelas registradas em Base.metadata e garante colunas novas em bancos existentes."""
     # Importa todos os modelos para registrá-los na metadata
     import app.models  # noqa: F401
 
     ensure_directories()
     Base.metadata.create_all(bind=engine)
+    ensure_schema_migrations(engine)
