@@ -1,0 +1,566 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PDV Próprio — Offline-First</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <!-- LOGIN OVERLAY -->
+  <div id="loginOverlay" class="login-overlay">
+    <div class="login-card">
+      <h1>PDV Próprio</h1>
+      <p class="subtitle">Sistema Offline-First — Frente de Caixa, Estoque FEFO, Financeiro & Fiscal</p>
+      <form id="loginForm">
+        <div class="field">
+          <label for="loginUser">Usuário</label>
+          <input id="loginUser" type="text" required autocomplete="username" placeholder="admin, gerente ou operador" />
+        </div>
+        <div class="field">
+          <label for="loginPass">Senha</label>
+          <input id="loginPass" type="password" required autocomplete="current-password" placeholder="••••••" />
+        </div>
+        <div id="loginError" class="alert-box alert-danger" style="display:none;"></div>
+        <button class="btn btn-primary btn-block" type="submit">Entrar no Sistema</button>
+      </form>
+      <div class="quick-users">
+        <p>Acesso rápido (Seed MVP — Seção 9):</p>
+        <div class="quick-user-btns">
+          <button type="button" class="btn btn-outline btn-sm" onclick="quickFillLogin('admin','admin123')">Admin</button>
+          <button type="button" class="btn btn-outline btn-sm" onclick="quickFillLogin('gerente','gerente123')">Gerente</button>
+          <button type="button" class="btn btn-outline btn-sm" onclick="quickFillLogin('operador','operador123')">Operador</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- APP SHELL -->
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-title">PDV Próprio</div>
+        <div class="brand-sub">Offline-First • SQLite Local</div>
+      </div>
+      <nav class="nav-list">
+        <button class="nav-btn active" data-view="caixa">Frente de Caixa <span class="nav-badge" id="navCaixaStatus">--</span></button>
+        <button class="nav-btn" data-view="produtos">Produtos & Kardex <span class="nav-badge" id="navLowStock">0</span></button>
+        <button class="nav-btn" data-view="validade">Validade & FEFO <span class="nav-badge" id="navExpiryAlerts">0</span></button>
+        <button class="nav-btn" data-view="financeiro">Financeiro & DRE</button>
+        <button class="nav-btn" data-view="nfe">Importar NF-e XML</button>
+        <button class="nav-btn" data-view="impostos">Motor de Impostos</button>
+        <button class="nav-btn" data-view="fiscal">Fiscal (NFC-e/NF-e)</button>
+        <button class="nav-btn" data-view="auditoria">Auditoria & Backup</button>
+        <button class="nav-btn" data-view="rastreabilidade">Rastreabilidade (25)</button>
+      </nav>
+      <div class="sidebar-footer">
+        <div class="user-pill">
+          <div class="u-name" id="sidebarUserName">—</div>
+          <div class="u-role" id="sidebarUserRole">—</div>
+        </div>
+        <button class="btn btn-outline btn-sm btn-block" id="btnLogout">Sair</button>
+      </div>
+    </aside>
+
+    <div class="main-area">
+      <header class="topbar">
+        <h2 id="pageTitle">Frente de Caixa (Balcão)</h2>
+        <div class="topbar-right">
+          <span class="badge badge-green" id="healthPill">API Online</span>
+          <a class="btn btn-outline btn-sm" href="/docs" target="_blank">Swagger API</a>
+        </div>
+      </header>
+
+      <main class="content">
+        <!-- 1. FRENTE DE CAIXA (SEÇÃO 2) -->
+        <section id="view-caixa" class="view active">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <div class="card-title">Status do Caixa</div>
+                <div class="muted" id="cashSessionSummary">Verificando sessão...</div>
+              </div>
+              <div class="btn-row">
+                <button class="btn btn-success btn-sm" id="btnAbrirCaixa">Abrir Caixa</button>
+                <button class="btn btn-outline btn-sm" id="btnSuprimento">Suprimento</button>
+                <button class="btn btn-warning btn-sm" id="btnSangria">Sangria</button>
+                <button class="btn btn-danger btn-sm" id="btnFecharCaixa">Fechamento Cego</button>
+                <button class="btn btn-primary btn-sm" id="btnRelatorioDia">Relatório do Dia</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Consulta rápida de preço sem iniciar venda -->
+          <div class="card">
+            <div class="card-header">
+              <div class="card-title">Consulta Rápida de Preço (sem iniciar venda)</div>
+            </div>
+            <div class="btn-row">
+              <input id="priceLookupInput" type="text" placeholder="Digite EAN, código interno ou nome do produto..." style="flex:1; min-width:220px;" />
+              <button class="btn btn-primary" id="btnPriceLookup">Consultar Preço</button>
+            </div>
+            <div id="priceLookupResult" style="margin-top:10px;"></div>
+          </div>
+
+          <div class="grid-pos">
+            <!-- Catálogo rápido -->
+            <div class="card">
+              <div class="card-header">
+                <div class="card-title">Produtos para Venda</div>
+                <input id="posSearch" type="text" placeholder="Filtrar produto / EAN..." style="max-width:230px;" />
+              </div>
+              <div id="posCatalog" class="pos-catalog"></div>
+            </div>
+
+            <!-- Carrinho & Pagamento Dividido -->
+            <div class="card">
+              <div class="card-header">
+                <div class="card-title">Carrinho / Checkout FEFO</div>
+                <button class="btn btn-outline btn-sm" id="btnLimparCarrinho">Limpar</button>
+              </div>
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Produto</th>
+                      <th>Qtd</th>
+                      <th>Unit.</th>
+                      <th>Desc R$</th>
+                      <th>Sub</th>
+                      <th></th>
+                    </tr>
+                  </thead>
+                  <tbody id="cartBody">
+                    <tr><td colspan="6" class="muted">Adicione produtos clicando no catálogo.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+
+              <div class="form-grid" style="margin-top:12px;">
+                <div class="field">
+                  <label>Desconto Geral (%)</label>
+                  <input id="cartDiscountPct" type="number" step="0.5" min="0" max="100" value="0" />
+                </div>
+                <div class="field">
+                  <label>Gerente (se desc. &gt; 10%)</label>
+                  <input id="cartManagerUser" type="text" placeholder="gerente (opcional)" />
+                </div>
+                <div class="field">
+                  <label>Senha Gerente</label>
+                  <input id="cartManagerPass" type="password" placeholder="••••••" />
+                </div>
+              </div>
+
+              <div class="total-banner">
+                <div>
+                  <div style="font-size:12px;color:#94a3b8;">TOTAL A PAGAR</div>
+                  <div class="muted" id="cartSubtotalLine" style="color:#cbd5e1;">Subtotal: R$ 0,00</div>
+                </div>
+                <div class="t-val tabular" id="cartTotalValue">R$ 0,00</div>
+              </div>
+
+              <div style="margin-bottom:10px;">
+                <div class="card-header" style="margin-bottom:8px;">
+                  <div class="card-title" style="font-size:13.5px;">Pagamento Dividido & Parcelamento</div>
+                  <button class="btn btn-outline btn-sm" id="btnAddPaymentRow">+ Forma</button>
+                </div>
+                <div id="paymentRows"></div>
+                <div class="muted tabular" id="paymentStatusLine">Pago: R$ 0,00 | Restante: R$ 0,00</div>
+              </div>
+
+              <button class="btn btn-success btn-block" id="btnFinalizarVenda">Finalizar Venda (Baixa FEFO)</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div class="card-title">Vendas Recentes</div>
+              <button class="btn btn-outline btn-sm" onclick="loadRecentSales()">Atualizar</button>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>#</th>
+                    <th>Data</th>
+                    <th>Itens</th>
+                    <th>Pagamentos</th>
+                    <th>Total</th>
+                    <th>Status</th>
+                    <th>Ações</th>
+                  </tr>
+                </thead>
+                <tbody id="recentSalesBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- 2. PRODUTOS & KARDEX (SEÇÃO 3) -->
+        <section id="view-produtos" class="view">
+          <div id="lowStockBanner" class="alert-box alert-warn" style="display:none;"></div>
+          <div class="card">
+            <div class="card-header">
+              <div class="card-title">Catálogo de Produtos & Estoque</div>
+              <div class="btn-row">
+                <input id="prodSearch" type="text" placeholder="Buscar por nome, EAN ou código..." style="width:240px;" />
+                <button class="btn btn-primary" id="btnNovoProduto">+ Novo Produto</button>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>ID</th>
+                    <th>Produto</th>
+                    <th>EAN / Cód</th>
+                    <th>Tipo</th>
+                    <th>Status</th>
+                    <th>Custo</th>
+                    <th>Preço</th>
+                    <th>Estoque</th>
+                    <th>Ações</th>
+                  </tr>
+                </thead>
+                <tbody id="productsBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- 3. VALIDADE & PROMOÇÕES FEFO (SEÇÃO 4) -->
+        <section id="view-validade" class="view">
+          <div class="alert-box alert-info">
+            <strong>Regra Diferenciada de Validade:</strong>
+            Produtos <strong>CONSUMO_IMEDIATO</strong> (&le; 1 dia) ativam promoção automática com piso <code>max(custo * fator_piso, custo * 0.7)</code>.
+            Produtos <strong>PREPARO</strong> (&le; 5 dias) bloqueiam promoção e exigem <strong>DESCARTE</strong> com movimentação <code>PERDA</code>.
+          </div>
+          <div class="card">
+            <div class="card-header">
+              <div class="card-title">Alertas de Validade e Lotes Críticos</div>
+              <button class="btn btn-primary" id="btnVerificarValidade">Executar check_expiry()</button>
+            </div>
+            <div id="expirySummaryBox"></div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Lote</th>
+                    <th>Produto</th>
+                    <th>Tipo</th>
+                    <th>Qtd</th>
+                    <th>Validade</th>
+                    <th>Dias</th>
+                    <th>Status</th>
+                    <th>Preço Promo</th>
+                    <th>Ação Sugerida</th>
+                  </tr>
+                </thead>
+                <tbody id="expiryAlertsBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- 4. FINANCEIRO & DRE (SEÇÃO 5) -->
+        <section id="view-financeiro" class="view">
+          <div class="subtabs">
+            <button class="subtab-btn active" data-fin="dre">DRE Mensal</button>
+            <button class="subtab-btn" data-fin="livro">Livro Caixa</button>
+            <button class="subtab-btn" data-fin="fornecedores">Fornecedores</button>
+            <button class="subtab-btn" data-fin="despesas">Despesas</button>
+            <button class="subtab-btn" data-fin="pagar">Contas a Pagar</button>
+          </div>
+
+          <div id="fin-dre" class="subpanel active">
+            <div class="card">
+              <div class="card-header">
+                <div class="card-title">Demonstrativo de Resultado do Exercício (DRE)</div>
+                <div class="btn-row">
+                  <input id="dreAno" type="number" style="width:95px;" />
+                  <input id="dreMes" type="number" min="1" max="12" style="width:75px;" />
+                  <button class="btn btn-primary btn-sm" id="btnLoadDre">Consultar DRE</button>
+                </div>
+              </div>
+              <div id="dreKpis" class="kpi-grid"></div>
+              <div id="dreCategories"></div>
+            </div>
+          </div>
+
+          <div id="fin-livro" class="subpanel">
+            <div class="card">
+              <div class="card-header">
+                <div class="card-title">Livro Caixa</div>
+                <div class="btn-row">
+                  <input id="lcInicio" type="date" style="width:150px;" />
+                  <input id="lcFim" type="date" style="width:150px;" />
+                  <button class="btn btn-primary btn-sm" id="btnLoadLivro">Filtrar</button>
+                </div>
+              </div>
+              <div id="livroKpis" class="kpi-grid"></div>
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr><th>Data</th><th>Tipo</th><th>Origem</th><th>Descrição</th><th>Valor</th><th>Saldo Acum.</th></tr>
+                  </thead>
+                  <tbody id="livroBody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <div id="fin-fornecedores" class="subpanel">
+            <div class="card">
+              <div class="card-header"><div class="card-title">Novo Fornecedor</div></div>
+              <form id="supplierForm" class="form-grid">
+                <div class="field"><label>CNPJ</label><input name="cnpj" required placeholder="12345678000199" /></div>
+                <div class="field"><label>Razão Social / Nome</label><input name="nome" required /></div>
+                <div class="field"><label>Contato</label><input name="contato" /></div>
+                <div class="field"><label>Prazo Pgto (dias)</label><input name="prazo_pagamento" type="number" value="30" /></div>
+                <div class="field" style="justify-content:flex-end;"><button class="btn btn-primary" type="submit">Cadastrar</button></div>
+              </form>
+            </div>
+            <div class="card">
+              <div class="card-title" style="margin-bottom:10px;">Fornecedores Cadastrados</div>
+              <div class="table-wrap">
+                <table>
+                  <thead><tr><th>ID</th><th>CNPJ</th><th>Nome</th><th>Contato</th><th>Prazo</th></tr></thead>
+                  <tbody id="suppliersBody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <div id="fin-despesas" class="subpanel">
+            <div class="card">
+              <div class="card-header"><div class="card-title">Nova Despesa</div></div>
+              <form id="expenseForm" class="form-grid">
+                <div class="field"><label>Descrição</label><input name="descricao" required /></div>
+                <div class="field"><label>Categoria</label><input name="categoria" required placeholder="Aluguel, Energia, Folha..." /></div>
+                <div class="field"><label>Valor (R$)</label><input name="valor" type="number" step="0.01" required /></div>
+                <div class="field"><label>Vencimento</label><input name="data_vencimento" type="date" required /></div>
+                <div class="field"><label>Recorrente?</label>
+                  <select name="recorrente"><option value="false">Não</option><option value="true">Sim</option></select>
+                </div>
+                <div class="field" style="justify-content:flex-end;"><button class="btn btn-primary" type="submit">Lançar Despesa</button></div>
+              </form>
+            </div>
+            <div class="card">
+              <div class="card-title" style="margin-bottom:10px;">Despesas</div>
+              <div class="table-wrap">
+                <table>
+                  <thead><tr><th>ID</th><th>Descrição</th><th>Categoria</th><th>Valor</th><th>Vencimento</th><th>Pagamento</th></tr></thead>
+                  <tbody id="expensesBody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <div id="fin-pagar" class="subpanel">
+            <div class="card">
+              <div class="card-header">
+                <div class="card-title">Contas a Pagar</div>
+                <button class="btn btn-outline btn-sm" onclick="loadPayables()">Atualizar</button>
+              </div>
+              <div class="table-wrap">
+                <table>
+                  <thead><tr><th>ID</th><th>Documento</th><th>Original</th><th>Pago</th><th>Vencimento</th><th>Status</th><th>Ação</th></tr></thead>
+                  <tbody id="payablesBody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 5. IMPORTAÇÃO NF-E XML (SEÇÃO 6) -->
+        <section id="view-nfe" class="view">
+          <div class="card">
+            <div class="card-header">
+              <div class="card-title">Importar NF-e XML para Estoque & Contas a Pagar</div>
+              <button class="btn btn-outline btn-sm" id="btnSampleNfe">Preencher XML de Exemplo</button>
+            </div>
+            <div class="field">
+              <label>Upload de arquivo .xml</label>
+              <input id="nfeFileInput" type="file" accept=".xml,text/xml,application/xml" />
+            </div>
+            <div class="field">
+              <label>Ou cole o conteúdo XML da NF-e</label>
+              <textarea id="nfeXmlText" rows="7" placeholder="<nfeProc>...</nfeProc>"></textarea>
+            </div>
+            <button class="btn btn-primary" id="btnImportNfe">Importar NF-e</button>
+            <div id="nfeImportResult" style="margin-top:12px;"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-header"><div class="card-title">NF-es Importadas</div></div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>ID</th><th>Chave</th><th>Nº / Série</th><th>Emitente</th><th>Total</th><th>Importada em</th></tr></thead>
+                <tbody id="importedNfesBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- 6. MOTOR DE IMPOSTOS (SEÇÃO 7) -->
+        <section id="view-impostos" class="view">
+          <div class="card">
+            <div class="card-header"><div class="card-title">Simulador e Comparador Tributário (Cálculo Próprio)</div></div>
+            <form id="taxForm" class="form-grid">
+              <div class="field">
+                <label>Regime (cálculo individual)</label>
+                <select name="regime">
+                  <option value="SIMPLES">Simples Nacional</option>
+                  <option value="MEI">MEI</option>
+                  <option value="PRESUMIDO">Lucro Presumido</option>
+                  <option value="REAL">Lucro Real</option>
+                </select>
+              </div>
+              <div class="field"><label>Receita do Mês (R$)</label><input name="receita_mes" type="number" step="0.01" value="30000" required /></div>
+              <div class="field"><label>Faturamento 12 Meses (R$)</label><input name="faturamento_12m" type="number" step="0.01" value="360000" required /></div>
+              <div class="field">
+                <label>Anexo Simples</label>
+                <select name="anexo">
+                  <option value="I">Anexo I (Comércio)</option>
+                  <option value="II">Anexo II (Indústria)</option>
+                  <option value="III">Anexo III (Serviços)</option>
+                  <option value="IV">Anexo IV (Serviços)</option>
+                  <option value="V">Anexo V (Serviços)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>Atividade</label>
+                <select name="atividade">
+                  <option value="COMERCIO">Comércio</option>
+                  <option value="SERVICOS">Serviços</option>
+                  <option value="INDUSTRIA">Indústria</option>
+                </select>
+              </div>
+              <div class="field"><label>Despesas Dedutíveis (Real)</label><input name="despesas_dedutiveis" type="number" step="0.01" value="22000" /></div>
+              <div class="field"><label>Créditos PIS/COFINS (Real)</label><input name="creditos_pis_cofins" type="number" step="0.01" value="900" /></div>
+            </form>
+            <div class="btn-row" style="margin-top:8px;">
+              <button class="btn btn-primary" id="btnCalcTax">Calcular Regime Selecionado</button>
+              <button class="btn btn-success" id="btnCompareTax">Comparar Todos os Regimes</button>
+            </div>
+            <div id="taxResultBox" style="margin-top:16px;"></div>
+          </div>
+        </section>
+
+        <!-- 7. FISCAL NFC-E / NF-E (SEÇÃO 8) -->
+        <section id="view-fiscal" class="view">
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-title" style="margin-bottom:10px;">Emitir NFC-e / NF-e (Focus NFe ou Simulador Local)</div>
+              <form id="fiscalEmitForm" class="form-grid">
+                <div class="field"><label>ID da Venda</label><input name="sale_id" type="number" required /></div>
+                <div class="field"><label>CPF/CNPJ Consumidor (opcional)</label><input name="cpf_cnpj" placeholder="Somente números" /></div>
+                <div class="field">
+                  <label>Modelo</label>
+                  <select name="modelo">
+                    <option value="65">65 — NFC-e (Balcão)</option>
+                    <option value="55">55 — NF-e</option>
+                  </select>
+                </div>
+                <div class="field" style="justify-content:flex-end;"><button class="btn btn-primary" type="submit">Emitir Documento</button></div>
+              </form>
+            </div>
+
+            <div class="card">
+              <div class="card-title" style="margin-bottom:10px;">Inutilizar Numeração</div>
+              <form id="fiscalInutForm" class="form-grid">
+                <div class="field"><label>Modelo</label><select name="modelo"><option value="65">65 (NFC-e)</option><option value="55">55 (NF-e)</option></select></div>
+                <div class="field"><label>Série</label><input name="serie" type="number" value="1" required /></div>
+                <div class="field"><label>Nº Inicial</label><input name="numero_inicial" type="number" required /></div>
+                <div class="field"><label>Nº Final</label><input name="numero_final" type="number" required /></div>
+                <div class="field" style="grid-column:1/-1;"><label>Justificativa (mín. 15 chars)</label><input name="justificativa" required minlength="15" /></div>
+                <div class="field"><button class="btn btn-warning" type="submit">Inutilizar Faixa</button></div>
+              </form>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div class="card-title">Documentos Fiscais Emitidos</div>
+              <button class="btn btn-outline btn-sm" onclick="loadFiscalDocs()">Atualizar</button>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>ID</th><th>Venda</th><th>Modelo/Nº</th><th>Modo</th><th>Status</th><th>Chave</th><th>Ações</th></tr></thead>
+                <tbody id="fiscalDocsBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- 8. AUDITORIA & BACKUP (SEÇÃO 9) -->
+        <section id="view-auditoria" class="view">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <div class="card-title">Backup Seguro do Banco SQLite</div>
+                <div class="muted">Gera cópia online consistente em <code>data/backups/backup_YYYY-MM-DD_HHMMSS.db</code>.</div>
+              </div>
+              <button class="btn btn-success" id="btnRunBackup">Criar Backup Agora</button>
+            </div>
+            <div id="backupResultBox"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div class="card-title">Trilha de Auditoria (AuditLog)</div>
+              <div class="btn-row">
+                <input id="auditInicio" type="date" style="width:145px;" />
+                <input id="auditFim" type="date" style="width:145px;" />
+                <button class="btn btn-primary btn-sm" id="btnFilterAudit">Filtrar</button>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Data</th><th>Usuário</th><th>Autorizado Por</th><th>Ação</th><th>Detalhes</th></tr></thead>
+                <tbody id="auditBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- 9. RASTREABILIDADE DOS 25 PONTOS (SEÇÃO 11) -->
+        <section id="view-rastreabilidade" class="view">
+          <div id="traceKpis" class="kpi-grid"></div>
+          <div class="card">
+            <div class="card-header">
+              <div class="card-title">Matriz Oficial de Rastreabilidade (25 Pontos — Especificação v1.0)</div>
+              <select id="traceFilter" style="width:180px;">
+                <option value="ALL">Todos (25)</option>
+                <option value="MVP">Somente MVP (13)</option>
+                <option value="v2">Somente v2 (12)</option>
+              </select>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>#</th><th>Ponto Rastreado</th><th>Seção</th><th>Status</th></tr></thead>
+                <tbody id="traceBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- MODAL GENÉRICO -->
+  <div id="modalBackdrop" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-header">
+        <h3 id="modalTitle">Modal</h3>
+        <button class="btn btn-outline btn-sm" onclick="closeModal()">Fechar</button>
+      </div>
+      <div id="modalBody"></div>
+    </div>
+  </div>
+
+  <div id="toastContainer" class="toast-container"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
