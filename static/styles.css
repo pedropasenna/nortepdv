@@ -242,6 +242,11 @@ body {
   letter-spacing: -0.03em;
   flex-shrink: 0;
 }
+.brand-mark svg {
+  width: 19px;
+  height: 19px;
+  display: block;
+}
 
 /* ===================== THEME SWITCHER ===================== */
 .theme-switcher { position: relative; }
