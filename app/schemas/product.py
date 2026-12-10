@@ -1,0 +1,133 @@
+"""Schemas Pydantic de Produtos, Lotes, Ajuste e Kardex (Seção 3)."""
+
+from __future__ import annotations
+
+from datetime import date, datetime
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from app.schemas.auth import ManagerAuthFields
+
+
+class BatchCreate(BaseModel):
+    codigo_lote: str = Field(..., min_length=1, max_length=80)
+    quantidade: float = Field(..., gt=0)
+    data_validade: date
+    custo_unitario: float = Field(..., ge=0)
+
+
+class BatchOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    produto_id: int
+    codigo_lote: str
+    quantidade: float
+    data_validade: date
+    custo_unitario: float
+    preco_promocional: float | None
+    promocao_ativa: bool
+    status: str
+    data_inicio_promocao: datetime | None
+    data_fim_promocao: datetime | None
+
+
+class ProductCreate(BaseModel):
+    nome: str = Field(..., min_length=1, max_length=200)
+    ean: str | None = Field(default=None, max_length=32)
+    codigo_interno: str | None = Field(default=None, max_length=50)
+    ncm: str | None = Field(default=None, max_length=20)
+    custo_atual: float = Field(default=0.0, ge=0)
+    preco_venda: float = Field(..., ge=0)
+    preco_promocional: float | None = Field(default=None, ge=0)
+    fator_piso: float = Field(default=0.7, gt=0, le=2.0)
+    categoria: str = Field(default="Geral", max_length=100)
+    unidade: str = Field(default="UN", max_length=20)
+    estoque_minimo: float = Field(default=0.0, ge=0)
+    estoque_atual: float = Field(default=0.0, ge=0)
+    tipo_produto: Literal["CONSUMO_IMEDIATO", "PREPARO"] = "CONSUMO_IMEDIATO"
+    status: Literal["ATIVO", "PENDENTE_REVISAO"] = "ATIVO"
+    data_validade_inicial: date | None = None
+    codigo_lote_inicial: str | None = None
+
+
+class ProductUpdate(BaseModel):
+    nome: str | None = Field(default=None, min_length=1, max_length=200)
+    ean: str | None = Field(default=None, max_length=32)
+    codigo_interno: str | None = Field(default=None, max_length=50)
+    ncm: str | None = Field(default=None, max_length=20)
+    custo_atual: float | None = Field(default=None, ge=0)
+    preco_venda: float | None = Field(default=None, ge=0)
+    preco_promocional: float | None = Field(default=None, ge=0)
+    fator_piso: float | None = Field(default=None, gt=0, le=2.0)
+    categoria: str | None = Field(default=None, max_length=100)
+    unidade: str | None = Field(default=None, max_length=20)
+    estoque_minimo: float | None = Field(default=None, ge=0)
+    tipo_produto: Literal["CONSUMO_IMEDIATO", "PREPARO"] | None = None
+    status: Literal["ATIVO", "PENDENTE_REVISAO"] | None = None
+
+
+class ProductOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    nome: str
+    ean: str | None
+    codigo_interno: str | None
+    ncm: str | None
+    custo_atual: float | None
+    preco_venda: float
+    preco_promocional: float | None
+    preco_efetivo: float = 0.0
+    fator_piso: float
+    margem: float | None
+    categoria: str
+    unidade: str
+    estoque_minimo: float
+    estoque_atual: float
+    tipo_produto: str
+    status: str
+    batches: list[BatchOut] = []
+
+
+class StockAdjustmentRequest(ManagerAuthFields):
+    quantidade: float = Field(..., description="Delta positivo (entrada) ou negativo (saída)")
+    motivo: str = Field(..., min_length=3, max_length=255)
+    batch_id: int | None = None
+    custo_unitario: float | None = Field(default=None, ge=0)
+
+
+class KardexEntryOut(BaseModel):
+    id: int
+    data: datetime
+    tipo: str
+    batch_id: int | None
+    quantidade: float
+    delta: float
+    custo_unitario: float
+    motivo: str | None
+    referencia: str | None
+    saldo_anterior: float
+    saldo_acumulado: float
+
+
+class KardexResponse(BaseModel):
+    produto_id: int
+    produto_nome: str
+    estoque_atual: float
+    movimentacoes: list[KardexEntryOut]
+
+
+class PriceLookupOut(BaseModel):
+    id: int
+    nome: str
+    ean: str | None
+    codigo_interno: str | None
+    preco_venda: float
+    preco_promocional: float | None
+    preco_efetivo: float
+    promocao_ativa: bool
+    estoque_atual: float
+    unidade: str
+    categoria: str
