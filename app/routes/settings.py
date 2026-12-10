@@ -154,6 +154,7 @@ def update_loja_settings(
 
 
 @router.get("/configuracoes/saude-fiscal")
+@require_permission("ACESSAR_GESTAO")
 def get_saude_fiscal(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -162,6 +163,7 @@ def get_saude_fiscal(
 
 
 @router.post("/configuracoes/testar-sefaz")
+@require_permission("ACESSAR_GESTAO")
 def post_testar_sefaz(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -170,6 +172,7 @@ def post_testar_sefaz(
 
 
 @router.get("/tributacao/grupos")
+@require_permission("ACESSAR_GESTAO")
 def get_fiscal_groups(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),

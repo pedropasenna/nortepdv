@@ -1,5 +1,5 @@
 /* Service Worker mínimo do NortePDV para instalação PWA e cache de shell */
-const CACHE_NAME = "nortepdv-shell-v4";
+const CACHE_NAME = "nortepdv-shell-v5";
 const SHELL_ASSETS = ["/", "/static/styles.css", "/static/app.js", "/static/gestao.js", "/static/icon.svg"];
 
 self.addEventListener("install", (event) => {

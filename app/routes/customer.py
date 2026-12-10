@@ -61,6 +61,7 @@ class ReceiveFiadoRequest(BaseModel):
 
 
 @router.get("/resumo")
+@require_permission("ACESSAR_GESTAO")
 def clientes_resumo(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -79,7 +80,7 @@ def get_clientes(
 
 
 @router.post("", status_code=status.HTTP_201_CREATED)
-@require_permission("OPERAR_CAIXA")
+@require_permission("ACESSAR_GESTAO")
 def post_cliente(
     payload: CustomerCreate,
     db: Session = Depends(get_db),
@@ -119,7 +120,7 @@ def post_cliente(
 
 
 @router.put("/{customer_id}")
-@require_permission("OPERAR_CAIXA")
+@require_permission("ACESSAR_GESTAO")
 def put_cliente(
     customer_id: int,
     payload: CustomerUpdate,
@@ -160,6 +161,7 @@ def toggle_archive_cliente(
 
 
 @router.get("/{customer_id}/fiado")
+@require_permission("ACESSAR_GESTAO")
 def get_cliente_fiado(
     customer_id: int,
     db: Session = Depends(get_db),
@@ -169,7 +171,7 @@ def get_cliente_fiado(
 
 
 @router.post("/{customer_id}/fiado", status_code=status.HTTP_201_CREATED)
-@require_permission("OPERAR_CAIXA")
+@require_permission("ACESSAR_GESTAO")
 def post_cliente_fiado_manual(
     customer_id: int,
     payload: ManualFiadoRequest,
@@ -203,7 +205,7 @@ def post_cliente_fiado_manual(
 
 
 @router.post("/fiado/{receivable_id}/receber")
-@require_permission("OPERAR_CAIXA")
+@require_permission("ACESSAR_GESTAO")
 def post_receber_fiado(
     receivable_id: int,
     payload: ReceiveFiadoRequest,

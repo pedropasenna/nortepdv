@@ -1,6 +1,10 @@
 /* NortePDV (Offline-First) — Módulo de Gestão (13 Telas + Gráficos SVG Puros) */
 
 async function switchTab(tabId) {
+  if (typeof canAccessGestao === "function" && !canAccessGestao()) {
+    enterModule("balcao");
+    return;
+  }
   state.activeTab = tabId;
   document.querySelectorAll("#gestaoNav .nav-item").forEach((b) => {
     b.classList.toggle("active", b.getAttribute("data-tab") === tabId);

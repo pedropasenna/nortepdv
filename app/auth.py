@@ -27,6 +27,7 @@ ROLE_PERMISSIONS: dict[str, set[str]] = {
         "SUPRIMENTO",
     },
     UserRole.GERENTE.value: {
+        "ACESSAR_GESTAO",
         "OPERAR_CAIXA",
         "CONSULTAR_PRODUTO",
         "SUPRIMENTO",
@@ -45,6 +46,7 @@ ROLE_PERMISSIONS: dict[str, set[str]] = {
         "BACKUP",
     },
     UserRole.ADMIN.value: {
+        "ACESSAR_GESTAO",
         "OPERAR_CAIXA",
         "CONSULTAR_PRODUTO",
         "SUPRIMENTO",

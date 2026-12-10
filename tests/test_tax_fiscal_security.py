@@ -12,12 +12,23 @@ from tests.conftest import login_headers
 
 def test_tax_calculator_all_regimes_and_comparison(test_env):
     client = test_env["client"]
+    gerente = login_headers(client, "gerente", "gerente123")
     operador = login_headers(client, "operador", "operador123")
+
+    # Operador não pode acessar o motor de impostos da Gestão
+    assert (
+        client.post(
+            "/impostos/calcular",
+            headers=operador,
+            json={"regime": "MEI", "receita_mes": 5000.0, "atividade": "COMERCIO"},
+        ).status_code
+        == 403
+    )
 
     # 1. MEI
     mei = client.post(
         "/impostos/calcular",
-        headers=operador,
+        headers=gerente,
         json={"regime": "MEI", "receita_mes": 5000.0, "atividade": "COMERCIO"},
     ).json()
     assert mei["imposto"] == 76.90  # 75.90 INSS + 1.00 ICMS
@@ -26,7 +37,7 @@ def test_tax_calculator_all_regimes_and_comparison(test_env):
     # 2. Simples Nacional Anexo I - Faixa 2 (RBT12 = 300.000 -> 7.3%, PD = 5.940 -> aliq efetiva = 5.32%)
     simples = client.post(
         "/impostos/calcular",
-        headers=operador,
+        headers=gerente,
         json={"regime": "SIMPLES", "faturamento_12m": 300000.0, "anexo": "I", "receita_mes": 25000.0},
     ).json()
     assert simples["aliquota"] == 5.32
@@ -36,7 +47,7 @@ def test_tax_calculator_all_regimes_and_comparison(test_env):
     # 3. Lucro Presumido (Serviços 32% sobre R$ 100.000 -> base 32.000 -> IRPJ 4.800 + adic 1.200 = 6.000; CSLL 2.880; PIS 650; COFINS 3.000 => 12.530)
     pres = client.post(
         "/impostos/calcular",
-        headers=operador,
+        headers=gerente,
         json={"regime": "PRESUMIDO", "receita_mes": 100000.0, "atividade": "SERVICOS"},
     ).json()
     assert pres["detalhamento"]["irpj_adicional"] == 1200.0
@@ -45,7 +56,7 @@ def test_tax_calculator_all_regimes_and_comparison(test_env):
     # 4. Lucro Real (Receita 100.000, despesas 85.000 -> lucro 15.000; IRPJ 2.250; CSLL 1.350; PIS/COFINS 9.250 - 3.250 = 6.000 => 9.600)
     real = client.post(
         "/impostos/calcular",
-        headers=operador,
+        headers=gerente,
         json={
             "regime": "REAL",
             "receita_mes": 100000.0,
@@ -58,7 +69,7 @@ def test_tax_calculator_all_regimes_and_comparison(test_env):
     # 5. Comparativo
     comp = client.post(
         "/impostos/comparar",
-        headers=operador,
+        headers=gerente,
         json={
             "receita_mes": 30000.0,
             "faturamento_12m": 360000.0,

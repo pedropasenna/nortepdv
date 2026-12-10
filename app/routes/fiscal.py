@@ -25,6 +25,7 @@ router = APIRouter(prefix="/fiscal", tags=["Fiscal (NFC-e / NF-e)"])
 
 
 @router.get("/documentos", response_model=list[FiscalDocumentOut])
+@require_permission("ACESSAR_GESTAO")
 def list_fiscal_docs(
     status_filtro: str | None = Query(default=None, alias="status"),
     modelo: str | None = Query(default=None),
@@ -40,6 +41,7 @@ def list_fiscal_docs(
 
 
 @router.get("/pendentes-inutilizacao")
+@require_permission("ACESSAR_GESTAO")
 def get_pendentes_inutilizacao(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -103,6 +105,7 @@ def post_fiscal_inutilizar(
 
 
 @router.get("/documentos/{doc_id}/xml")
+@require_permission("ACESSAR_GESTAO")
 def download_xml(
     doc_id: int,
     db: Session = Depends(get_db),
@@ -115,6 +118,7 @@ def download_xml(
 
 
 @router.get("/documentos/{doc_id}/danfe")
+@require_permission("ACESSAR_GESTAO")
 def download_danfe(
     doc_id: int,
     db: Session = Depends(get_db),

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy.orm import Session
 
-from app.auth import get_current_user
+from app.auth import get_current_user, require_permission
+from app.database import get_db
 from app.models.user import User
 from app.schemas.tax import TaxCalculateRequest, TaxCompareRequest
 from app.services.tax_service import TaxCalculator
@@ -14,8 +16,10 @@ calculator = TaxCalculator()
 
 
 @router.post("/calcular")
+@require_permission("ACESSAR_GESTAO")
 def calcular_imposto(
     payload: TaxCalculateRequest,
+    db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     try:
@@ -41,8 +45,10 @@ def calcular_imposto(
 
 
 @router.post("/comparar")
+@require_permission("ACESSAR_GESTAO")
 def comparar_regimes(
     payload: TaxCompareRequest,
+    db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     return calculator.comparar_regimes(

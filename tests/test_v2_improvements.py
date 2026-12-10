@@ -259,3 +259,92 @@ def test_accountant_zip_inventory_nfe_preview_csv_and_expiry_financials(test_env
     assert client.get("/fiscal/pendentes-inutilizacao", headers=gerente).status_code == 200
     assert client.get("/static/manifest.json").status_code == 200
     assert client.get("/static/sw.js").status_code == 200
+
+
+def test_operador_balcao_only_and_gestao_restricted_to_gerente_admin(test_env):
+    client = test_env["client"]
+    operador = login_headers(client, "operador", "operador123")
+    gerente = login_headers(client, "gerente", "gerente123")
+    admin = login_headers(client, "admin", "admin123")
+
+    # Setup pelo gerente: produto e cliente
+    prod = client.post(
+        "/produtos",
+        headers=gerente,
+        json={"nome": "Agua Mineral 500ml", "ean": "7899998887776", "custo_atual": 1.2, "preco_venda": 3.0, "estoque_atual": 20},
+    ).json()
+    cust = client.post(
+        "/clientes",
+        headers=gerente,
+        json={"nome": "Carlos Balcao", "telefone": "(11) 98888-7777", "limite_credito": 100.0},
+    ).json()
+
+    # 1. Rotas exclusivas de Gestão DEVEM bloquear OPERADOR (403)
+    gestao_gets = [
+        "/painel?periodo=30d",
+        "/busca-global?q=agua",
+        "/clientes/resumo",
+        f"/clientes/{cust['id']}/fiado",
+        "/produtos/resumo-estoque",
+        "/produtos/estoque-baixo",
+        f"/produtos/{prod['id']}/lotes",
+        f"/produtos/{prod['id']}/kardex",
+        "/validade/resumo",
+        "/validade/alertas",
+        "/fiscal/documentos",
+        "/fiscal/pendentes-inutilizacao",
+        "/nfe/importadas",
+        "/nfe/mapeamentos",
+        "/financeiro/fornecedores",
+        "/financeiro/despesas",
+        "/financeiro/contas-pagar",
+        "/financeiro/dre",
+        "/financeiro/livro-caixa",
+        "/tributacao/grupos",
+        "/configuracoes/saude-fiscal",
+        "/contador/inventario",
+        "/auditoria",
+        "/auth/usuarios",
+    ]
+    for path in gestao_gets:
+        r_op = client.get(path, headers=operador)
+        assert r_op.status_code == 403, f"OPERADOR deveria receber 403 em GET {path}, recebeu {r_op.status_code}"
+        # Admin tem acesso a todas (incluindo /auth/usuarios)
+        assert client.get(path, headers=admin).status_code == 200, f"ADMIN falhou em GET {path}"
+        if path != "/auth/usuarios":
+            assert client.get(path, headers=gerente).status_code == 200, f"GERENTE falhou em GET {path}"
+
+    # POSTs de Gestão bloqueados para OPERADOR
+    assert client.post("/clientes", headers=operador, json={"nome": "Bloqueado"}).status_code == 403
+    assert client.post("/validade/verificar", headers=operador).status_code == 403
+    assert client.post("/configuracoes/testar-sefaz", headers=operador).status_code == 403
+    assert (
+        client.post(
+            "/impostos/comparar",
+            headers=operador,
+            json={"receita_mes": 10000.0, "faturamento_12m": 120000.0},
+        ).status_code
+        == 403
+    )
+    assert client.put("/configuracoes/loja", headers=operador, json={"nome_fantasia": "Hack"}).status_code == 403
+
+    # 2. Fluxo completo do Balcão continua 100% funcional para OPERADOR
+    assert client.get("/configuracoes/loja").status_code == 200
+    assert client.get("/produtos", headers=operador).status_code == 200
+    assert client.get("/caixa/consulta-preco?q=Agua", headers=operador).status_code == 200
+    assert client.get("/caixa/mais-vendidos", headers=operador).status_code == 200
+    assert client.get("/clientes?filtro=ativos", headers=operador).status_code == 200
+    assert client.post("/caixa/abrir", headers=operador, json={"valor_inicial": 50.0}).status_code == 201
+
+    r_sale = client.post(
+        "/venda",
+        headers=operador,
+        json={
+            "customer_id": cust["id"],
+            "itens": [{"produto_id": prod["id"], "quantidade": 2}],
+            "pagamentos": [{"forma": "FIADO", "valor": 6.0}],
+        },
+    )
+    assert r_sale.status_code == 201, r_sale.text
+    assert client.get("/caixa/relatorio-dia", headers=operador).status_code == 200
+    assert client.post("/caixa/fechar", headers=operador, json={"valor_contado": 50.0}).status_code == 200

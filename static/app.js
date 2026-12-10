@@ -541,6 +541,10 @@ function logout(silent = false) {
   if (!silent) toast("Sessão encerrada.", "info");
 }
 
+function canAccessGestao() {
+  return Boolean(state.user && (state.user.role === "GERENTE" || state.user.role === "ADMIN"));
+}
+
 function showOnlyView(viewId) {
   ["loginView", "hubView", "balcaoView", "gestaoView"].forEach((id) => {
     const el = document.getElementById(id);
@@ -570,10 +574,26 @@ async function bootstrapAfterLogin() {
   const greet = document.getElementById("hubGreetingTitle");
   if (greet) greet.textContent = `${greetingText()}, ${state.user.nome}. Onde você vai trabalhar agora?`;
 
-  enterModule("hub");
+  const hasGestao = canAccessGestao();
+  const btnSwitchMod = document.getElementById("btnBalcaoSwitchModule");
+  if (btnSwitchMod) btnSwitchMod.classList.toggle("hidden", !hasGestao);
+  const btnOpenGestao = document.getElementById("btnOpenGestao");
+  if (btnOpenGestao) btnOpenGestao.classList.toggle("hidden", !hasGestao);
+
+  if (!hasGestao) {
+    await enterModule("balcao");
+  } else {
+    enterModule("hub");
+  }
 }
 
 async function enterModule(mod) {
+  if ((mod === "gestao" || mod === "hub") && !canAccessGestao()) {
+    if (mod === "gestao") {
+      toast("Acesso à Gestão é exclusivo para Gerente e Administrador.", "warn");
+    }
+    mod = "balcao";
+  }
   state.module = mod;
   if (mod === "hub") {
     showOnlyView("hubView");
@@ -611,9 +631,9 @@ function startBalcaoClock() {
 }
 
 document.addEventListener("keydown", (e) => {
-  // Ctrl+K em qualquer tela da Gestão (ou Balcão)
+  // Ctrl+K apenas para Gerente e Admin
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
-    if (state.module === "gestao" || state.module === "balcao") {
+    if (canAccessGestao() && (state.module === "gestao" || state.module === "balcao")) {
       e.preventDefault();
       openCmdK();
       return;
@@ -650,7 +670,7 @@ document.addEventListener("keydown", (e) => {
     const tag = (e.target && e.target.tagName) || "";
     if (!["INPUT", "TEXTAREA", "SELECT"].includes(tag)) {
       if (e.key === "1") { e.preventDefault(); enterModule("balcao"); }
-      if (e.key === "2") { e.preventDefault(); enterModule("gestao"); }
+      if (e.key === "2" && canAccessGestao()) { e.preventDefault(); enterModule("gestao"); }
     }
     return;
   }
@@ -693,7 +713,7 @@ async function loadBestsellers() {
     const grid = document.getElementById("bestsellersGrid");
     if (!grid) return;
     if (!state.bestsellers.length) {
-      grid.innerHTML = `<div class="muted">Cadastre produtos na Gestão ou importe uma NF-e para aparecerem aqui.</div>`;
+      grid.innerHTML = `<div class="muted">${canAccessGestao() ? "Cadastre produtos na Gestão ou importe uma NF-e para aparecerem aqui." : "Nenhum produto cadastrado ainda. Solicite ao gerente o cadastro na Gestão."}</div>`;
       return;
     }
     grid.innerHTML = state.bestsellers
@@ -1420,6 +1440,10 @@ function openCancelSaleModal(saleId) {
 let cmdkTimer = null;
 
 function openCmdK() {
+  if (!canAccessGestao()) {
+    toast("Acesso à Gestão é exclusivo para Gerente e Administrador.", "warn");
+    return;
+  }
   document.getElementById("cmdkBackdrop").classList.remove("hidden");
   const inp = document.getElementById("cmdkInput");
   inp.value = "";
@@ -1489,6 +1513,10 @@ function renderCmdKResults(q, remote = null) {
 
 function goToGestaoTab(tabId) {
   closeCmdK();
+  if (!canAccessGestao()) {
+    toast("Acesso à Gestão é exclusivo para Gerente e Administrador.", "warn");
+    return;
+  }
   state.activeTab = tabId;
   if (state.module !== "gestao") {
     enterModule("gestao");
