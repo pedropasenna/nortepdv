@@ -1,0 +1,261 @@
+"""Rotas do Módulo de Caixa / Balcão (Seção 2)."""
+
+from __future__ import annotations
+
+from datetime import date
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy import or_
+from sqlalchemy.orm import Session
+
+from app.auth import get_current_user, require_permission
+from app.database import get_db
+from app.models.cash import CashMovementType, CashSession, CashSessionStatus, Sale
+from app.models.product import Product
+from app.models.user import User
+from app.schemas.cash import (
+    CancelReasonRequest,
+    CashMovementOut,
+    CashMovementRequest,
+    CashSessionOut,
+    CloseCashRequest,
+    CloseCashResponse,
+    OpenCashRequest,
+    SaleCreateRequest,
+    SaleOut,
+)
+from app.schemas.product import PriceLookupOut
+from app.services.cash_service import (
+    cancel_sale,
+    cancel_sale_item,
+    close_cash_session_blind,
+    create_sale,
+    get_daily_cash_report,
+    open_cash_session,
+    register_cash_movement,
+    serialize_sale,
+)
+from app.services.stock_service import get_effective_price
+
+router = APIRouter(tags=["Caixa & Balcão (PDV)"])
+
+
+@router.post("/caixa/abrir", response_model=CashSessionOut, status_code=status.HTTP_201_CREATED)
+@require_permission("OPERAR_CAIXA")
+def post_abrir_caixa(
+    payload: OpenCashRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    operador = payload.operador or current_user.username
+    return open_cash_session(db, operador=operador, valor_inicial=payload.valor_inicial, user=current_user)
+
+
+@router.get("/caixa/sessao-atual")
+def get_sessao_atual(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Retorna a sessão aberta atual sem expor o valor esperado (preserva fechamento cego)."""
+    session = (
+        db.query(CashSession)
+        .filter(CashSession.status == CashSessionStatus.ABERTO.value)
+        .order_by(CashSession.id.desc())
+        .first()
+    )
+    if session is None:
+        return {"aberta": False, "sessao": None}
+    return {
+        "aberta": True,
+        "sessao": {
+            "id": session.id,
+            "operador": session.operador,
+            "abertura": session.abertura,
+            "valor_inicial": session.valor_inicial,
+            "status": session.status,
+        },
+    }
+
+
+@router.get("/caixa/sessoes", response_model=list[CashSessionOut])
+def list_sessoes(
+    limit: int = Query(default=30, ge=1, le=200),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    return db.query(CashSession).order_by(CashSession.id.desc()).limit(limit).all()
+
+
+@router.post("/caixa/fechar", response_model=CloseCashResponse)
+@require_permission("OPERAR_CAIXA")
+def post_fechar_caixa(
+    payload: CloseCashRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    return close_cash_session_blind(
+        db,
+        valor_contado=payload.valor_contado,
+        user=current_user,
+        sessao_id=payload.sessao_id,
+    )
+
+
+@router.post("/venda", response_model=SaleOut, status_code=status.HTTP_201_CREATED)
+@require_permission("OPERAR_CAIXA")
+def post_venda(
+    payload: SaleCreateRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    return create_sale(db, payload, current_user)
+
+
+@router.get("/vendas", response_model=list[SaleOut])
+def list_vendas(
+    sessao_id: int | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=500),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    query = db.query(Sale)
+    if sessao_id is not None:
+        query = query.filter(Sale.sessao_id == sessao_id)
+    sales = query.order_by(Sale.id.desc()).limit(limit).all()
+    return [serialize_sale(db, s) for s in sales]
+
+
+@router.get("/venda/{sale_id}", response_model=SaleOut)
+def get_venda(
+    sale_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    sale = db.query(Sale).filter(Sale.id == sale_id).first()
+    if sale is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Venda não encontrada.")
+    return serialize_sale(db, sale)
+
+
+@router.post("/venda/{sale_id}/cancelar", response_model=SaleOut)
+@require_permission("CANCELAR_VENDA")
+def post_cancelar_venda(
+    sale_id: int,
+    payload: CancelReasonRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    return cancel_sale(
+        db,
+        sale_id,
+        motivo=payload.motivo,
+        user=current_user,
+        autorizado_por=getattr(current_user, "_authorized_by", None),
+    )
+
+
+@router.post("/venda/{sale_id}/itens/{item_id}/cancelar", response_model=SaleOut)
+@require_permission("CANCELAR_ITEM")
+def post_cancelar_item(
+    sale_id: int,
+    item_id: int,
+    payload: CancelReasonRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    return cancel_sale_item(
+        db,
+        sale_id,
+        item_id,
+        motivo=payload.motivo,
+        user=current_user,
+        autorizado_por=getattr(current_user, "_authorized_by", None),
+    )
+
+
+@router.post("/sangria", response_model=CashMovementOut, status_code=status.HTTP_201_CREATED)
+@require_permission("SANGRIA")
+def post_sangria(
+    payload: CashMovementRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    return register_cash_movement(
+        db,
+        tipo=CashMovementType.SANGRIA,
+        valor=payload.valor,
+        motivo=payload.motivo,
+        user=current_user,
+        sessao_id=payload.sessao_id,
+        autorizado_por=getattr(current_user, "_authorized_by", None),
+    )
+
+
+@router.post("/suprimento", response_model=CashMovementOut, status_code=status.HTTP_201_CREATED)
+@require_permission("SUPRIMENTO")
+def post_suprimento(
+    payload: CashMovementRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    return register_cash_movement(
+        db,
+        tipo=CashMovementType.SUPRIMENTO,
+        valor=payload.valor,
+        motivo=payload.motivo,
+        user=current_user,
+        sessao_id=payload.sessao_id,
+        autorizado_por=getattr(current_user, "_authorized_by", None),
+    )
+
+
+@router.get("/caixa/relatorio-dia")
+def get_relatorio_dia(
+    data: date | None = Query(default=None, description="AAAA-MM-DD (padrão: hoje)"),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    return get_daily_cash_report(db, target_date=data)
+
+
+@router.get("/caixa/consulta-preco", response_model=list[PriceLookupOut])
+def caixa_consulta_preco(
+    q: str = Query(..., min_length=1, description="EAN, código interno ou nome"),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Consulta rápida de preço no balcão sem iniciar venda."""
+    term = q.strip()
+    like = f"%{term}%"
+    products = (
+        db.query(Product)
+        .filter(
+            or_(
+                Product.ean == term,
+                Product.codigo_interno == term,
+                Product.nome.ilike(like),
+            )
+        )
+        .order_by(Product.nome.asc())
+        .limit(15)
+        .all()
+    )
+    out: list[PriceLookupOut] = []
+    for p in products:
+        preco_efetivo, promo_ativa = get_effective_price(p)
+        out.append(
+            PriceLookupOut(
+                id=p.id,
+                nome=p.nome,
+                ean=p.ean,
+                codigo_interno=p.codigo_interno,
+                preco_venda=p.preco_venda,
+                preco_promocional=p.preco_promocional,
+                preco_efetivo=preco_efetivo,
+                promocao_ativa=promo_ativa,
+                estoque_atual=p.estoque_atual,
+                unidade=p.unidade,
+                categoria=p.categoria,
+            )
+        )
+    return out

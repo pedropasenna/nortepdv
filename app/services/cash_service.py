@@ -1,0 +1,568 @@
+"""Serviço do Módulo de Caixa / Balcão (Seção 2)."""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from datetime import date, datetime, time
+from typing import Any
+
+from fastapi import HTTPException, status
+from sqlalchemy.orm import Session
+
+from app.auth import verify_permission
+from app.config import MAX_OPERATOR_DISCOUNT_PCT
+from app.models.cash import (
+    CashMovement,
+    CashMovementType,
+    CashSession,
+    CashSessionStatus,
+    Sale,
+    SaleItem,
+    SalePayment,
+    SaleStatus,
+)
+from app.models.product import Product
+from app.models.user import User
+from app.schemas.cash import SaleCreateRequest
+from app.services.audit_service import log_audit
+from app.services.stock_service import (
+    consume_stock_fefo,
+    get_effective_price,
+    restore_stock_return,
+)
+
+
+def get_open_session(db: Session, sessao_id: int | None = None) -> CashSession:
+    """Retorna a sessão de caixa aberta (ou lança HTTP 400 se não houver)."""
+    query = db.query(CashSession).filter(CashSession.status == CashSessionStatus.ABERTO.value)
+    if sessao_id is not None:
+        query = query.filter(CashSession.id == sessao_id)
+    session = query.order_by(CashSession.id.desc()).first()
+    if session is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Nenhum caixa aberto. Abra o caixa antes de registrar operações.",
+        )
+    return session
+
+
+def open_cash_session(db: Session, *, operador: str, valor_inicial: float, user: User) -> CashSession:
+    """Abre nova sessão de caixa, impedindo duas sessões abertas simultâneas."""
+    existing = db.query(CashSession).filter(CashSession.status == CashSessionStatus.ABERTO.value).first()
+    if existing is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Já existe uma sessão de caixa aberta (#{existing.id}, operador {existing.operador}).",
+        )
+    session = CashSession(
+        operador=operador,
+        abertura=datetime.now(),
+        valor_inicial=round(valor_inicial, 2),
+        status=CashSessionStatus.ABERTO.value,
+    )
+    db.add(session)
+    db.flush()
+    log_audit(
+        db,
+        acao="ABERTURA_CAIXA",
+        detalhes={"sessao_id": session.id, "operador": operador, "valor_inicial": session.valor_inicial},
+        user_id=user.id,
+        username=user.username,
+    )
+    db.commit()
+    db.refresh(session)
+    return session
+
+
+def _net_cash_for_sale(sale: Sale) -> float:
+    """Calcula a entrada líquida em DINHEIRO de uma venda (descontando troco devolvido)."""
+    if sale.status != SaleStatus.CONCLUIDA.value:
+        return 0.0
+    total_pago = sum(p.valor for p in sale.payments)
+    troco = max(0.0, round(total_pago - sale.total, 2))
+    dinheiro_bruto = sum(p.valor for p in sale.payments if p.forma.upper() == "DINHEIRO")
+    return max(0.0, round(dinheiro_bruto - troco, 2))
+
+
+def close_cash_session_blind(
+    db: Session,
+    *,
+    valor_contado: float,
+    user: User,
+    sessao_id: int | None = None,
+) -> dict[str, Any]:
+    """Fechamento cego: operador informa valor contado e o sistema calcula esperado e diferença."""
+    session = get_open_session(db, sessao_id=sessao_id)
+
+    concluded_sales = (
+        db.query(Sale)
+        .filter(Sale.sessao_id == session.id, Sale.status == SaleStatus.CONCLUIDA.value)
+        .all()
+    )
+    vendas_dinheiro = round(sum(_net_cash_for_sale(s) for s in concluded_sales), 2)
+    total_vendas = round(sum(s.total for s in concluded_sales), 2)
+
+    por_forma: dict[str, float] = defaultdict(float)
+    for sale in concluded_sales:
+        total_pago = sum(p.valor for p in sale.payments)
+        troco = max(0.0, round(total_pago - sale.total, 2))
+        troco_restante = troco
+        for pay in sale.payments:
+            forma = pay.forma.upper()
+            val = pay.valor
+            if forma == "DINHEIRO" and troco_restante > 0:
+                abatido = min(val, troco_restante)
+                val = round(val - abatido, 2)
+                troco_restante = round(troco_restante - abatido, 2)
+            por_forma[forma] = round(por_forma[forma] + val, 2)
+
+    movements = db.query(CashMovement).filter(CashMovement.sessao_id == session.id).all()
+    total_suprimentos = round(sum(m.valor for m in movements if m.tipo == CashMovementType.SUPRIMENTO.value), 2)
+    total_sangrias = round(sum(m.valor for m in movements if m.tipo == CashMovementType.SANGRIA.value), 2)
+
+    valor_esperado = round(session.valor_inicial + vendas_dinheiro + total_suprimentos - total_sangrias, 2)
+    diferenca = round(valor_contado - valor_esperado, 2)
+
+    session.fechamento = datetime.now()
+    session.valor_contado = round(valor_contado, 2)
+    session.valor_esperado = valor_esperado
+    session.diferenca = diferenca
+    session.status = CashSessionStatus.FECHADO.value
+
+    log_audit(
+        db,
+        acao="FECHAMENTO_CAIXA",
+        detalhes={
+            "sessao_id": session.id,
+            "operador": session.operador,
+            "valor_inicial": session.valor_inicial,
+            "vendas_dinheiro": vendas_dinheiro,
+            "total_suprimentos": total_suprimentos,
+            "total_sangrias": total_sangrias,
+            "valor_esperado": valor_esperado,
+            "valor_contado": session.valor_contado,
+            "diferenca": diferenca,
+            "total_vendas": total_vendas,
+            "quantidade_vendas": len(concluded_sales),
+        },
+        user_id=user.id,
+        username=user.username,
+    )
+    db.commit()
+    db.refresh(session)
+
+    return {
+        "id": session.id,
+        "operador": session.operador,
+        "abertura": session.abertura,
+        "fechamento": session.fechamento,
+        "valor_inicial": session.valor_inicial,
+        "valor_contado": session.valor_contado,
+        "valor_esperado": session.valor_esperado,
+        "diferenca": session.diferenca,
+        "status": session.status,
+        "vendas_dinheiro": vendas_dinheiro,
+        "total_suprimentos": total_suprimentos,
+        "total_sangrias": total_sangrias,
+        "total_vendas": total_vendas,
+        "quantidade_vendas": len(concluded_sales),
+        "por_forma_pagamento": dict(por_forma),
+    }
+
+
+def serialize_sale(db: Session, sale: Sale) -> dict[str, Any]:
+    prod_ids = [item.produto_id for item in sale.items]
+    prod_map = {}
+    if prod_ids:
+        for p in db.query(Product).filter(Product.id.in_(prod_ids)).all():
+            prod_map[p.id] = p.nome
+
+    total_pago = sum(p.valor for p in sale.payments)
+    troco = max(0.0, round(total_pago - sale.total, 2)) if sale.status == SaleStatus.CONCLUIDA.value else 0.0
+
+    return {
+        "id": sale.id,
+        "sessao_id": sale.sessao_id,
+        "data": sale.data,
+        "subtotal": sale.subtotal,
+        "desconto_geral_pct": sale.desconto_geral_pct,
+        "total": sale.total,
+        "troco": troco,
+        "status": sale.status,
+        "motivo_cancelamento": sale.motivo_cancelamento,
+        "itens": [
+            {
+                "id": it.id,
+                "sale_id": it.sale_id,
+                "produto_id": it.produto_id,
+                "produto_nome": prod_map.get(it.produto_id),
+                "batch_id": it.batch_id,
+                "quantidade": it.quantidade,
+                "preco_unitario": it.preco_unitario,
+                "custo_unitario": it.custo_unitario,
+                "desconto_item": it.desconto_item,
+                "cancelado": it.cancelado,
+                "motivo_cancelamento": it.motivo_cancelamento,
+            }
+            for it in sale.items
+        ],
+        "pagamentos": [
+            {
+                "id": pay.id,
+                "sale_id": pay.sale_id,
+                "forma": pay.forma,
+                "valor": pay.valor,
+                "parcelas": pay.parcelas,
+            }
+            for pay in sale.payments
+        ],
+    }
+
+
+def create_sale(db: Session, payload: SaleCreateRequest, user: User) -> dict[str, Any]:
+    """Registra venda no balcão com pagamento dividido, controle de desconto e baixa FEFO."""
+    session = get_open_session(db, sessao_id=payload.sessao_id)
+
+    # 1. Pré-valida itens e calcula subtotal
+    prepared_items: list[tuple[Product, float, float, float]] = []
+    subtotal = 0.0
+    max_item_discount_pct = 0.0
+
+    for item_in in payload.itens:
+        product = db.query(Product).filter(Product.id == item_in.produto_id).first()
+        if product is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Produto ID {item_in.produto_id} não encontrado.",
+            )
+        preco_efetivo, _ = get_effective_price(product)
+        preco_unit = item_in.preco_unitario if item_in.preco_unitario is not None else preco_efetivo
+        bruto_item = round(preco_unit * item_in.quantidade, 2)
+        if item_in.desconto_item > bruto_item:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Desconto do item '{product.nome}' excede o valor do item.",
+            )
+        if bruto_item > 0 and item_in.desconto_item > 0:
+            pct = (item_in.desconto_item / bruto_item) * 100.0
+            max_item_discount_pct = max(max_item_discount_pct, pct)
+
+        liquido_item = round(bruto_item - item_in.desconto_item, 2)
+        subtotal = round(subtotal + liquido_item, 2)
+        prepared_items.append((product, item_in.quantidade, preco_unit, item_in.desconto_item))
+
+    # 2. Valida desconto acima do limite do operador (Seção 9)
+    discount_exceeded = (
+        payload.desconto_geral_pct > MAX_OPERATOR_DISCOUNT_PCT
+        or max_item_discount_pct > MAX_OPERATOR_DISCOUNT_PCT
+    )
+    authorized_by: str | None = None
+    if discount_exceeded:
+        authorized_by = verify_permission(
+            db,
+            user,
+            "DESCONTO_ACIMA_LIMITE",
+            payload.manager_username,
+            payload.manager_password,
+        )
+
+    total = round(subtotal * (1.0 - payload.desconto_geral_pct / 100.0), 2)
+
+    # 3. Valida pagamentos divididos
+    total_pago = round(sum(p.valor for p in payload.pagamentos), 2)
+    if total_pago + 0.01 < total:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Pagamento insuficiente. Total: R$ {total:.2f}, recebido: R$ {total_pago:.2f}.",
+        )
+    has_cash = any(p.forma.upper() == "DINHEIRO" for p in payload.pagamentos)
+    if total_pago > total + 0.01 and not has_cash:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Pagamento excede o total da venda sem pagamento em DINHEIRO para troco. Total: R$ {total:.2f}, recebido: R$ {total_pago:.2f}.",
+        )
+
+    # 4. Cria venda, executa baixa FEFO e persiste itens e pagamentos
+    sale = Sale(
+        sessao_id=session.id,
+        data=datetime.now(),
+        subtotal=subtotal,
+        desconto_geral_pct=payload.desconto_geral_pct,
+        total=total,
+        status=SaleStatus.CONCLUIDA.value,
+    )
+    db.add(sale)
+    db.flush()
+
+    for product, qty, preco_unit, desc_item in prepared_items:
+        batch_id, custo_unit, _ = consume_stock_fefo(
+            db,
+            product,
+            qty,
+            referencia=f"VENDA-{sale.id}",
+            motivo=f"Venda #{sale.id} (FEFO)",
+        )
+        db.add(
+            SaleItem(
+                sale_id=sale.id,
+                produto_id=product.id,
+                batch_id=batch_id,
+                quantidade=qty,
+                preco_unitario=preco_unit,
+                custo_unitario=custo_unit,
+                desconto_item=desc_item,
+                cancelado=False,
+            )
+        )
+
+    for pay in payload.pagamentos:
+        db.add(
+            SalePayment(
+                sale_id=sale.id,
+                forma=pay.forma.upper(),
+                valor=round(pay.valor, 2),
+                parcelas=pay.parcelas,
+            )
+        )
+
+    if discount_exceeded:
+        log_audit(
+            db,
+            acao="DESCONTO_ACIMA_LIMITE",
+            detalhes={
+                "sale_id": sale.id,
+                "subtotal": subtotal,
+                "desconto_geral_pct": payload.desconto_geral_pct,
+                "max_desconto_item_pct": round(max_item_discount_pct, 2),
+                "total": total,
+                "limite_operador_pct": MAX_OPERATOR_DISCOUNT_PCT,
+            },
+            user_id=user.id,
+            username=user.username,
+            autorizado_por=authorized_by,
+        )
+
+    db.commit()
+    db.refresh(sale)
+    return serialize_sale(db, sale)
+
+
+def cancel_sale(
+    db: Session,
+    sale_id: int,
+    *,
+    motivo: str,
+    user: User,
+    autorizado_por: str | None = None,
+) -> dict[str, Any]:
+    """Cancela venda integral com motivo obrigatório, estorno FEFO e registro no AuditLog."""
+    if not motivo or len(motivo.strip()) < 3:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Motivo do cancelamento é obrigatório.")
+    sale = db.query(Sale).filter(Sale.id == sale_id).first()
+    if sale is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Venda não encontrada.")
+    if sale.status == SaleStatus.CANCELADA.value:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Venda já está cancelada.")
+
+    for item in sale.items:
+        if not item.cancelado:
+            product = db.query(Product).filter(Product.id == item.produto_id).first()
+            if product is not None:
+                restore_stock_return(
+                    db,
+                    product,
+                    item.quantidade,
+                    batch_id=item.batch_id,
+                    custo_unitario=item.custo_unitario,
+                    referencia=f"CANCEL-VENDA-{sale.id}",
+                    motivo=f"Cancelamento venda #{sale.id}: {motivo.strip()}",
+                )
+            item.cancelado = True
+            item.motivo_cancelamento = motivo.strip()
+
+    sale.status = SaleStatus.CANCELADA.value
+    sale.motivo_cancelamento = motivo.strip()
+
+    log_audit(
+        db,
+        acao="CANCELAR_VENDA",
+        detalhes={"sale_id": sale.id, "total": sale.total, "motivo": motivo.strip()},
+        user_id=user.id,
+        username=user.username,
+        autorizado_por=autorizado_por,
+    )
+    db.commit()
+    db.refresh(sale)
+    return serialize_sale(db, sale)
+
+
+def cancel_sale_item(
+    db: Session,
+    sale_id: int,
+    item_id: int,
+    *,
+    motivo: str,
+    user: User,
+    autorizado_por: str | None = None,
+) -> dict[str, Any]:
+    """Cancela um item específico da venda com motivo obrigatório e estorno de estoque."""
+    if not motivo or len(motivo.strip()) < 3:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Motivo do cancelamento é obrigatório.")
+    sale = db.query(Sale).filter(Sale.id == sale_id).first()
+    if sale is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Venda não encontrada.")
+    if sale.status == SaleStatus.CANCELADA.value:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Venda já foi cancelada integralmente.")
+
+    item = next((i for i in sale.items if i.id == item_id), None)
+    if item is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Item não encontrado nesta venda.")
+    if item.cancelado:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Item já está cancelado.")
+
+    product = db.query(Product).filter(Product.id == item.produto_id).first()
+    if product is not None:
+        restore_stock_return(
+            db,
+            product,
+            item.quantidade,
+            batch_id=item.batch_id,
+            custo_unitario=item.custo_unitario,
+            referencia=f"CANCEL-ITEM-{item.id}",
+            motivo=f"Cancelamento item #{item.id} da venda #{sale.id}: {motivo.strip()}",
+        )
+
+    item.cancelado = True
+    item.motivo_cancelamento = motivo.strip()
+
+    # Recalcula subtotal e total dos itens remanescentes
+    active_items = [i for i in sale.items if not i.cancelado]
+    if not active_items:
+        sale.subtotal = 0.0
+        sale.total = 0.0
+        sale.status = SaleStatus.CANCELADA.value
+        sale.motivo_cancelamento = f"Todos os itens cancelados ({motivo.strip()})"
+    else:
+        sale.subtotal = round(sum(i.preco_unitario * i.quantidade - i.desconto_item for i in active_items), 2)
+        sale.total = round(sale.subtotal * (1.0 - sale.desconto_geral_pct / 100.0), 2)
+
+    log_audit(
+        db,
+        acao="CANCELAR_ITEM",
+        detalhes={
+            "sale_id": sale.id,
+            "item_id": item.id,
+            "produto_id": item.produto_id,
+            "quantidade": item.quantidade,
+            "novo_total_venda": sale.total,
+            "motivo": motivo.strip(),
+        },
+        user_id=user.id,
+        username=user.username,
+        autorizado_por=autorizado_por,
+    )
+    db.commit()
+    db.refresh(sale)
+    return serialize_sale(db, sale)
+
+
+def register_cash_movement(
+    db: Session,
+    *,
+    tipo: CashMovementType,
+    valor: float,
+    motivo: str,
+    user: User,
+    sessao_id: int | None = None,
+    autorizado_por: str | None = None,
+) -> CashMovement:
+    """Registra sangria ou suprimento no caixa aberto com motivo obrigatório."""
+    if not motivo or len(motivo.strip()) < 3:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Motivo é obrigatório.")
+    session = get_open_session(db, sessao_id=sessao_id)
+    movement = CashMovement(
+        sessao_id=session.id,
+        tipo=tipo.value,
+        valor=round(valor, 2),
+        motivo=motivo.strip(),
+        operador=user.username,
+        data=datetime.now(),
+    )
+    db.add(movement)
+    db.flush()
+    log_audit(
+        db,
+        acao=tipo.value,
+        detalhes={
+            "sessao_id": session.id,
+            "movement_id": movement.id,
+            "valor": movement.valor,
+            "motivo": movement.motivo,
+        },
+        user_id=user.id,
+        username=user.username,
+        autorizado_por=autorizado_por,
+    )
+    db.commit()
+    db.refresh(movement)
+    return movement
+
+
+def get_daily_cash_report(db: Session, target_date: date | None = None) -> dict[str, Any]:
+    """Gera relatório diário do caixa agrupado por forma de pagamento."""
+    dia = target_date or date.today()
+    inicio = datetime.combine(dia, time.min)
+    fim = datetime.combine(dia, time.max)
+
+    sales = db.query(Sale).filter(Sale.data >= inicio, Sale.data <= fim).all()
+    concluded = [s for s in sales if s.status == SaleStatus.CONCLUIDA.value]
+    canceled = [s for s in sales if s.status == SaleStatus.CANCELADA.value]
+
+    por_forma: dict[str, dict[str, Any]] = {}
+    for sale in concluded:
+        total_pago = sum(p.valor for p in sale.payments)
+        troco_restante = max(0.0, round(total_pago - sale.total, 2))
+        for pay in sale.payments:
+            forma = pay.forma.upper()
+            val = pay.valor
+            if forma == "DINHEIRO" and troco_restante > 0:
+                abatido = min(val, troco_restante)
+                val = round(val - abatido, 2)
+                troco_restante = round(troco_restante - abatido, 2)
+            if forma not in por_forma:
+                por_forma[forma] = {"forma": forma, "quantidade": 0, "total": 0.0}
+            por_forma[forma]["quantidade"] += 1
+            por_forma[forma]["total"] = round(por_forma[forma]["total"] + val, 2)
+
+    movements = db.query(CashMovement).filter(CashMovement.data >= inicio, CashMovement.data <= fim).all()
+    total_sangrias = round(sum(m.valor for m in movements if m.tipo == CashMovementType.SANGRIA.value), 2)
+    total_suprimentos = round(sum(m.valor for m in movements if m.tipo == CashMovementType.SUPRIMENTO.value), 2)
+
+    sessions = db.query(CashSession).filter(CashSession.abertura >= inicio, CashSession.abertura <= fim).all()
+
+    return {
+        "data": dia.isoformat(),
+        "total_vendas": round(sum(s.total for s in concluded), 2),
+        "quantidade_vendas": len(concluded),
+        "ticket_medio": round(sum(s.total for s in concluded) / len(concluded), 2) if concluded else 0.0,
+        "vendas_canceladas": len(canceled),
+        "total_cancelado": round(sum(s.total for s in canceled), 2),
+        "total_sangrias": total_sangrias,
+        "total_suprimentos": total_suprimentos,
+        "por_forma_pagamento": list(por_forma.values()),
+        "por_forma_mapa": {k: v["total"] for k, v in por_forma.items()},
+        "sessoes": [
+            {
+                "id": s.id,
+                "operador": s.operador,
+                "status": s.status,
+                "abertura": s.abertura.isoformat(),
+                "fechamento": s.fechamento.isoformat() if s.fechamento else None,
+                "valor_inicial": s.valor_inicial,
+                "valor_contado": s.valor_contado,
+                "valor_esperado": s.valor_esperado,
+                "diferenca": s.diferenca,
+            }
+            for s in sessions
+        ],
+    }

@@ -1,6 +1,16 @@
 """Modelos ORM do sistema PDV Próprio."""
 
 from app.models.audit import AuditLog
+from app.models.cash import (
+    CashMovement,
+    CashMovementType,
+    CashSession,
+    CashSessionStatus,
+    Sale,
+    SaleItem,
+    SalePayment,
+    SaleStatus,
+)
 from app.models.product import (
     Batch,
     BatchStatus,
@@ -23,4 +33,12 @@ __all__ = [
     "BatchStatus",
     "StockMovement",
     "StockMovementType",
+    "CashSession",
+    "CashSessionStatus",
+    "Sale",
+    "SaleStatus",
+    "SaleItem",
+    "SalePayment",
+    "CashMovement",
+    "CashMovementType",
 ]
