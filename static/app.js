@@ -1,4 +1,107 @@
-/* PDV Próprio (Offline-First) — Frontend JavaScript Puro */
+/* NortePDV (Offline-First) — Frontend JavaScript Puro */
+
+const THEME_STORAGE_KEY = "nortepdv_theme";
+const THEMES = {
+  emerald: {
+    id: "emerald",
+    label: "Esmeralda",
+    fullLabel: "Esmeralda (Padrão · Opção 5)",
+    dots: ["#003B2F", "#C8F2E4", "#F21D24"],
+  },
+  frost: {
+    id: "frost",
+    label: "Frost Lime",
+    fullLabel: "Frost Lime (Opção 7)",
+    dots: ["#050606", "#F5F3EF", "#C8FF00"],
+  },
+  cobalt: {
+    id: "cobalt",
+    label: "Cobalt Dark",
+    fullLabel: "Cobalt Dark (Opção 1)",
+    dots: ["#030407", "#1558C9", "#D4FF24"],
+  },
+  turquoise: {
+    id: "turquoise",
+    label: "Turquesa Dark",
+    fullLabel: "Turquesa Dark (Opção 4)",
+    dots: ["#000000", "#13C4C2", "#D4A017"],
+  },
+};
+
+function escapeHtml(value) {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function applyTheme(themeId, notify = false) {
+  const theme = THEMES[themeId] || THEMES.emerald;
+  document.documentElement.setAttribute("data-theme", theme.id);
+  localStorage.setItem(THEME_STORAGE_KEY, theme.id);
+
+  const labelEl = document.getElementById("activeThemeLabel");
+  if (labelEl) labelEl.textContent = theme.label;
+
+  const dotsEl = document.getElementById("activeThemeDots");
+  if (dotsEl) {
+    dotsEl.innerHTML = theme.dots
+      .map((hex) => `<span class="swatch-dot" style="background:${hex}"></span>`)
+      .join("");
+  }
+
+  document.querySelectorAll("[data-theme-select]").forEach((btn) => {
+    btn.classList.toggle("active", btn.getAttribute("data-theme-select") === theme.id);
+  });
+
+  if (notify) {
+    toast(`Tema alterado para ${theme.fullLabel}`, "info");
+  }
+}
+
+function initThemeSwitcher() {
+  const saved = localStorage.getItem(THEME_STORAGE_KEY) || "emerald";
+  applyTheme(THEMES[saved] ? saved : "emerald", false);
+
+  const trigger = document.getElementById("themeTriggerBtn");
+  const menu = document.getElementById("themeMenu");
+  const switcher = document.getElementById("themeSwitcher");
+
+  const closeMenu = () => {
+    if (menu) menu.classList.remove("open");
+    if (trigger) trigger.setAttribute("aria-expanded", "false");
+  };
+
+  if (trigger && menu) {
+    trigger.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const willOpen = !menu.classList.contains("open");
+      menu.classList.toggle("open", willOpen);
+      trigger.setAttribute("aria-expanded", String(willOpen));
+    });
+  }
+
+  document.querySelectorAll("[data-theme-select]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const chosen = btn.getAttribute("data-theme-select");
+      applyTheme(chosen, true);
+      closeMenu();
+    });
+  });
+
+  document.addEventListener("click", (e) => {
+    if (switcher && !switcher.contains(e.target)) {
+      closeMenu();
+    }
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") closeMenu();
+  });
+}
 
 const state = {
   token: localStorage.getItem("pdv_token") || null,
@@ -307,16 +410,16 @@ document.getElementById("btnPriceLookup").addEventListener("click", async () => 
     const items = await api(`/caixa/consulta-preco?q=${encodeURIComponent(q)}`);
     const box = document.getElementById("priceLookupResult");
     if (!items.length) {
-      box.innerHTML = `<div class="muted">Nenhum produto encontrado para "${q}".</div>`;
+      box.innerHTML = `<div class="muted">Nenhum produto encontrado para "${escapeHtml(q)}".</div>`;
       return;
     }
     box.innerHTML = `<table><thead><tr><th>Produto</th><th>EAN</th><th>Preço Normal</th><th>Preço Efetivo</th><th>Estoque</th></tr></thead><tbody>
       ${items.map((p) => `<tr>
-        <td><strong>${p.nome}</strong> ${p.promocao_ativa ? '<span class="badge badge-amber">PROMOÇÃO</span>' : ""}</td>
-        <td>${p.ean || p.codigo_interno || "-"}</td>
+        <td><strong>${escapeHtml(p.nome)}</strong> ${p.promocao_ativa ? '<span class="badge badge-amber">PROMOÇÃO</span>' : ""}</td>
+        <td>${escapeHtml(p.ean || p.codigo_interno || "-")}</td>
         <td class="tabular">${fmtBRL(p.preco_venda)}</td>
         <td class="tabular"><strong>${fmtBRL(p.preco_efetivo)}</strong></td>
-        <td class="tabular">${p.estoque_atual} ${p.unidade}</td>
+        <td class="tabular">${p.estoque_atual} ${escapeHtml(p.unidade)}</td>
       </tr>`).join("")}
     </tbody></table>`;
   } catch (err) {
@@ -1297,6 +1400,7 @@ async function bootstrapDashboard() {
 }
 
 (async function init() {
+  initThemeSwitcher();
   try {
     const h = await fetch("/health").then((r) => r.json());
     document.getElementById("healthPill").textContent = h.status === "ok" ? "API Online" : "Offline";

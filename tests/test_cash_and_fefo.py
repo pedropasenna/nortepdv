@@ -15,7 +15,9 @@ def test_health_and_frontend_served(test_env):
 
     r_idx = client.get("/")
     assert r_idx.status_code == 200
-    assert "PDV Próprio" in r_idx.text
+    assert "NortePDV" in r_idx.text
+    for theme_id in ("emerald", "frost", "cobalt", "turquoise"):
+        assert f'data-theme-select="{theme_id}"' in r_idx.text
 
 
 def test_cash_flow_split_payment_fefo_and_blind_close(test_env):
@@ -196,3 +198,124 @@ def test_cancel_item_and_cancel_sale_restores_stock(test_env):
     assert c_sale.status_code == 200
     assert c_sale.json()["status"] == "CANCELADA"
     assert client.get(f"/produtos/{p1['id']}", headers=gerente).json()["estoque_atual"] == 10.0
+
+
+def test_edge_cases_expired_batch_blocked_cash_change_combined_discount_and_multibatch_cancel(test_env):
+    client = test_env["client"]
+    gerente = login_headers(client, "gerente", "gerente123")
+    operador = login_headers(client, "operador", "operador123")
+    hoje = date.today()
+
+    # Produto com 1 lote vencido (ontem) + 2 lotes válidos para testar bloqueio e estorno multi-lote
+    prod = client.post(
+        "/produtos",
+        headers=gerente,
+        json={
+            "nome": "Biscoito Integral",
+            "custo_atual": 3.0,
+            "preco_venda": 10.0,
+            "estoque_atual": 0,
+            "tipo_produto": "CONSUMO_IMEDIATO",
+        },
+    ).json()
+    pid = prod["id"]
+
+    # Lote vencido (ontem) — não pode ser vendido mesmo antes de check_expiry()
+    b_expired = client.post(
+        f"/produtos/{pid}/lotes",
+        headers=gerente,
+        json={
+            "codigo_lote": "LOTE-VENCIDO",
+            "quantidade": 5,
+            "data_validade": (hoje - timedelta(days=1)).isoformat(),
+            "custo_unitario": 3.0,
+        },
+    ).json()
+    b1 = client.post(
+        f"/produtos/{pid}/lotes",
+        headers=gerente,
+        json={
+            "codigo_lote": "LOTE-VAL-1",
+            "quantidade": 3,
+            "data_validade": (hoje + timedelta(days=5)).isoformat(),
+            "custo_unitario": 3.0,
+        },
+    ).json()
+    b2 = client.post(
+        f"/produtos/{pid}/lotes",
+        headers=gerente,
+        json={
+            "codigo_lote": "LOTE-VAL-2",
+            "quantidade": 4,
+            "data_validade": (hoje + timedelta(days=20)).isoformat(),
+            "custo_unitario": 3.5,
+        },
+    ).json()
+
+    client.post("/caixa/abrir", headers=operador, json={"valor_inicial": 50.0})
+
+    # 1. Tentar vender 8 unidades (só existem 7 em lotes não vencidos) deve falhar com 400
+    r_over = client.post(
+        "/venda",
+        headers=operador,
+        json={
+            "itens": [{"produto_id": pid, "quantidade": 8}],
+            "pagamentos": [{"forma": "PIX", "valor": 80.0}],
+        },
+    )
+    assert r_over.status_code == 400
+
+    # 2. Troco maior que dinheiro recebido (Total R$ 50, PIX R$ 60 + Dinheiro R$ 10 -> troco R$ 20 > dinheiro R$ 10) deve falhar
+    r_bad_change = client.post(
+        "/venda",
+        headers=operador,
+        json={
+            "itens": [{"produto_id": pid, "quantidade": 5}],
+            "pagamentos": [
+                {"forma": "PIX", "valor": 60.0},
+                {"forma": "DINHEIRO", "valor": 10.0},
+            ],
+        },
+    )
+    assert r_bad_change.status_code == 400
+
+    # 3. Desconto combinado (8% item + 8% geral = 15.36% > 10%) sem gerente deve retornar 403
+    r_comb_disc = client.post(
+        "/venda",
+        headers=operador,
+        json={
+            "itens": [{"produto_id": pid, "quantidade": 5, "desconto_item": 4.0}],
+            "desconto_geral_pct": 8.0,
+            "pagamentos": [{"forma": "PIX", "valor": 42.32}],
+        },
+    )
+    assert r_comb_disc.status_code == 403
+
+    # 4. Venda válida de 5 unidades consome 3 do LOTE-VAL-1 + 2 do LOTE-VAL-2 (ignora LOTE-VENCIDO)
+    r_sale = client.post(
+        "/venda",
+        headers=operador,
+        json={
+            "itens": [{"produto_id": pid, "quantidade": 5}],
+            "pagamentos": [{"forma": "PIX", "valor": 50.0}],
+        },
+    )
+    assert r_sale.status_code == 201, r_sale.text
+    sale_id = r_sale.json()["id"]
+
+    lotes_after_sale = {b["id"]: b for b in client.get(f"/produtos/{pid}/lotes", headers=gerente).json()}
+    assert lotes_after_sale[b_expired["id"]]["quantidade"] == 5.0
+    assert lotes_after_sale[b1["id"]]["quantidade"] == 0.0
+    assert lotes_after_sale[b2["id"]]["quantidade"] == 2.0
+
+    # 5. Cancelar a venda estorna exatamente 3 para LOTE-VAL-1 e 2 para LOTE-VAL-2
+    r_cancel = client.post(
+        f"/venda/{sale_id}/cancelar",
+        headers=gerente,
+        json={"motivo": "Teste estorno multi-lote FEFO"},
+    )
+    assert r_cancel.status_code == 200
+    lotes_after_cancel = {b["id"]: b for b in client.get(f"/produtos/{pid}/lotes", headers=gerente).json()}
+    assert lotes_after_cancel[b1["id"]]["quantidade"] == 3.0
+    assert lotes_after_cancel[b1["id"]]["status"] == "ATIVO"
+    assert lotes_after_cancel[b2["id"]]["quantidade"] == 4.0

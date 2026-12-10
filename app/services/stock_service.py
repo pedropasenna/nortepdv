@@ -27,10 +27,17 @@ def calculate_margin(preco_venda: float, custo_atual: float) -> float:
 
 def get_effective_price(product: Product) -> tuple[float, bool]:
     """Determina o preço efetivo considerando promoção ativa no lote FEFO ou no produto."""
+    hoje = date.today()
     active_promo_batches = [
         b
         for b in product.batches
-        if b.promocao_ativa and b.status == BatchStatus.PROMOCAO.value and b.quantidade > 0 and b.preco_promocional is not None
+        if (
+            b.promocao_ativa
+            and b.status == BatchStatus.PROMOCAO.value
+            and b.quantidade > 0
+            and b.preco_promocional is not None
+            and b.data_validade >= hoje
+        )
     ]
     if active_promo_batches:
         active_promo_batches.sort(key=lambda b: (b.data_validade, b.id))
@@ -276,12 +283,14 @@ def consume_stock_fefo(
     if quantidade <= 0:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Quantidade deve ser positiva.")
 
+    hoje = date.today()
     eligible_batches = (
         db.query(Batch)
         .filter(
             Batch.produto_id == product.id,
             Batch.status.in_([BatchStatus.ATIVO.value, BatchStatus.PROMOCAO.value]),
             Batch.quantidade > 0,
+            Batch.data_validade >= hoje,
         )
         .order_by(Batch.data_validade.asc(), Batch.id.asc())
         .all()

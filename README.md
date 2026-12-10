@@ -1,6 +1,15 @@
-# PDV Próprio (Offline-First)
+# NortePDV (Offline-First)
 
 Sistema completo de **Frente de Caixa (PDV)**, **Estoque com Kardex e FEFO**, **Controle Diferenciado de Validade e Promoções**, **Financeiro/DRE**, **Importação de NF-e XML**, **Motor de Impostos Próprio**, **Fiscal NFC-e/NF-e (Focus NFe + Simulador Local)** e **Auditoria/Segurança**, 100% offline-first sobre SQLite.
+
+## Temas Visuais Integrados
+
+O **NortePDV** inclui seletor de tema no topo direito (e na tela de login) com persistência automática em `localStorage`:
+
+1. **Esmeralda (Padrão · Opção 5 — Claro):** `#003B2F` · `#C8F2E4` · `#F21D24`
+2. **Frost Lime (Opção 7 — Claro):** `#050606` · `#F5F3EF` · `#C8FF00`
+3. **Cobalt Dark (Opção 1 — Escuro):** `#030407` · `#1558C9` · `#D4FF24`
+4. **Turquesa Dark (Opção 4 — Escuro):** `#000000` · `#13C4C2` · `#D4A017`
 
 ## Stack
 

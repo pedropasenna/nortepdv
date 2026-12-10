@@ -3,15 +3,33 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>PDV Próprio — Offline-First</title>
+  <title>NortePDV — Offline-First</title>
+  <script>
+    (function () {
+      var saved = localStorage.getItem("nortepdv_theme") || "emerald";
+      var allowed = ["emerald", "frost", "cobalt", "turquoise"];
+      if (allowed.indexOf(saved) === -1) saved = "emerald";
+      document.documentElement.setAttribute("data-theme", saved);
+    })();
+  </script>
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
   <!-- LOGIN OVERLAY -->
   <div id="loginOverlay" class="login-overlay">
     <div class="login-card">
-      <h1>PDV Próprio</h1>
-      <p class="subtitle">Sistema Offline-First — Frente de Caixa, Estoque FEFO, Financeiro & Fiscal</p>
+      <div class="login-brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <polygon points="12 2 19 21 12 17 5 21 12 2"></polygon>
+          </svg>
+        </span>
+        <div>
+          <h1>NortePDV</h1>
+          <div class="muted" style="font-size:11.5px;">Offline-First • SQLite Local</div>
+        </div>
+      </div>
+      <p class="subtitle">Frente de Caixa, Estoque FEFO, Validade, Financeiro/DRE &amp; Fiscal</p>
       <form id="loginForm">
         <div class="field">
           <label for="loginUser">Usuário</label>
@@ -32,6 +50,31 @@
           <button type="button" class="btn btn-outline btn-sm" onclick="quickFillLogin('operador','operador123')">Operador</button>
         </div>
       </div>
+      <div class="login-themes">
+        <span class="login-themes-label">Tema visual:</span>
+        <div class="login-theme-pills" id="loginThemePills">
+          <button type="button" class="theme-mini-btn" data-theme-select="emerald" title="Esmeralda (Padrão · Opção 5)">
+            <span class="swatch-dot" style="background:#003B2F"></span>
+            <span class="swatch-dot" style="background:#C8F2E4"></span>
+            <span class="swatch-dot" style="background:#F21D24"></span>
+          </button>
+          <button type="button" class="theme-mini-btn" data-theme-select="frost" title="Frost Lime (Opção 7)">
+            <span class="swatch-dot" style="background:#050606"></span>
+            <span class="swatch-dot" style="background:#F5F3EF"></span>
+            <span class="swatch-dot" style="background:#C8FF00"></span>
+          </button>
+          <button type="button" class="theme-mini-btn" data-theme-select="cobalt" title="Cobalt Dark (Opção 1)">
+            <span class="swatch-dot" style="background:#030407"></span>
+            <span class="swatch-dot" style="background:#1558C9"></span>
+            <span class="swatch-dot" style="background:#D4FF24"></span>
+          </button>
+          <button type="button" class="theme-mini-btn" data-theme-select="turquoise" title="Turquesa Dark (Opção 4)">
+            <span class="swatch-dot" style="background:#000000"></span>
+            <span class="swatch-dot" style="background:#13C4C2"></span>
+            <span class="swatch-dot" style="background:#D4A017"></span>
+          </button>
+        </div>
+      </div>
     </div>
   </div>
 
@@ -39,8 +82,15 @@
   <div class="app-shell">
     <aside class="sidebar">
       <div class="brand">
-        <div class="brand-title">PDV Próprio</div>
-        <div class="brand-sub">Offline-First • SQLite Local</div>
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <polygon points="12 2 19 21 12 17 5 21 12 2"></polygon>
+          </svg>
+        </span>
+        <div>
+          <div class="brand-title">NortePDV</div>
+          <div class="brand-sub">Offline-First • SQLite Local</div>
+        </div>
       </div>
       <nav class="nav-list">
         <button class="nav-btn active" data-view="caixa">Frente de Caixa <span class="nav-badge" id="navCaixaStatus">--</span></button>
@@ -68,6 +118,76 @@
         <div class="topbar-right">
           <span class="badge badge-green" id="healthPill">API Online</span>
           <a class="btn btn-outline btn-sm" href="/docs" target="_blank">Swagger API</a>
+          <div class="theme-switcher" id="themeSwitcher">
+            <button type="button" class="theme-trigger" id="themeTriggerBtn" aria-haspopup="true" aria-expanded="false" title="Trocar tema do NortePDV">
+              <span class="swatch-dots" id="activeThemeDots">
+                <span class="swatch-dot" style="background:#003B2F"></span>
+                <span class="swatch-dot" style="background:#C8F2E4"></span>
+                <span class="swatch-dot" style="background:#F21D24"></span>
+              </span>
+              <span id="activeThemeLabel">Esmeralda</span>
+              <span class="theme-caret">▾</span>
+            </button>
+            <div class="theme-menu" id="themeMenu" role="menu">
+              <div class="theme-menu-header">Tema do NortePDV</div>
+              <button type="button" class="theme-option" data-theme-select="emerald" role="menuitem">
+                <span class="theme-option-left">
+                  <span class="swatch-dots">
+                    <span class="swatch-dot" style="background:#003B2F"></span>
+                    <span class="swatch-dot" style="background:#C8F2E4"></span>
+                    <span class="swatch-dot" style="background:#F21D24"></span>
+                  </span>
+                  <span>
+                    <span class="theme-option-name">Esmeralda (Padrão)</span>
+                    <span class="theme-option-meta">Opção 5 · Claro</span>
+                  </span>
+                </span>
+                <span class="theme-option-check">✓</span>
+              </button>
+              <button type="button" class="theme-option" data-theme-select="frost" role="menuitem">
+                <span class="theme-option-left">
+                  <span class="swatch-dots">
+                    <span class="swatch-dot" style="background:#050606"></span>
+                    <span class="swatch-dot" style="background:#F5F3EF"></span>
+                    <span class="swatch-dot" style="background:#C8FF00"></span>
+                  </span>
+                  <span>
+                    <span class="theme-option-name">Frost Lime</span>
+                    <span class="theme-option-meta">Opção 7 · Claro</span>
+                  </span>
+                </span>
+                <span class="theme-option-check">✓</span>
+              </button>
+              <button type="button" class="theme-option" data-theme-select="cobalt" role="menuitem">
+                <span class="theme-option-left">
+                  <span class="swatch-dots">
+                    <span class="swatch-dot" style="background:#030407"></span>
+                    <span class="swatch-dot" style="background:#1558C9"></span>
+                    <span class="swatch-dot" style="background:#D4FF24"></span>
+                  </span>
+                  <span>
+                    <span class="theme-option-name">Cobalt Dark</span>
+                    <span class="theme-option-meta">Opção 1 · Escuro</span>
+                  </span>
+                </span>
+                <span class="theme-option-check">✓</span>
+              </button>
+              <button type="button" class="theme-option" data-theme-select="turquoise" role="menuitem">
+                <span class="theme-option-left">
+                  <span class="swatch-dots">
+                    <span class="swatch-dot" style="background:#000000"></span>
+                    <span class="swatch-dot" style="background:#13C4C2"></span>
+                    <span class="swatch-dot" style="background:#D4A017"></span>
+                  </span>
+                  <span>
+                    <span class="theme-option-name">Turquesa Dark</span>
+                    <span class="theme-option-meta">Opção 4 · Escuro</span>
+                  </span>
+                </span>
+                <span class="theme-option-check">✓</span>
+              </button>
+            </div>
+          </div>
         </div>
       </header>
 
@@ -153,8 +273,8 @@
 
               <div class="total-banner">
                 <div>
-                  <div style="font-size:12px;color:#94a3b8;">TOTAL A PAGAR</div>
-                  <div class="muted" id="cartSubtotalLine" style="color:#cbd5e1;">Subtotal: R$ 0,00</div>
+                  <div class="banner-label">TOTAL A PAGAR</div>
+                  <div class="banner-sub" id="cartSubtotalLine">Subtotal: R$ 0,00</div>
                 </div>
                 <div class="t-val tabular" id="cartTotalValue">R$ 0,00</div>
               </div>

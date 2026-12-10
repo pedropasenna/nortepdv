@@ -1,4 +1,4 @@
-"""Aplicação FastAPI principal do PDV Próprio (Offline-First)."""
+"""Aplicação FastAPI principal do NortePDV (Offline-First)."""
 
 from __future__ import annotations
 
@@ -28,8 +28,8 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(
-    title="PDV Próprio (Offline-First)",
-    description="Sistema completo de Frente de Caixa, Estoque FEFO, Validade, Financeiro/DRE, NF-e XML, Impostos, Fiscal Focus NFe e Auditoria.",
+    title="NortePDV — PDV Próprio (Offline-First)",
+    description="NortePDV: Sistema completo de Frente de Caixa, Estoque FEFO, Validade, Financeiro/DRE, NF-e XML, Impostos, Fiscal Focus NFe e Auditoria.",
     version="1.0.0",
     lifespan=lifespan,
 )
@@ -70,4 +70,4 @@ def serve_index():
     index_file = STATIC_DIR / "index.html"
     if index_file.exists():
         return FileResponse(str(index_file))
-    return {"message": "PDV Próprio API ativa. Consulte /docs ou /health."}
+    return {"message": "NortePDV API ativa. Consulte /docs ou /health."}

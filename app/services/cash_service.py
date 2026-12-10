@@ -21,7 +21,7 @@ from app.models.cash import (
     SalePayment,
     SaleStatus,
 )
-from app.models.product import Product
+from app.models.product import Product, StockMovement, StockMovementType
 from app.models.user import User
 from app.schemas.cash import SaleCreateRequest
 from app.services.audit_service import log_audit
@@ -226,6 +226,7 @@ def create_sale(db: Session, payload: SaleCreateRequest, user: User) -> dict[str
     # 1. Pré-valida itens e calcula subtotal
     prepared_items: list[tuple[Product, float, float, float]] = []
     subtotal = 0.0
+    bruto_total = 0.0
     max_item_discount_pct = 0.0
 
     for item_in in payload.itens:
@@ -248,13 +249,20 @@ def create_sale(db: Session, payload: SaleCreateRequest, user: User) -> dict[str
             max_item_discount_pct = max(max_item_discount_pct, pct)
 
         liquido_item = round(bruto_item - item_in.desconto_item, 2)
+        bruto_total = round(bruto_total + bruto_item, 2)
         subtotal = round(subtotal + liquido_item, 2)
         prepared_items.append((product, item_in.quantidade, preco_unit, item_in.desconto_item))
+
+    total = round(subtotal * (1.0 - payload.desconto_geral_pct / 100.0), 2)
+    effective_total_discount_pct = (
+        round(((bruto_total - total) / bruto_total) * 100.0, 4) if bruto_total > 0 else 0.0
+    )
 
     # 2. Valida desconto acima do limite do operador (Seção 9)
     discount_exceeded = (
         payload.desconto_geral_pct > MAX_OPERATOR_DISCOUNT_PCT
         or max_item_discount_pct > MAX_OPERATOR_DISCOUNT_PCT
+        or effective_total_discount_pct > MAX_OPERATOR_DISCOUNT_PCT + 1e-6
     )
     authorized_by: str | None = None
     if discount_exceeded:
@@ -266,8 +274,6 @@ def create_sale(db: Session, payload: SaleCreateRequest, user: User) -> dict[str
             payload.manager_password,
         )
 
-    total = round(subtotal * (1.0 - payload.desconto_geral_pct / 100.0), 2)
-
     # 3. Valida pagamentos divididos
     total_pago = round(sum(p.valor for p in payload.pagamentos), 2)
     if total_pago + 0.01 < total:
@@ -275,11 +281,15 @@ def create_sale(db: Session, payload: SaleCreateRequest, user: User) -> dict[str
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Pagamento insuficiente. Total: R$ {total:.2f}, recebido: R$ {total_pago:.2f}.",
         )
-    has_cash = any(p.forma.upper() == "DINHEIRO" for p in payload.pagamentos)
-    if total_pago > total + 0.01 and not has_cash:
+    troco = round(total_pago - total, 2)
+    total_dinheiro = round(sum(p.valor for p in payload.pagamentos if p.forma.upper() == "DINHEIRO"), 2)
+    if troco > 0.01 and total_dinheiro + 0.01 < troco:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Pagamento excede o total da venda sem pagamento em DINHEIRO para troco. Total: R$ {total:.2f}, recebido: R$ {total_pago:.2f}.",
+            detail=(
+                f"Troco (R$ {troco:.2f}) excede o valor pago em DINHEIRO (R$ {total_dinheiro:.2f}). "
+                f"Total da venda: R$ {total:.2f}, recebido: R$ {total_pago:.2f}."
+            ),
         )
 
     # 4. Cria venda, executa baixa FEFO e persiste itens e pagamentos
@@ -347,6 +357,65 @@ def create_sale(db: Session, payload: SaleCreateRequest, user: User) -> dict[str
     return serialize_sale(db, sale)
 
 
+def _restore_item_fefo_batches(
+    db: Session,
+    sale: Sale,
+    item: SaleItem,
+    product: Product,
+    *,
+    referencia: str,
+    motivo: str,
+) -> None:
+    """Estorna exatamente os lotes consumidos na venda (suporta consumo FEFO multi-lote)."""
+    sale_movs = (
+        db.query(StockMovement)
+        .filter(
+            StockMovement.referencia == f"VENDA-{sale.id}",
+            StockMovement.produto_id == item.produto_id,
+            StockMovement.tipo == StockMovementType.SAIDA_VENDA.value,
+        )
+        .order_by(StockMovement.id.asc())
+        .all()
+    )
+    if len(sale_movs) > 1:
+        restante = round(float(item.quantidade), 4)
+        for mov in sale_movs:
+            if restante <= 1e-9:
+                break
+            devolver = min(round(float(mov.quantidade), 4), restante)
+            restore_stock_return(
+                db,
+                product,
+                devolver,
+                batch_id=mov.batch_id,
+                custo_unitario=mov.custo_unitario or item.custo_unitario,
+                referencia=referencia,
+                motivo=motivo,
+            )
+            restante = round(restante - devolver, 4)
+        if restante > 1e-9:
+            restore_stock_return(
+                db,
+                product,
+                restante,
+                batch_id=item.batch_id,
+                custo_unitario=item.custo_unitario,
+                referencia=referencia,
+                motivo=motivo,
+            )
+        return
+
+    restore_stock_return(
+        db,
+        product,
+        item.quantidade,
+        batch_id=item.batch_id,
+        custo_unitario=item.custo_unitario,
+        referencia=referencia,
+        motivo=motivo,
+    )
+
+
 def cancel_sale(
     db: Session,
     sale_id: int,
@@ -368,12 +437,11 @@ def cancel_sale(
         if not item.cancelado:
             product = db.query(Product).filter(Product.id == item.produto_id).first()
             if product is not None:
-                restore_stock_return(
+                _restore_item_fefo_batches(
                     db,
+                    sale,
+                    item,
                     product,
-                    item.quantidade,
-                    batch_id=item.batch_id,
-                    custo_unitario=item.custo_unitario,
                     referencia=f"CANCEL-VENDA-{sale.id}",
                     motivo=f"Cancelamento venda #{sale.id}: {motivo.strip()}",
                 )
@@ -422,12 +490,11 @@ def cancel_sale_item(
 
     product = db.query(Product).filter(Product.id == item.produto_id).first()
     if product is not None:
-        restore_stock_return(
+        _restore_item_fefo_batches(
             db,
+            sale,
+            item,
             product,
-            item.quantidade,
-            batch_id=item.batch_id,
-            custo_unitario=item.custo_unitario,
             referencia=f"CANCEL-ITEM-{item.id}",
             motivo=f"Cancelamento item #{item.id} da venda #{sale.id}: {motivo.strip()}",
         )

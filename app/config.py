@@ -1,4 +1,4 @@
-"""Configurações centrais do sistema PDV Próprio (Offline-First)."""
+"""Configurações centrais do sistema NortePDV (Offline-First)."""
 
 from __future__ import annotations
 
@@ -35,7 +35,7 @@ FOCUS_NFE_BASE_URL: str = (
 )
 
 # Dados padrão da empresa emitente (para DANFE/XML simulado e DRE)
-EMPRESA_NOME: str = os.getenv("PDV_EMPRESA_NOME", "PDV PROPRIO COMERCIO LTDA")
+EMPRESA_NOME: str = os.getenv("PDV_EMPRESA_NOME", "NORTEPDV COMERCIO LTDA")
 EMPRESA_CNPJ: str = os.getenv("PDV_EMPRESA_CNPJ", "12345678000199")
 EMPRESA_ENDERECO: str = os.getenv("PDV_EMPRESA_ENDERECO", "Av. Principal, 1000 - Centro - Sao Paulo/SP")
 EMPRESA_REGIME_PADRAO: str = os.getenv("PDV_REGIME_PADRAO", "SIMPLES")
