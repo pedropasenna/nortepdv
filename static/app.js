@@ -321,15 +321,181 @@ function applyStoreBranding(st) {
     if (el) el.textContent = val;
   };
   setText("loginStoreName", st.nome_fantasia || "NortePDV");
+  setText("loginStorePill", `● ${st.nome_fantasia || "NortePDV"}`);
   setText("loginStoreFooter", `${st.razao_social} · CNPJ ${fmtCnpj(st.cnpj)} · ${st.cidade_uf || "Offline-First"}`);
   setText("hubStoreName", st.nome_fantasia || "NortePDV");
   setText("hubStoreTag", st.nome_fantasia || "NortePDV");
   setText("sidebarStoreName", st.nome_fantasia || "NortePDV");
 }
 
+let _loginMascotApi = null;
+
+function initLoginPhotoGallery() {
+  const frame = document.getElementById("loginPhotoFrame");
+  if (!frame) return;
+  const photos = Array.from(frame.querySelectorAll(".login-photo"));
+  const dots = Array.from(frame.querySelectorAll(".photo-dot"));
+  if (!photos.length) return;
+
+  let current = Number(localStorage.getItem("nortepdv_login_photo") || 0);
+  if (Number.isNaN(current) || current < 0 || current >= photos.length) current = 0;
+
+  let timer = null;
+  const showPhoto = (idx, persist = false) => {
+    current = ((idx % photos.length) + photos.length) % photos.length;
+    photos.forEach((img, i) => img.classList.toggle("active", i === current));
+    dots.forEach((btn, i) => btn.classList.toggle("active", i === current));
+    if (persist) localStorage.setItem("nortepdv_login_photo", String(current));
+  };
+
+  const resetTimer = () => {
+    if (timer) clearInterval(timer);
+    timer = setInterval(() => {
+      const loginEl = document.getElementById("loginView");
+      if (loginEl && !loginEl.classList.contains("hidden")) {
+        showPhoto(current + 1, false);
+      }
+    }, 9000);
+  };
+
+  dots.forEach((dot) => {
+    dot.addEventListener("click", () => {
+      showPhoto(Number(dot.getAttribute("data-photo-dot") || 0), true);
+      resetTimer();
+    });
+  });
+
+  showPhoto(current, false);
+  resetTimer();
+}
+
+function initLoginMascot() {
+  const mascot = document.getElementById("loginMascot");
+  const head = document.getElementById("mascotHead");
+  const pupilL = document.getElementById("mascotPupilL");
+  const pupilR = document.getElementById("mascotPupilR");
+  const userInp = document.getElementById("loginUsername");
+  const passInp = document.getElementById("loginPassword");
+  if (!mascot || !head || !pupilL || !pupilR) return;
+
+  let isPasswordFocused = false;
+  let isUserTyping = false;
+
+  const setLook = (dx, dy) => {
+    const maxEye = 3.8;
+    const dist = Math.hypot(dx, dy) || 1;
+    const clamped = Math.min(dist, maxEye);
+    const ex = (dx / dist) * clamped;
+    const ey = (dy / dist) * clamped;
+    pupilL.style.transform = `translate(${ex.toFixed(2)}px, ${ey.toFixed(2)}px)`;
+    pupilR.style.transform = `translate(${ex.toFixed(2)}px, ${ey.toFixed(2)}px)`;
+    const hx = (ex * 0.45).toFixed(2);
+    const hy = (ey * 0.35).toFixed(2);
+    const rot = (ex * 0.7).toFixed(2);
+    head.style.transform = `translate(${hx}px, ${hy}px) rotate(${rot}deg)`;
+  };
+
+  const syncPasswordPose = () => {
+    if (!isPasswordFocused) {
+      mascot.classList.remove("is-covering", "is-peeking");
+      return;
+    }
+    const showing = passInp && passInp.type === "text";
+    mascot.classList.toggle("is-covering", !showing);
+    mascot.classList.toggle("is-peeking", showing);
+    if (showing) {
+      setLook(0.6, 2.8);
+    }
+  };
+
+  window.addEventListener("mousemove", (e) => {
+    const loginView = document.getElementById("loginView");
+    if (!loginView || loginView.classList.contains("hidden")) return;
+    if (isPasswordFocused && passInp && passInp.type === "password") return;
+    const rect = mascot.getBoundingClientRect();
+    if (!rect.width) return;
+    const cx = rect.left + rect.width / 2;
+    const cy = rect.top + rect.height / 2;
+    const dx = (e.clientX - cx) / 55;
+    const dy = (e.clientY - cy) / 55;
+    isUserTyping = false;
+    setLook(dx, dy);
+  });
+
+  if (userInp) {
+    const trackUsername = () => {
+      isUserTyping = true;
+      const len = Math.min(userInp.value.length, 24);
+      const x = -2.4 + (len / 24) * 4.8;
+      setLook(x, 2.9);
+    };
+    userInp.addEventListener("focus", trackUsername);
+    userInp.addEventListener("input", trackUsername);
+    userInp.addEventListener("blur", () => {
+      isUserTyping = false;
+      setLook(0, 0);
+    });
+  }
+
+  if (passInp) {
+    passInp.addEventListener("focus", () => {
+      isPasswordFocused = true;
+      syncPasswordPose();
+    });
+    passInp.addEventListener("blur", () => {
+      setTimeout(() => {
+        const active = document.activeElement;
+        if (active && active.id === "btnTogglePassword") return;
+        isPasswordFocused = false;
+        syncPasswordPose();
+      }, 60);
+    });
+  }
+
+  // Clique amigável no mascote: dá um sorrisinho rápido
+  mascot.addEventListener("click", () => {
+    mascot.classList.add("is-happy");
+    setTimeout(() => mascot.classList.remove("is-happy"), 900);
+  });
+
+  // Piscar natural suave
+  const scheduleBlink = () => {
+    const wait = 3200 + Math.random() * 2800;
+    setTimeout(() => {
+      const loginView = document.getElementById("loginView");
+      if (loginView && !loginView.classList.contains("hidden") && !isPasswordFocused && !mascot.classList.contains("is-happy")) {
+        mascot.classList.add("is-blinking");
+        setTimeout(() => mascot.classList.remove("is-blinking"), 150);
+      }
+      scheduleBlink();
+    }, wait);
+  };
+  scheduleBlink();
+
+  _loginMascotApi = {
+    syncPasswordPose,
+    happy: () => {
+      mascot.classList.remove("is-covering", "is-peeking", "is-error");
+      mascot.classList.add("is-happy");
+      setTimeout(() => mascot.classList.remove("is-happy"), 1200);
+    },
+    error: () => {
+      mascot.classList.remove("is-covering", "is-peeking", "is-happy");
+      mascot.classList.add("is-error");
+      setTimeout(() => mascot.classList.remove("is-error"), 520);
+    },
+    reset: () => {
+      isPasswordFocused = false;
+      mascot.classList.remove("is-covering", "is-peeking", "is-happy", "is-error");
+      setLook(0, 0);
+    },
+  };
+}
+
 function quickFillLogin(u, p) {
   document.getElementById("loginUsername").value = u;
   document.getElementById("loginPassword").value = p;
+  if (_loginMascotApi) _loginMascotApi.happy();
 }
 
 document.getElementById("btnTogglePassword").addEventListener("click", () => {
@@ -342,6 +508,7 @@ document.getElementById("btnTogglePassword").addEventListener("click", () => {
     inp.type = "password";
     btn.textContent = "mostrar";
   }
+  if (_loginMascotApi) _loginMascotApi.syncPasswordPose();
 });
 
 document.getElementById("loginForm").addEventListener("submit", async (e) => {
@@ -353,12 +520,14 @@ document.getElementById("loginForm").addEventListener("submit", async (e) => {
       method: "POST",
       body: JSON.stringify({ username, password }),
     });
+    if (_loginMascotApi) _loginMascotApi.happy();
     state.token = data.access_token;
     state.user = data.user;
     localStorage.setItem("pdv_token", state.token);
     await bootstrapAfterLogin();
     toast(`Bem-vindo(a), ${state.user.nome}!`, "ok");
   } catch (err) {
+    if (_loginMascotApi) _loginMascotApi.error();
     toast(err.message, "error");
   }
 });
@@ -1356,6 +1525,8 @@ document.querySelectorAll("#gestaoNav .nav-item").forEach((btn) => {
 async function initApp() {
   document.getElementById("loginGreeting").textContent = `${greetingText()}. Vamos abrir o caixa?`;
   initThemeSwitchers();
+  initLoginPhotoGallery();
+  initLoginMascot();
   registerPwaSw();
   startBalcaoClock();
   setupScannerInput();

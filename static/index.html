@@ -43,8 +43,81 @@
       </div>
 
       <div class="login-form-wrap">
-        <h1 id="loginGreeting">Bom dia. Vamos abrir o caixa?</h1>
-        <p class="login-lead">Entre com seu usuário identificado. Cada operação no caixa, estoque e financeiro fica registrada com segurança.</p>
+        <div class="login-mascot-row">
+          <div class="login-mascot" id="loginMascot" title="Oi! Eu acompanho seu mouse — e fecho os olhos na hora da senha" aria-hidden="true">
+            <svg class="mascot-svg" viewBox="0 0 120 120" xmlns="http://www.w3.org/2000/svg">
+              <!-- Fundo circular suave -->
+              <circle cx="60" cy="60" r="56" class="m-bg" />
+              <!-- Grupo cabeça com micro-parallax -->
+              <g class="m-head" id="mascotHead">
+                <!-- Orelhinhas fofas -->
+                <circle cx="31" cy="34" r="13" class="m-body" />
+                <circle cx="31" cy="34" r="6.5" class="m-ear-in" />
+                <circle cx="89" cy="34" r="13" class="m-body" />
+                <circle cx="89" cy="34" r="6.5" class="m-ear-in" />
+                <!-- Estrelinha / bússola sutil do Norte no topinho -->
+                <path d="M60 14 L62.4 20.6 L69 23 L62.4 25.4 L60 32 L57.6 25.4 L51 23 L57.6 20.6 Z" class="m-star" />
+                <!-- Rostinho arredondado -->
+                <rect x="22" y="29" width="76" height="68" rx="36" class="m-body" />
+                <!-- Máscara clara do rostinho -->
+                <ellipse cx="60" cy="67" rx="28" ry="22" class="m-face" />
+                <!-- Bochechinhas rosadas -->
+                <ellipse cx="36" cy="70" rx="6" ry="3.5" class="m-cheek" />
+                <ellipse cx="84" cy="70" rx="6" ry="3.5" class="m-cheek" />
+
+                <!-- Olhos (abertos / seguindo mouse) -->
+                <g class="m-eyes-open" id="mascotEyesOpen">
+                  <!-- Olho esquerdo -->
+                  <g class="m-eye-wrap">
+                    <circle cx="45" cy="57" r="10.5" class="m-sclera" />
+                    <g id="mascotPupilL" class="m-pupil-group">
+                      <circle cx="45" cy="57" r="5.3" class="m-pupil" />
+                      <circle cx="47.2" cy="54.6" r="2" fill="#FFFFFF" />
+                    </g>
+                  </g>
+                  <!-- Olho direito -->
+                  <g class="m-eye-wrap">
+                    <circle cx="75" cy="57" r="10.5" class="m-sclera" />
+                    <g id="mascotPupilR" class="m-pupil-group">
+                      <circle cx="75" cy="57" r="5.3" class="m-pupil" />
+                      <circle cx="77.2" cy="54.6" r="2" fill="#FFFFFF" />
+                    </g>
+                  </g>
+                </g>
+
+                <!-- Olhos felizes (^ ^) no sucesso -->
+                <g class="m-eyes-happy">
+                  <path d="M37 59 Q45 49 53 59" fill="none" stroke-width="3.6" stroke-linecap="round" class="m-stroke" />
+                  <path d="M67 59 Q75 49 83 59" fill="none" stroke-width="3.6" stroke-linecap="round" class="m-stroke" />
+                </g>
+
+                <!-- Narizinho e sorriso -->
+                <ellipse cx="60" cy="66" rx="3.8" ry="2.6" class="m-nose" />
+                <path class="m-mouth-normal" d="M53.5 72 Q60 78 66.5 72" fill="none" stroke-width="2.8" stroke-linecap="round" />
+                <path class="m-mouth-happy" d="M51 71 Q60 81 69 71" fill="none" stroke-width="3" stroke-linecap="round" />
+              </g>
+
+              <!-- Patinhas que sobem para tampar os olhos na senha -->
+              <g class="m-paw m-paw-left">
+                <rect x="26" y="88" width="26" height="22" rx="11" class="m-paw-fill" />
+                <circle cx="34" cy="96" r="2.2" class="m-paw-pad" />
+                <circle cx="39" cy="94" r="2.2" class="m-paw-pad" />
+                <circle cx="44" cy="96" r="2.2" class="m-paw-pad" />
+              </g>
+              <g class="m-paw m-paw-right">
+                <rect x="68" y="88" width="26" height="22" rx="11" class="m-paw-fill" />
+                <circle cx="76" cy="96" r="2.2" class="m-paw-pad" />
+                <circle cx="81" cy="94" r="2.2" class="m-paw-pad" />
+                <circle cx="86" cy="96" r="2.2" class="m-paw-pad" />
+              </g>
+            </svg>
+          </div>
+          <div class="login-mascot-caption">
+            <span class="login-store-pill" id="loginStorePill">● Caixa local offline</span>
+            <h1 id="loginGreeting">Bom dia. Vamos abrir o caixa?</h1>
+          </div>
+        </div>
+        <p class="login-lead">Entre com seu usuário identificado para registrar operações no caixa e na gestão.</p>
 
         <form id="loginForm">
           <div class="field" style="margin-bottom:14px;">
@@ -81,38 +154,17 @@
     </div>
 
     <div class="login-right">
-      <div>
-        <div class="login-hero-badge">● Sistema local offline-first · Zero mensalidade</div>
-        <h2 class="login-hero-title">Caixa ultra-rápido no balcão. Controle real de margem, validade e lucro na gestão.</h2>
-        <p class="login-hero-sub">Projetado para operar sem depender de internet: baixa FEFO automática, alerta financeiro de validade, crediário/fiado, entrada de NF-e XML e pacote pronto para o contador.</p>
-
-        <div class="login-highlights">
-          <div class="login-hl-card">
-            <strong>Balcão Scanner-First</strong>
-            <span>Leitor de código de barras sempre focado, atalhos F2/F4/Esc, Mais Vendidos e Produto Diverso.</span>
-          </div>
-          <div class="login-hl-card">
-            <strong>Validade FEFO Inteligente</strong>
-            <span>Promoção automática com piso de custo para consumo imediato e descarte sanitário para preparo.</span>
-          </div>
-          <div class="login-hl-card">
-            <strong>Fiado + DRE + Contador</strong>
-            <span>Controle de clientes devedores, DRE mensal, Livro Caixa com saldo transportado e ZIP mensal de XMLs.</span>
-          </div>
-          <div class="login-hl-card">
-            <strong>4 Temas Personalizáveis</strong>
-            <span>Esmeralda (Padrão), Frost Lime, Cobalt Dark e Turquesa Dark salvos automaticamente.</span>
-          </div>
-        </div>
-      </div>
-
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;border-top:1px solid var(--sidebar-border);padding-top:18px;">
-        <div style="font-size:12.5px;color:var(--sidebar-muted);">Escolha a paleta de cores da interface:</div>
-        <div class="btn-row">
-          <button type="button" class="btn btn-sm btn-ghost-dark" data-theme-select="emerald">Esmeralda (5)</button>
-          <button type="button" class="btn btn-sm btn-ghost-dark" data-theme-select="frost">Frost Lime (7)</button>
-          <button type="button" class="btn btn-sm btn-ghost-dark" data-theme-select="cobalt">Cobalt Dark (1)</button>
-          <button type="button" class="btn btn-sm btn-ghost-dark" data-theme-select="turquoise">Turquesa Dark (4)</button>
+      <div class="login-photo-frame" id="loginPhotoFrame">
+        <img class="login-photo active" src="/static/img/login-balcao.jpg" alt="Atendimento acolhedor no balcão da loja" data-photo-idx="0" />
+        <img class="login-photo" src="/static/img/login-atendimento.jpg" alt="Equipe atendendo clientes no balcão" data-photo-idx="1" />
+        <img class="login-photo" src="/static/img/login-padaria.jpg" alt="Balcão de padaria e mercearia com produtos frescos" data-photo-idx="2" />
+        <img class="login-photo" src="/static/img/login-ambiente.jpg" alt="Ambiente aconchegante de loja moderna" data-photo-idx="3" />
+        <div class="login-photo-scrim"></div>
+        <div class="login-photo-dots" id="loginPhotoDots" aria-label="Alternar foto de ambiente">
+          <button type="button" class="photo-dot active" data-photo-dot="0" title="Balcão e clientes" aria-label="Foto 1"></button>
+          <button type="button" class="photo-dot" data-photo-dot="1" title="Equipe no atendimento" aria-label="Foto 2"></button>
+          <button type="button" class="photo-dot" data-photo-dot="2" title="Padaria e empório" aria-label="Foto 3"></button>
+          <button type="button" class="photo-dot" data-photo-dot="3" title="Ambiente da loja" aria-label="Foto 4"></button>
         </div>
       </div>
     </div>

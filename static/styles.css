@@ -299,73 +299,236 @@ body {
 .login-shell {
   min-height: 100vh;
   display: grid;
-  grid-template-columns: minmax(380px, 500px) 1fr;
-  background: var(--bg);
+  grid-template-columns: minmax(400px, 500px) 1fr;
+  background: var(--surface);
 }
 .login-left {
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  padding: 36px 40px;
+  padding: 32px 42px;
   background: var(--surface);
-  border-right: 1px solid var(--border);
 }
 .login-right {
-  background: var(--sidebar-bg);
-  color: var(--sidebar-text);
-  padding: 48px 56px;
+  background: var(--surface);
+  padding: 20px 20px 20px 8px;
   display: flex;
-  flex-direction: column;
-  justify-content: space-between;
+  align-items: stretch;
+  justify-content: stretch;
   position: relative;
   overflow: hidden;
 }
-.login-hero-badge {
+.login-photo-frame {
+  position: relative;
+  width: 100%;
+  min-height: calc(100vh - 40px);
+  border-radius: 24px;
+  overflow: hidden;
+  background: var(--bg-subtle);
+  box-shadow: var(--shadow-lg);
+}
+.login-photo {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center;
+  opacity: 0;
+  transform: scale(1.03);
+  transition: opacity 0.85s ease, transform 6.5s ease;
+  pointer-events: none;
+}
+.login-photo.active {
+  opacity: 1;
+  transform: scale(1);
+}
+.login-photo-scrim {
+  position: absolute;
+  inset: auto 0 0 0;
+  height: 110px;
+  background: linear-gradient(to top, rgba(0, 0, 0, 0.34), rgba(0, 0, 0, 0));
+  pointer-events: none;
+}
+.login-photo-dots {
+  position: absolute;
+  right: 18px;
+  bottom: 18px;
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  background: var(--sidebar-hover);
-  border: 1px solid var(--sidebar-border);
-  padding: 6px 12px;
+  gap: 7px;
+  padding: 8px 12px;
   border-radius: 999px;
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--sidebar-active-bg);
-  width: fit-content;
+  background: rgba(10, 14, 14, 0.36);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  z-index: 3;
 }
-.login-hero-title {
-  font-size: 36px;
-  font-weight: 800;
-  line-height: 1.15;
-  letter-spacing: -0.025em;
-  margin-top: 20px;
-  max-width: 540px;
+.photo-dot {
+  width: 8px;
+  height: 8px;
+  padding: 0;
+  border-radius: 999px;
+  border: none;
+  background: rgba(255, 255, 255, 0.48);
+  cursor: pointer;
+  transition: width 0.25s ease, background 0.25s ease;
 }
-.login-hero-sub {
-  margin-top: 14px;
-  color: var(--sidebar-muted);
-  font-size: 15px;
-  max-width: 500px;
+.photo-dot:hover {
+  background: rgba(255, 255, 255, 0.85);
 }
-.login-highlights {
-  margin-top: 32px;
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 14px;
-  max-width: 580px;
+.photo-dot.active {
+  width: 24px;
+  background: #FFFFFF;
 }
-.login-hl-card {
-  background: rgba(255, 255, 255, 0.05);
-  border: 1px solid var(--sidebar-border);
-  border-radius: 12px;
-  padding: 14px 16px;
+
+/* Mascote interativo (acompanha o mouse e tampa os olhos na senha) */
+.login-mascot-row {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  margin-bottom: 14px;
 }
-.login-hl-card strong { display: block; font-size: 13.5px; color: var(--sidebar-text); margin-bottom: 4px; }
-.login-hl-card span { font-size: 12px; color: var(--sidebar-muted); }
+.login-mascot-caption {
+  flex: 1;
+  min-width: 0;
+}
+.login-store-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: var(--primary-soft);
+  color: var(--primary-soft-text);
+  font-size: 11.5px;
+  font-weight: 700;
+  margin-bottom: 6px;
+}
+.login-mascot {
+  width: 82px;
+  height: 82px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  cursor: pointer;
+  user-select: none;
+  transition: transform 0.25s cubic-bezier(0.22, 1, 0.36, 1);
+  filter: drop-shadow(0 6px 14px rgba(0, 0, 0, 0.08));
+}
+.login-mascot:hover {
+  transform: translateY(-2px) scale(1.04);
+}
+.mascot-svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+  overflow: visible;
+}
+.login-mascot .m-bg { fill: var(--primary-soft); }
+.login-mascot .m-body { fill: var(--primary); }
+.login-mascot .m-ear-in { fill: var(--primary-soft); opacity: 0.7; }
+.login-mascot .m-face { fill: var(--surface); opacity: 0.96; }
+.login-mascot .m-star { fill: var(--accent); }
+.login-mascot .m-sclera { fill: #FFFFFF; stroke: var(--border); stroke-width: 1.5; }
+.login-mascot .m-pupil { fill: #0F172A; }
+.login-mascot .m-cheek { fill: #FB7185; opacity: 0.42; }
+.login-mascot .m-nose { fill: var(--primary); }
+.login-mascot .m-mouth-normal,
+.login-mascot .m-mouth-happy,
+.login-mascot .m-stroke { stroke: var(--primary); }
+.login-mascot .m-paw-fill { fill: var(--primary); stroke: var(--surface); stroke-width: 2; }
+.login-mascot .m-paw-pad { fill: var(--primary-soft); opacity: 0.85; }
+
+/* Ajustes sutis de cor do mascote por tema */
+[data-theme="frost"] .login-mascot .m-star { fill: #A6D900; }
+[data-theme="frost"] .login-mascot .m-ear-in { fill: #C8FF00; opacity: 0.85; }
+[data-theme="frost"] .login-mascot .m-paw-pad { fill: #C8FF00; }
+[data-theme="cobalt"] .login-mascot .m-face { fill: #E6EEFF; }
+[data-theme="cobalt"] .login-mascot .m-nose,
+[data-theme="cobalt"] .login-mascot .m-mouth-normal,
+[data-theme="cobalt"] .login-mascot .m-mouth-happy,
+[data-theme="cobalt"] .login-mascot .m-stroke { stroke: #0A1530; fill: #0A1530; }
+[data-theme="cobalt"] .login-mascot .m-mouth-normal,
+[data-theme="cobalt"] .login-mascot .m-mouth-happy,
+[data-theme="cobalt"] .login-mascot .m-stroke { fill: none; }
+[data-theme="cobalt"] .login-mascot .m-star { fill: #D4FF24; }
+[data-theme="turquoise"] .login-mascot .m-face { fill: #ECFEFF; }
+[data-theme="turquoise"] .login-mascot .m-nose { fill: #06282B; }
+[data-theme="turquoise"] .login-mascot .m-mouth-normal,
+[data-theme="turquoise"] .login-mascot .m-mouth-happy,
+[data-theme="turquoise"] .login-mascot .m-stroke { stroke: #06282B; }
+[data-theme="turquoise"] .login-mascot .m-star { fill: #D4A017; }
+
+.login-mascot .m-head {
+  transition: transform 0.14s ease-out;
+  transform-origin: 60px 62px;
+}
+.login-mascot .m-pupil-group {
+  transition: transform 0.08s ease-out;
+}
+.login-mascot .m-eye-wrap {
+  transform-origin: center 57px;
+  transition: transform 0.12s ease;
+}
+.login-mascot.is-blinking .m-eye-wrap {
+  transform: scaleY(0.12);
+}
+.login-mascot .m-eyes-happy,
+.login-mascot .m-mouth-happy {
+  opacity: 0;
+  transition: opacity 0.2s ease;
+}
+.login-mascot.is-happy .m-eyes-open,
+.login-mascot.is-happy .m-mouth-normal {
+  opacity: 0;
+}
+.login-mascot.is-happy .m-eyes-happy,
+.login-mascot.is-happy .m-mouth-happy {
+  opacity: 1;
+}
+
+/* Patinhas: descansando embaixo -> sobem para cobrir os olhos na senha */
+.login-mascot .m-paw {
+  transition: transform 0.34s cubic-bezier(0.34, 1.4, 0.64, 1), opacity 0.25s ease;
+  opacity: 0;
+  transform: translateY(24px);
+}
+.login-mascot.is-covering .m-paw-left {
+  opacity: 1;
+  transform: translate(5px, -38px) rotate(-10deg);
+  transform-origin: 39px 99px;
+}
+.login-mascot.is-covering .m-paw-right {
+  opacity: 1;
+  transform: translate(-5px, -38px) rotate(10deg);
+  transform-origin: 81px 99px;
+}
+/* Espiadinha quando clica em "mostrar" senha */
+.login-mascot.is-peeking .m-paw-left {
+  opacity: 1;
+  transform: translate(5px, -38px) rotate(-10deg);
+  transform-origin: 39px 99px;
+}
+.login-mascot.is-peeking .m-paw-right {
+  opacity: 1;
+  transform: translate(4px, -11px) rotate(22deg);
+  transform-origin: 81px 99px;
+}
+
+@keyframes mascotShake {
+  0%, 100% { transform: translateX(0); }
+  20% { transform: translateX(-6px) rotate(-4deg); }
+  45% { transform: translateX(6px) rotate(4deg); }
+  70% { transform: translateX(-4px) rotate(-2deg); }
+}
+.login-mascot.is-error {
+  animation: mascotShake 0.45s ease;
+}
 
 .login-brand-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-.login-form-wrap { width: 100%; max-width: 390px; margin: 28px auto; }
-.login-form-wrap h1 { font-size: 24px; font-weight: 800; letter-spacing: -0.02em; margin-bottom: 6px; }
+.login-form-wrap { width: 100%; max-width: 390px; margin: 24px auto; }
+.login-form-wrap h1 { font-size: 22px; font-weight: 800; line-height: 1.2; letter-spacing: -0.02em; margin: 0; }
 .login-form-wrap .login-lead { color: var(--text-muted); font-size: 13.5px; margin-bottom: 22px; }
 .password-wrap { position: relative; }
 .password-toggle {
