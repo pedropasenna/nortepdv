@@ -40,6 +40,14 @@ class UserCreate(BaseModel):
     manager_card_code: str | None = Field(default=None, max_length=80)
 
 
+class UserUpdate(BaseModel):
+    username: str | None = Field(default=None, min_length=3, max_length=80)
+    nome: str | None = Field(default=None, min_length=1, max_length=120)
+    password: str | None = Field(default=None, max_length=120)
+    role: Literal["OPERADOR", "GERENTE", "CONTADOR", "ADMIN"] | None = None
+    ativo: bool | None = None
+
+
 class ManagerCardUpdateRequest(BaseModel):
     card_code: str | None = Field(default=None, max_length=80)
     gerar_automatico: bool = False

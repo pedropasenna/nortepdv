@@ -455,3 +455,82 @@ def test_operator_cancel_without_manager_and_one_time_discount_card_auth(test_en
         json={"card_code": "MGR-CARTAO-TESTE-99"},
     )
     assert r_pdf_forbidden.status_code == 403
+
+
+def test_admin_edit_users_and_reset_password(test_env):
+    """Admin pode editar nome, username, senha, perfil e status de outros usuários; não-Admin é bloqueado."""
+    client = test_env["client"]
+    admin = login_headers(client, "admin", "admin123")
+    gerente = login_headers(client, "gerente", "gerente123")
+    contador = login_headers(client, "contador", "contador123")
+    operador = login_headers(client, "operador", "operador123")
+
+    users = client.get("/auth/usuarios", headers=admin).json()
+    op_user = next(u for u in users if u["username"] == "operador")
+    admin_user = next(u for u in users if u["username"] == "admin")
+
+    # 1. Perfis não-Admin recebem 403 ao tentar editar usuários
+    for hdr in (gerente, contador, operador):
+        r_forb = client.put(
+            f"/auth/usuarios/{op_user['id']}",
+            headers=hdr,
+            json={"nome": "Tentativa"},
+        )
+        assert r_forb.status_code == 403
+
+    # 2. Admin altera nome, username e redefine senha do operador
+    r_upd = client.put(
+        f"/auth/usuarios/{op_user['id']}",
+        headers=admin,
+        json={
+            "username": "caixa01",
+            "nome": "Joao da Silva",
+            "password": "novaSenha99",
+        },
+    )
+    assert r_upd.status_code == 200, r_upd.text
+    upd = r_upd.json()
+    assert upd["username"] == "caixa01"
+    assert upd["nome"] == "Joao da Silva"
+
+    # Login antigo falha e login novo com nova senha funciona
+    assert client.post("/auth/login", json={"username": "operador", "password": "operador123"}).status_code == 401
+    assert client.post("/auth/login", json={"username": "caixa01", "password": "operador123"}).status_code == 401
+    r_new_login = client.post("/auth/login", json={"username": "caixa01", "password": "novaSenha99"})
+    assert r_new_login.status_code == 200
+
+    # 3. Editar apenas o nome sem enviar senha preserva a senha atual
+    r_upd_name = client.put(
+        f"/auth/usuarios/{op_user['id']}",
+        headers=admin,
+        json={"nome": "Joao Silva Atualizado"},
+    )
+    assert r_upd_name.status_code == 200
+    assert client.post("/auth/login", json={"username": "caixa01", "password": "novaSenha99"}).status_code == 200
+
+    # 4. Conflito 409 se tentar usar username que já pertence a outro usuário
+    r_dup = client.put(
+        f"/auth/usuarios/{op_user['id']}",
+        headers=admin,
+        json={"username": "gerente"},
+    )
+    assert r_dup.status_code == 409
+
+    # 5. Admin não pode desativar ou rebaixar a própria conta
+    assert client.put(f"/auth/usuarios/{admin_user['id']}", headers=admin, json={"ativo": False}).status_code == 400
+    assert client.put(f"/auth/usuarios/{admin_user['id']}", headers=admin, json={"role": "GERENTE"}).status_code == 400
+
+    # 6. Admin pode desativar e reativar outro usuário (desativado não faz login)
+    assert client.put(f"/auth/usuarios/{op_user['id']}", headers=admin, json={"ativo": False}).status_code == 200
+    assert client.post("/auth/login", json={"username": "caixa01", "password": "novaSenha99"}).status_code == 401
+    assert client.put(f"/auth/usuarios/{op_user['id']}", headers=admin, json={"ativo": True}).status_code == 200
+    assert client.post("/auth/login", json={"username": "caixa01", "password": "novaSenha99"}).status_code == 200
+
+    # 7. Auditoria registra ATUALIZAR_USUARIO em português legível sem expor a senha
+    logs = client.get("/auditoria", headers=admin).json()
+    upd_logs = [l for l in logs if l["acao"] == "ATUALIZAR_USUARIO"]
+    assert len(upd_logs) >= 1
+    all_text = " ".join(l["detalhes_legiveis"] for l in upd_logs)
+    assert "senha redefinida" in all_text
+    assert "novaSenha99" not in all_text
+    assert "novaSenha99" not in " ".join(l["detalhes"] for l in upd_logs)

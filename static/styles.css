@@ -550,13 +550,8 @@ body {
   border: 1px solid var(--border);
   font-size: 12px;
   color: var(--text-muted);
+  line-height: 1.45;
 }
-.demo-creds { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 10px; }
-.demo-pill {
-  padding: 5px 10px; border-radius: 7px; border: 1px solid var(--border);
-  background: var(--surface); color: var(--text); font-size: 12px; font-weight: 600; cursor: pointer;
-}
-.demo-pill:hover { border-color: var(--primary); background: var(--primary-soft); color: var(--primary-soft-text); }
 .login-footer { font-size: 12px; color: var(--text-muted); border-top: 1px solid var(--border); padding-top: 14px; }
 
 /* ===================== HUB DE MÓDULOS (1 BALCÃO / 2 GESTÃO) ===================== */

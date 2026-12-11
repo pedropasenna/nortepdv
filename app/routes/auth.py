@@ -33,6 +33,7 @@ from app.schemas.auth import (
     ManagerCardUpdateRequest,
     UserCreate,
     UserOut,
+    UserUpdate,
 )
 from app.services.audit_service import log_audit
 
@@ -101,7 +102,13 @@ def create_user(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    if db.query(User).filter(User.username == payload.username).first():
+    clean_username = payload.username.strip()
+    if len(clean_username) < 3 or any(ch.isspace() for ch in clean_username):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="O usuário deve ter ao menos 3 caracteres e não pode conter espaços.",
+        )
+    if db.query(User).filter(User.username == clean_username).first():
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Username já cadastrado.")
 
     card_hash = None
@@ -121,8 +128,8 @@ def create_user(
         card_hint = mask_card_hint(clean_card)
 
     user = User(
-        username=payload.username,
-        nome=payload.nome,
+        username=clean_username,
+        nome=payload.nome.strip(),
         password_hash=hash_password(payload.password),
         role=payload.role,
         ativo=True,
@@ -140,6 +147,130 @@ def create_user(
     )
     db.commit()
     db.refresh(user)
+    return user
+
+
+@router.put("/usuarios/{user_id}", response_model=UserOut)
+@require_permission("GERENCIAR_USUARIOS")
+def update_user(
+    user_id: int,
+    payload: UserUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Permite ao Admin editar cadastro (nome, usuário, nova senha, perfil e status) de qualquer usuário."""
+    user = db.query(User).filter(User.id == user_id).first()
+    if user is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Usuário não encontrado.")
+
+    old_username = user.username
+    old_nome = user.nome
+    old_role = user.role
+    old_ativo = bool(user.ativo)
+
+    campos_alterados: list[str] = []
+    senha_alterada = False
+    cartao_removido_por_perfil = False
+
+    if payload.username is not None:
+        new_username = payload.username.strip()
+        if len(new_username) < 3 or any(ch.isspace() for ch in new_username):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="O usuário deve ter ao menos 3 caracteres e não pode conter espaços.",
+            )
+        if new_username != user.username:
+            dup = db.query(User).filter(User.username == new_username, User.id != user.id).first()
+            if dup is not None:
+                raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Este nome de usuário já está em uso.")
+            user.username = new_username
+            campos_alterados.append("username")
+
+    if payload.nome is not None:
+        new_nome = payload.nome.strip()
+        if not new_nome:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="O nome não pode ficar vazio.")
+        if new_nome != user.nome:
+            user.nome = new_nome
+            campos_alterados.append("nome")
+
+    if payload.role is not None and payload.role != user.role:
+        if user.role == UserRole.ADMIN.value and payload.role != UserRole.ADMIN.value:
+            if user.id == current_user.id:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Você não pode remover o seu próprio perfil de Administrador.",
+                )
+            other_admins = (
+                db.query(User)
+                .filter(User.role == UserRole.ADMIN.value, User.ativo.is_(True), User.id != user.id)
+                .count()
+            )
+            if other_admins == 0:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Não é possível alterar o perfil do único Administrador ativo do sistema.",
+                )
+        user.role = payload.role
+        campos_alterados.append("role")
+        if user.role not in (UserRole.GERENTE.value, UserRole.ADMIN.value) and user.manager_card_hash:
+            user.manager_card_hash = None
+            user.manager_card_hint = None
+            cartao_removido_por_perfil = True
+
+    if payload.ativo is not None and bool(payload.ativo) != bool(user.ativo):
+        if payload.ativo is False:
+            if user.id == current_user.id:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Você não pode desativar a sua própria conta conectada.",
+                )
+            if user.role == UserRole.ADMIN.value:
+                other_admins = (
+                    db.query(User)
+                    .filter(User.role == UserRole.ADMIN.value, User.ativo.is_(True), User.id != user.id)
+                    .count()
+                )
+                if other_admins == 0:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="Não é possível desativar o único Administrador ativo do sistema.",
+                    )
+        user.ativo = bool(payload.ativo)
+        campos_alterados.append("ativo")
+
+    if payload.password is not None and payload.password != "":
+        if len(payload.password) < 4:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="A nova senha deve ter ao menos 4 caracteres.",
+            )
+        user.password_hash = hash_password(payload.password)
+        senha_alterada = True
+        campos_alterados.append("senha")
+
+    if campos_alterados:
+        log_audit(
+            db,
+            acao="ATUALIZAR_USUARIO",
+            detalhes={
+                "target_user_id": user.id,
+                "target_username": user.username,
+                "target_nome": user.nome,
+                "username_anterior": old_username if old_username != user.username else None,
+                "nome_anterior": old_nome if old_nome != user.nome else None,
+                "role_anterior": old_role if old_role != user.role else None,
+                "role_novo": user.role if old_role != user.role else None,
+                "ativo_novo": user.ativo if old_ativo != user.ativo else None,
+                "senha_alterada": senha_alterada,
+                "cartao_removido_por_perfil": cartao_removido_por_perfil,
+                "campos_alterados": campos_alterados,
+            },
+            user_id=current_user.id,
+            username=current_user.username,
+        )
+        db.commit()
+        db.refresh(user)
     return user
 
 

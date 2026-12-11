@@ -495,12 +495,6 @@ function initLoginMascot() {
   };
 }
 
-function quickFillLogin(u, p) {
-  document.getElementById("loginUsername").value = u;
-  document.getElementById("loginPassword").value = p;
-  if (_loginMascotApi) _loginMascotApi.happy();
-}
-
 document.getElementById("btnTogglePassword").addEventListener("click", () => {
   const inp = document.getElementById("loginPassword");
   const btn = document.getElementById("btnTogglePassword");
@@ -621,11 +615,8 @@ function showOnlyView(viewId) {
   });
 }
 
-async function bootstrapAfterLogin() {
-  if (!state.user) {
-    state.user = await api("/auth/me");
-  }
-  await loadPublicStoreSettings();
+function refreshCurrentUserBadges() {
+  if (!state.user) return;
   const initial = (state.user.nome || state.user.username || "U")[0].toUpperCase();
   ["hubUserAvatar", "gestaoUserAvatar"].forEach((id) => {
     const el = document.getElementById(id);
@@ -639,9 +630,16 @@ async function bootstrapAfterLogin() {
   if (roleEl) roleEl.textContent = state.user.role;
   const bBadge = document.getElementById("balcaoUserBadge");
   if (bBadge) bBadge.textContent = `${state.user.nome} (${state.user.role})`;
-
   const greet = document.getElementById("hubGreetingTitle");
   if (greet) greet.textContent = `${greetingText()}, ${state.user.nome}. Onde você vai trabalhar agora?`;
+}
+
+async function bootstrapAfterLogin() {
+  if (!state.user) {
+    state.user = await api("/auth/me");
+  }
+  await loadPublicStoreSettings();
+  refreshCurrentUserBadges();
 
   const hasGestao = canAccessGestao();
   const hasBalcao = canAccessBalcao();

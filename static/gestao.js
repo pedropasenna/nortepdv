@@ -1611,7 +1611,8 @@ async function loadLojaTab() {
     if (isAdmin) {
       try {
         const users = await api("/auth/usuarios");
-        document.getElementById("usersBody").innerHTML = users
+        state.usersList = Array.isArray(users) ? users : [];
+        document.getElementById("usersBody").innerHTML = state.usersList
           .map((u) => {
             const canCard = u.role === "GERENTE" || u.role === "ADMIN";
             const cardBadge = canCard
@@ -1619,16 +1620,17 @@ async function loadLojaTab() {
                   ? `<span class="badge badge-green">💳 ${escapeHtml(u.manager_card_hint)}</span>`
                   : `<span class="muted">Sem cartão</span>`)
               : `<span class="muted">—</span>`;
-            const actionBtn = canCard
-              ? `<button type="button" class="btn btn-outline btn-sm" onclick="openManagerCardModal(${u.id}, '${escapeHtml(u.username)}', '${escapeHtml(u.nome)}', '${escapeHtml(u.manager_card_hint || "")}', '${escapeHtml(u.role)}')">💳 Cartão</button>`
-              : `<span class="muted">—</span>`;
+            const cardBtn = canCard
+              ? `<button type="button" class="btn btn-outline btn-sm" onclick="openManagerCardModalById(${u.id})">💳 Cartão</button>`
+              : "";
+            const editBtn = `<button type="button" class="btn btn-outline btn-sm" onclick="openEditUserModal(${u.id})">✏️ Editar</button>`;
             return `<tr>
               <td><strong>${escapeHtml(u.username)}</strong></td>
               <td>${escapeHtml(u.nome)}</td>
               <td><span class="badge badge-blue">${escapeHtml(u.role)}</span></td>
               <td>${cardBadge}</td>
               <td><span class="badge ${u.ativo ? "badge-green" : "badge-red"}">${u.ativo ? "Ativo" : "Inativo"}</span></td>
-              <td>${actionBtn}</td>
+              <td><div style="display:flex;gap:6px;flex-wrap:wrap;">${editBtn}${cardBtn}</div></td>
             </tr>`;
           })
           .join("");
@@ -2054,6 +2056,122 @@ function openManagerCardModal(userId, username, nome, currentHint, role = "GEREN
       await loadLojaTab();
       toast("Cartão de autorização salvo! Baixe o PDF ou PNG se quiser imprimir.", "ok");
     } catch (err) { toast(err.message, "error"); }
+  });
+}
+
+function openManagerCardModalById(userId) {
+  const u = (state.usersList || []).find((x) => x.id === userId);
+  if (!u) return;
+  openManagerCardModal(u.id, u.username, u.nome, u.manager_card_hint || "", u.role);
+}
+
+function openEditUserModal(userId) {
+  const u = (state.usersList || []).find((x) => x.id === userId);
+  if (!u) {
+    toast("Usuário não encontrado na lista.", "error");
+    return;
+  }
+  const isSelf = Boolean(state.user && state.user.id === u.id);
+  openModal(
+    `Editar Usuário — ${u.nome}`,
+    `<form id="editUsrForm">
+      <div class="form-row">
+        <div class="field">
+          <label for="euUser">Usuário (login)</label>
+          <input id="euUser" type="text" minlength="3" maxlength="80" value="${escapeHtml(u.username)}" required autocomplete="off" />
+          <span class="field-help">Sem espaços. Usado na tela de login.</span>
+        </div>
+        <div class="field">
+          <label for="euNome">Nome completo</label>
+          <input id="euNome" type="text" maxlength="120" value="${escapeHtml(u.nome)}" required />
+        </div>
+      </div>
+      <div class="form-row">
+        <div class="field">
+          <label for="euPass">Nova senha (opcional)</label>
+          <div class="password-wrap">
+            <input id="euPass" type="password" minlength="4" maxlength="120" placeholder="Manter senha atual" autocomplete="new-password" style="padding-right:70px;" />
+            <button type="button" class="password-toggle" id="btnToggleEuPass">mostrar</button>
+          </div>
+          <span class="field-help">Preencha apenas se quiser redefinir a senha (mínimo 4 caracteres).</span>
+        </div>
+        <div class="field">
+          <label for="euRole">Perfil de acesso</label>
+          <select id="euRole" ${isSelf ? "disabled" : ""}>
+            <option value="OPERADOR" ${u.role === "OPERADOR" ? "selected" : ""}>OPERADOR (Somente Caixa)</option>
+            <option value="GERENTE" ${u.role === "GERENTE" ? "selected" : ""}>GERENTE (Operação + Compras/Notas)</option>
+            <option value="CONTADOR" ${u.role === "CONTADOR" ? "selected" : ""}>CONTADOR (Fiscal, Compras e Empresa)</option>
+            <option value="ADMIN" ${u.role === "ADMIN" ? "selected" : ""}>ADMIN (Acesso total)</option>
+          </select>
+          ${isSelf ? `<span class="field-help">Você não pode remover seu próprio perfil de Admin.</span>` : ""}
+        </div>
+      </div>
+      <div style="margin:8px 0 14px;">
+        <label class="switch-row" style="margin:0;">
+          <div>
+            <strong>Conta ativa</strong>
+            <span>${isSelf ? "Sua própria conta conectada não pode ser desativada." : "Desmarque para bloquear o login deste usuário sem apagar o histórico."}</span>
+          </div>
+          <input type="checkbox" id="euAtivo" ${u.ativo ? "checked" : ""} ${isSelf ? "disabled" : ""} />
+        </label>
+      </div>
+      <div style="display:flex;gap:8px;justify-content:flex-end;">
+        <button type="button" class="btn btn-outline" onclick="closeModal()">Cancelar</button>
+        <button type="submit" class="btn btn-primary">Salvar alterações</button>
+      </div>
+    </form>`
+  );
+
+  document.getElementById("btnToggleEuPass").addEventListener("click", () => {
+    const inp = document.getElementById("euPass");
+    const btn = document.getElementById("btnToggleEuPass");
+    if (inp.type === "password") {
+      inp.type = "text";
+      btn.textContent = "ocultar";
+    } else {
+      inp.type = "password";
+      btn.textContent = "mostrar";
+    }
+  });
+
+  document.getElementById("editUsrForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const newPass = document.getElementById("euPass").value;
+    if (newPass && newPass.length < 4) {
+      toast("A nova senha deve ter ao menos 4 caracteres.", "error");
+      return;
+    }
+    const payload = {
+      username: document.getElementById("euUser").value.trim(),
+      nome: document.getElementById("euNome").value.trim(),
+      role: document.getElementById("euRole").value,
+      ativo: Boolean(document.getElementById("euAtivo").checked),
+    };
+    if (newPass) {
+      payload.password = newPass;
+    }
+    try {
+      const updated = await api(`/auth/usuarios/${u.id}`, {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      });
+      if (state.user && state.user.id === updated.id) {
+        state.user = updated;
+        if (typeof refreshCurrentUserBadges === "function") {
+          refreshCurrentUserBadges();
+        }
+      }
+      closeModal();
+      await loadLojaTab();
+      toast(
+        newPass
+          ? `Cadastro e senha de ${updated.nome} atualizados!`
+          : `Cadastro de ${updated.nome} atualizado!`,
+        "ok"
+      );
+    } catch (err) {
+      toast(err.message, "error");
+    }
   });
 }
 

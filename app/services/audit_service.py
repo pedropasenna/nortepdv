@@ -18,6 +18,7 @@ from app.models.user import User
 ACTION_LABELS: dict[str, str] = {
     "LOGIN": "Login",
     "CRIAR_USUARIO": "Novo usuário",
+    "ATUALIZAR_USUARIO": "Usuário atualizado",
     "ATUALIZAR_CARTAO_GERENTE": "Cartão de gerente",
     "CRIAR_CLIENTE": "Novo cliente",
     "CADASTRAR_FUNCIONARIO": "Funcionário cadastrado",
@@ -182,6 +183,28 @@ def format_audit_details(
         perfil = _role_label(data.get("role"))
         ident = f"{nome_novo} (@{novo})" if nome_novo else f"@{novo}"
         return f"Criou o usuário {ident} com perfil {perfil}."
+
+    if code == "ATUALIZAR_USUARIO":
+        uname = data.get("target_username") or ""
+        nome_alvo = data.get("target_nome") or users_map.get(uname)
+        ident = f"{nome_alvo} (@{uname})" if nome_alvo and uname else (nome_alvo or f"@{uname}")
+        partes: list[str] = []
+        if data.get("username_anterior"):
+            partes.append(f"usuário alterado de @{data['username_anterior']} para @{uname}")
+        if data.get("nome_anterior"):
+            partes.append(f"nome alterado de {data['nome_anterior']} para {nome_alvo}")
+        if data.get("role_novo"):
+            partes.append(f"perfil alterado para {_role_label(data['role_novo'])}")
+        if data.get("senha_alterada"):
+            partes.append("senha redefinida")
+        if data.get("ativo_novo") is True:
+            partes.append("conta reativada")
+        elif data.get("ativo_novo") is False:
+            partes.append("conta desativada")
+        if data.get("cartao_removido_por_perfil"):
+            partes.append("cartão de gerente removido")
+        resumo = ", ".join(partes) if partes else "dados atualizados"
+        return f"Atualizou o cadastro de {ident}: {resumo}."
 
     if code == "CRIAR_CLIENTE":
         nome = data.get("nome") or "sem nome"
