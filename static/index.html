@@ -141,7 +141,7 @@
       </div>
 
       <div class="login-footer" id="loginStoreFooter">
-        NORTEPDV COMERCIO LTDA · CNPJ 12.345.678/0001-99 · 100% Offline-First
+        NORTEPDV COMERCIO LTDA
       </div>
     </div>
 
@@ -227,10 +227,14 @@
           <span class="status-dot closed" id="balcaoCashDot"></span>
           <span id="balcaoCashStatusText">Caixa fechado</span>
         </span>
-        <span class="status-pill">
-          <span class="status-dot ok"></span>
-          <span id="balcaoOnlineStatus">Online (Local)</span>
+        <span class="status-pill" id="balcaoOnlinePill">
+          <span class="status-dot ok" id="balcaoOnlineDot"></span>
+          <span id="balcaoOnlineStatus">Online</span>
         </span>
+        <button type="button" class="status-pill status-pill-btn hidden" id="balcaoOfflineQueuePill" onclick="openOfflineQueueModal()" title="Vendas salvas offline aguardando sincronização">
+          <span class="status-dot warn"></span>
+          <span id="balcaoOfflineQueueText">0 pendentes</span>
+        </button>
         <span class="status-pill tabular" id="balcaoClock">--:--</span>
       </div>
 
@@ -369,7 +373,9 @@
           <button type="button" class="btn btn-danger btn-sm" onclick="openMovementModal('sangria')">Sangria (−)</button>
           <button type="button" class="btn btn-outline btn-sm" onclick="openCloseCashModal()">Fechamento Cego</button>
           <button type="button" class="btn btn-outline btn-sm" onclick="showDailyReportModal()">Relatório do Dia</button>
+          <button type="button" class="btn btn-outline btn-sm" onclick="openOfflineQueueModal()">Fila Offline <span id="drawerOfflineCountBadge"></span></button>
         </div>
+        <div id="drawerOfflineBanner" class="hidden" style="margin-top:8px;"></div>
 
         <div style="border-top:1px solid var(--border);padding-top:12px;">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">

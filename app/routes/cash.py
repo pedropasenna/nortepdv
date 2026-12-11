@@ -21,6 +21,8 @@ from app.schemas.cash import (
     CashSessionOut,
     CloseCashRequest,
     CloseCashResponse,
+    OfflineSyncBatchRequest,
+    OfflineSyncBatchResponse,
     OpenCashRequest,
     SaleCreateRequest,
     SaleOut,
@@ -38,6 +40,7 @@ from app.services.cash_service import (
     parse_scale_barcode,
     register_cash_movement,
     serialize_sale,
+    sync_offline_sales,
 )
 from app.services.stock_service import get_effective_price
 
@@ -115,6 +118,17 @@ def post_venda(
     current_user: User = Depends(get_current_user),
 ):
     return create_sale(db, payload, current_user)
+
+
+@router.post("/caixa/sincronizar-offline", response_model=OfflineSyncBatchResponse)
+@require_permission("OPERAR_CAIXA")
+def post_sincronizar_offline(
+    payload: OfflineSyncBatchRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Sincroniza lote de vendas feitas offline no Caixa com idempotência por client_sale_id."""
+    return sync_offline_sales(db, payload, current_user)
 
 
 @router.get("/vendas", response_model=list[SaleOut])

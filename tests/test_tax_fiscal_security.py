@@ -534,3 +534,99 @@ def test_admin_edit_users_and_reset_password(test_env):
     assert "senha redefinida" in all_text
     assert "novaSenha99" not in all_text
     assert "novaSenha99" not in " ".join(l["detalhes"] for l in upd_logs)
+
+
+def test_offline_sales_sync_idempotent_and_auto_open(test_env):
+    client = test_env["client"]
+    admin = login_headers(client, "admin", "admin123")
+    operador = login_headers(client, "operador", "operador123")
+    contador = login_headers(client, "contador", "contador123")
+
+    prod = client.post(
+        "/produtos",
+        headers=admin,
+        json={"nome": "Agua Mineral 500ml", "custo_atual": 1.0, "preco_venda": 3.5, "estoque_atual": 20},
+    ).json()
+
+    # 1. Contador não pode sincronizar vendas do caixa
+    r_forb = client.post(
+        "/caixa/sincronizar-offline",
+        headers=contador,
+        json={
+            "vendas": [
+                {
+                    "client_sale_id": "OFF-FORB-1",
+                    "itens": [{"produto_id": prod["id"], "quantidade": 1}],
+                    "pagamentos": [{"forma": "PIX", "valor": 3.5}],
+                }
+            ]
+        },
+    )
+    assert r_forb.status_code == 403
+
+    # 2. Mesmo com o caixa fechado, sync offline abre sessão automaticamente e processa o lote
+    batch_payload = {
+        "abrir_caixa_se_fechado": True,
+        "vendas": [
+            {
+                "client_sale_id": "OFF-TESTE-001",
+                "data_offline": "2026-12-10T14:25:00",
+                "itens": [{"produto_id": prod["id"], "quantidade": 2}],
+                "pagamentos": [{"forma": "DINHEIRO", "valor": 10.0}],
+            },
+            {
+                "client_sale_id": "OFF-TESTE-002",
+                "data_offline": "2026-12-10T14:30:00",
+                "itens": [{"descricao_avulsa": "Gelo 5kg", "quantidade": 1, "preco_unitario": 12.0}],
+                "pagamentos": [{"forma": "PIX", "valor": 12.0}],
+            },
+            {
+                # Item propositalmente inválido (pagamento insuficiente) não deve travar os outros
+                "client_sale_id": "OFF-TESTE-ERR",
+                "itens": [{"produto_id": prod["id"], "quantidade": 1}],
+                "pagamentos": [{"forma": "PIX", "valor": 1.0}],
+            },
+        ],
+    }
+    r_sync1 = client.post("/caixa/sincronizar-offline", headers=operador, json=batch_payload)
+    assert r_sync1.status_code == 200, r_sync1.text
+    d1 = r_sync1.json()
+    assert d1["total_recebidas"] == 3
+    assert d1["sincronizadas"] == 2
+    assert d1["ja_sincronizadas"] == 0
+    assert d1["com_erro"] == 1
+    assert d1["resultados"][0]["status"] == "SINCRONIZADA"
+    assert d1["resultados"][1]["status"] == "SINCRONIZADA"
+    assert d1["resultados"][2]["status"] == "ERRO"
+
+    sale1_id = d1["resultados"][0]["sale_id"]
+    # Estoque deve ter baixado exatamente 2 unidades (20 -> 18)
+    p_after1 = next(p for p in client.get("/produtos", headers=admin).json() if p["id"] == prod["id"])
+    assert p_after1["estoque_atual"] == 18.0
+
+    # 3. Reenviar o mesmo lote (simula oscilação de rede) é 100% idempotente
+    r_sync2 = client.post(
+        "/caixa/sincronizar-offline",
+        headers=operador,
+        json={"abrir_caixa_se_fechado": True, "vendas": batch_payload["vendas"][:2]},
+    )
+    assert r_sync2.status_code == 200
+    d2 = r_sync2.json()
+    assert d2["sincronizadas"] == 0
+    assert d2["ja_sincronizadas"] == 2
+    assert d2["resultados"][0]["sale_id"] == sale1_id
+
+    # Estoque continua exatamente 18 (nenhuma baixa duplicada!)
+    p_after2 = next(p for p in client.get("/produtos", headers=admin).json() if p["id"] == prod["id"])
+    assert p_after2["estoque_atual"] == 18.0
+
+    # 4. Chamada direta em /venda com mesmo client_sale_id também é idempotente
+    r_dup = client.post("/venda", headers=operador, json=batch_payload["vendas"][0])
+    assert r_dup.status_code == 201
+    assert r_dup.json()["id"] == sale1_id
+
+    # 5. Auditoria registra SINCRONIZACAO_OFFLINE em português legível
+    logs = client.get("/auditoria", headers=admin).json()
+    sync_logs = [l for l in logs if l["acao"] == "SINCRONIZACAO_OFFLINE"]
+    assert len(sync_logs) == 1
+    assert "Sincronizou 2 venda(s) registrada(s) offline" in sync_logs[0]["detalhes_legiveis"]

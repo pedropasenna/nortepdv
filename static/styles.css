@@ -679,7 +679,17 @@ body {
 }
 .status-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
 .status-dot.ok { background: #22C55E; }
+.status-dot.warn { background: #F59E0B; }
 .status-dot.closed { background: #F43F5E; }
+.status-pill-btn {
+  cursor: pointer;
+  border: 1px solid rgba(245, 158, 11, 0.55);
+  background: rgba(245, 158, 11, 0.16);
+  color: inherit;
+  font: inherit;
+  transition: background 0.15s ease, transform 0.12s ease;
+}
+.status-pill-btn:hover { background: rgba(245, 158, 11, 0.28); transform: translateY(-1px); }
 .balcao-actions-top { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 
 .balcao-body {

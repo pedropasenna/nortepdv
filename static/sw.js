@@ -1,6 +1,17 @@
-/* Service Worker mínimo do NortePDV para instalação PWA e cache de shell */
-const CACHE_NAME = "nortepdv-shell-v17";
-const SHELL_ASSETS = ["/", "/static/styles.css", "/static/app.js", "/static/gestao.js", "/static/icon.svg"];
+/* Service Worker do NortePDV para instalação PWA, cache de shell e operação offline no Caixa */
+const CACHE_NAME = "nortepdv-shell-v18";
+const SHELL_ASSETS = [
+  "/",
+  "/static/styles.css",
+  "/static/app.js",
+  "/static/gestao.js",
+  "/static/icon.svg",
+  "/static/manifest.json",
+  "/static/img/login-balcao.jpg",
+  "/static/img/login-atendimento.jpg",
+  "/static/img/login-padaria.jpg",
+  "/static/img/login-ambiente.jpg",
+];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(

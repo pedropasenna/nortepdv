@@ -219,6 +219,7 @@ def serialize_sale(db: Session, sale: Sale) -> dict[str, Any]:
         "troco": troco,
         "status": sale.status,
         "motivo_cancelamento": sale.motivo_cancelamento,
+        "client_sale_id": sale.client_sale_id,
         "itens": [
             {
                 "id": it.id,
@@ -248,12 +249,33 @@ def serialize_sale(db: Session, sale: Sale) -> dict[str, Any]:
     }
 
 
-def create_sale(db: Session, payload: SaleCreateRequest, user: User) -> dict[str, Any]:
-    """Registra venda no balcão com pagamento dividido, controle de desconto e baixa FEFO."""
+def create_sale(
+    db: Session,
+    payload: SaleCreateRequest,
+    user: User,
+    *,
+    allow_auto_open_session: bool = False,
+) -> dict[str, Any]:
+    """Registra venda no caixa com pagamento dividido, controle de desconto, idempotência offline e baixa FEFO."""
     from app.services.payroll_service import assert_period_open
 
-    assert_period_open(db, date.today(), "registro de venda")
-    session = get_open_session(db, sessao_id=payload.sessao_id)
+    clean_client_id = payload.client_sale_id.strip() if payload.client_sale_id and payload.client_sale_id.strip() else None
+    if clean_client_id:
+        existing = db.query(Sale).filter(Sale.client_sale_id == clean_client_id).first()
+        if existing is not None:
+            return serialize_sale(db, existing)
+
+    sale_dt = datetime.now()
+    if payload.data_offline is not None:
+        sale_dt = payload.data_offline.replace(tzinfo=None)
+
+    assert_period_open(db, sale_dt.date(), "registro de venda")
+    try:
+        session = get_open_session(db, sessao_id=payload.sessao_id)
+    except HTTPException:
+        if not allow_auto_open_session:
+            raise
+        session = open_cash_session(db, operador=user.username, valor_inicial=0.0, user=user)
 
     # 1. Pré-valida itens e calcula subtotal
     prepared_items: list[tuple[Product, float, float, float, str | None, bool]] = []
@@ -384,11 +406,12 @@ def create_sale(db: Session, payload: SaleCreateRequest, user: User) -> dict[str
     sale = Sale(
         sessao_id=session.id,
         customer_id=payload.customer_id,
-        data=datetime.now(),
+        data=sale_dt,
         subtotal=subtotal,
         desconto_geral_pct=payload.desconto_geral_pct,
         total=total,
         status=SaleStatus.CONCLUIDA.value,
+        client_sale_id=clean_client_id,
     )
     db.add(sale)
     db.flush()
@@ -939,3 +962,95 @@ def parse_scale_barcode(db: Session, codigo: str) -> dict[str, Any] | None:
             "estoque_atual": prod.estoque_atual,
         }
     return None
+
+
+def sync_offline_sales(db: Session, payload: Any, user: User) -> dict[str, Any]:
+    """Sincroniza lote de vendas feitas offline no Caixa com idempotência total por client_sale_id."""
+    resultados: list[dict[str, Any]] = []
+    sincronizadas = 0
+    ja_sincronizadas = 0
+    com_erro = 0
+    valor_sincronizado = 0.0
+
+    for venda_in in payload.vendas:
+        cid = venda_in.client_sale_id.strip() if venda_in.client_sale_id and venda_in.client_sale_id.strip() else None
+        if cid:
+            existing = db.query(Sale).filter(Sale.client_sale_id == cid).first()
+            if existing is not None:
+                ja_sincronizadas += 1
+                resultados.append(
+                    {
+                        "client_sale_id": cid,
+                        "status": "JA_SINCRONIZADA",
+                        "sale_id": existing.id,
+                        "total": existing.total,
+                        "erro": None,
+                    }
+                )
+                continue
+
+        try:
+            created = create_sale(
+                db,
+                venda_in,
+                user,
+                allow_auto_open_session=bool(payload.abrir_caixa_se_fechado),
+            )
+            sincronizadas += 1
+            valor_sincronizado = round(valor_sincronizado + float(created.get("total", 0.0)), 2)
+            resultados.append(
+                {
+                    "client_sale_id": cid,
+                    "status": "SINCRONIZADA",
+                    "sale_id": created["id"],
+                    "total": created["total"],
+                    "erro": None,
+                }
+            )
+        except HTTPException as exc:
+            db.rollback()
+            com_erro += 1
+            resultados.append(
+                {
+                    "client_sale_id": cid,
+                    "status": "ERRO",
+                    "sale_id": None,
+                    "total": None,
+                    "erro": str(exc.detail),
+                }
+            )
+        except Exception as exc:
+            db.rollback()
+            com_erro += 1
+            resultados.append(
+                {
+                    "client_sale_id": cid,
+                    "status": "ERRO",
+                    "sale_id": None,
+                    "total": None,
+                    "erro": str(exc),
+                }
+            )
+
+    if sincronizadas > 0:
+        log_audit(
+            db,
+            acao="SINCRONIZACAO_OFFLINE",
+            detalhes={
+                "sincronizadas": sincronizadas,
+                "ja_sincronizadas": ja_sincronizadas,
+                "com_erro": com_erro,
+                "valor_total": valor_sincronizado,
+            },
+            user_id=user.id,
+            username=user.username,
+        )
+        db.commit()
+
+    return {
+        "total_recebidas": len(payload.vendas),
+        "sincronizadas": sincronizadas,
+        "ja_sincronizadas": ja_sincronizadas,
+        "com_erro": com_erro,
+        "resultados": resultados,
+    }

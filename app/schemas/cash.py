@@ -59,6 +59,8 @@ class SalePaymentIn(BaseModel):
 class SaleCreateRequest(ManagerAuthFields):
     sessao_id: int | None = None
     customer_id: int | None = None
+    client_sale_id: str | None = Field(default=None, max_length=80)
+    data_offline: datetime | None = None
     itens: list[SaleItemIn] = Field(..., min_length=1)
     desconto_geral_pct: float = Field(default=0.0, ge=0, le=100)
     pagamentos: list[SalePaymentIn] = Field(..., min_length=1)
@@ -104,8 +106,30 @@ class SaleOut(BaseModel):
     troco: float = 0.0
     status: str
     motivo_cancelamento: str | None
+    client_sale_id: str | None = None
     itens: list[SaleItemOut] = []
     pagamentos: list[SalePaymentOut] = []
+
+
+class OfflineSyncBatchRequest(BaseModel):
+    vendas: list[SaleCreateRequest] = Field(..., min_length=1, max_length=200)
+    abrir_caixa_se_fechado: bool = True
+
+
+class OfflineSyncItemResult(BaseModel):
+    client_sale_id: str | None = None
+    status: str  # SINCRONIZADA | JA_SINCRONIZADA | ERRO
+    sale_id: int | None = None
+    total: float | None = None
+    erro: str | None = None
+
+
+class OfflineSyncBatchResponse(BaseModel):
+    total_recebidas: int
+    sincronizadas: int
+    ja_sincronizadas: int
+    com_erro: int
+    resultados: list[OfflineSyncItemResult]
 
 
 class CancelReasonRequest(ManagerAuthFields):

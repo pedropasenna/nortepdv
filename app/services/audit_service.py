@@ -27,6 +27,7 @@ ACTION_LABELS: dict[str, str] = {
     "FECHAMENTO_CAIXA": "Fechamento de caixa",
     "SANGRIA": "Sangria de caixa",
     "SUPRIMENTO": "Suprimento de caixa",
+    "SINCRONIZACAO_OFFLINE": "Sincronização offline",
     "CANCELAR_VENDA": "Venda cancelada",
     "CANCELAR_ITEM": "Item cancelado",
     "CANCELAR_ITEM_CARRINHO": "Item cancelado no caixa",
@@ -483,6 +484,13 @@ def format_audit_details(
         arq = data.get("arquivo") or "backup.db"
         tam = _fmt_size_bytes(data.get("tamanho_bytes"))
         return f"Backup criado: {arq}" + (f" ({tam})." if tam else ".")
+
+    if code == "SINCRONIZACAO_OFFLINE":
+        qtd = int(data.get("sincronizadas", 0) or 0)
+        tot = _fmt_brl(data.get("valor_total", 0))
+        erros = int(data.get("com_erro", 0) or 0)
+        err_txt = f" ({erros} com pendência)" if erros else ""
+        return f"Sincronizou {qtd} venda(s) registrada(s) offline no caixa · Total: {tot}{err_txt}."
 
     # Fallback legível para qualquer outro evento estruturado (nunca exibir JSON bruto)
     pares = []

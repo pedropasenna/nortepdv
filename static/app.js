@@ -116,13 +116,127 @@ function closeModal() {
   document.getElementById("modalBackdrop").classList.add("hidden");
 }
 
+const OFFLINE_KEYS = {
+  queue: "nortepdv_offline_queue_v1",
+  products: "nortepdv_cache_products_v1",
+  bestsellers: "nortepdv_cache_bestsellers_v1",
+  customers: "nortepdv_cache_customers_v1",
+  store: "nortepdv_cache_store_v1",
+  user: "nortepdv_cache_user_v1",
+};
+
+function isNetworkFailure(err) {
+  if (!navigator.onLine) return true;
+  if (!err) return false;
+  if (err.isNetworkError) return true;
+  const msg = String(err.message || err || "");
+  return /Failed to fetch|NetworkError|Load failed|ERR_INTERNET_DISCONNECTED|Network request failed/i.test(msg);
+}
+
+function readLocalJson(key, fallback) {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? JSON.parse(raw) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function writeLocalJson(key, val) {
+  try {
+    localStorage.setItem(key, JSON.stringify(val));
+  } catch {
+    // storage quota fallback
+  }
+}
+
+function getOfflineQueue() {
+  const q = readLocalJson(OFFLINE_KEYS.queue, []);
+  return Array.isArray(q) ? q : [];
+}
+
+function saveOfflineQueue(queue) {
+  writeLocalJson(OFFLINE_KEYS.queue, Array.isArray(queue) ? queue : []);
+  updateConnectivityUI(state.isOnline !== false);
+}
+
+function applyOfflineStockToProducts(products) {
+  const queue = getOfflineQueue();
+  if (!queue.length) return products;
+  const deducted = {};
+  for (const entry of queue) {
+    for (const it of entry?.payload?.itens || []) {
+      if (it.produto_id) {
+        deducted[it.produto_id] = (deducted[it.produto_id] || 0) + Number(it.quantidade || 0);
+      }
+    }
+  }
+  return products.map((p) => {
+    const d = deducted[p.id];
+    if (!d) return p;
+    return { ...p, estoque_atual: Math.max(0, Number((Number(p.estoque_atual || 0) - d).toFixed(3))) };
+  });
+}
+
+function updateConnectivityUI(online) {
+  const isOnline = Boolean(online && navigator.onLine);
+  state.isOnline = isOnline;
+  const dot = document.getElementById("balcaoOnlineDot");
+  const txt = document.getElementById("balcaoOnlineStatus");
+  if (dot) {
+    dot.classList.toggle("ok", isOnline);
+    dot.classList.toggle("warn", !isOnline);
+  }
+  if (txt) {
+    const isLocalHost = ["127.0.0.1", "localhost"].includes(window.location.hostname);
+    txt.textContent = isOnline ? (isLocalHost ? "Online (Local)" : "Online") : "Offline (Contingência)";
+  }
+
+  const queue = getOfflineQueue();
+  const qPill = document.getElementById("balcaoOfflineQueuePill");
+  const qText = document.getElementById("balcaoOfflineQueueText");
+  const dBadge = document.getElementById("drawerOfflineCountBadge");
+  const dBanner = document.getElementById("drawerOfflineBanner");
+  if (qPill && qText) {
+    qPill.classList.toggle("hidden", queue.length === 0);
+    qText.textContent = `${queue.length} pendente${queue.length === 1 ? "" : "s"}`;
+  }
+  if (dBadge) {
+    dBadge.textContent = queue.length > 0 ? `(${queue.length})` : "";
+  }
+  if (dBanner) {
+    if (queue.length > 0) {
+      dBanner.classList.remove("hidden");
+      dBanner.innerHTML = `<div class="alert-box alert-warn" style="margin-bottom:0;display:flex;justify-content:space-between;align-items:center;gap:8px;">
+        <span><strong>${queue.length} venda(s) na fila offline</strong> aguardando sincronização.</span>
+        <button type="button" class="btn btn-primary btn-sm" onclick="syncOfflineSalesQueue(true)">Sincronizar</button>
+      </div>`;
+    } else {
+      dBanner.classList.add("hidden");
+      dBanner.innerHTML = "";
+    }
+  }
+}
+
 async function api(path, options = {}) {
   const headers = { ...(options.headers || {}) };
   if (state.token) headers["Authorization"] = `Bearer ${state.token}`;
   if (options.body && !(options.body instanceof FormData) && !headers["Content-Type"]) {
     headers["Content-Type"] = "application/json";
   }
-  const resp = await fetch(path, { ...options, headers });
+  let resp;
+  try {
+    resp = await fetch(path, { ...options, headers });
+  } catch (netErr) {
+    updateConnectivityUI(false);
+    const wrapped = new Error("Sem conexão com o servidor no momento.");
+    wrapped.isNetworkError = true;
+    wrapped.cause = netErr;
+    throw wrapped;
+  }
+  if (state.isOnline === false) {
+    updateConnectivityUI(true);
+  }
   if (resp.status === 204) return null;
   if (resp.status === 401 && path !== "/auth/login") {
     logout(true);
@@ -311,9 +425,14 @@ async function loadPublicStoreSettings() {
     if (!resp.ok) return;
     const st = await resp.json();
     state.storeSettings = st;
+    writeLocalJson(OFFLINE_KEYS.store, st);
     applyStoreBranding(st);
   } catch {
-    // offline fallback
+    const cached = readLocalJson(OFFLINE_KEYS.store, null);
+    if (cached) {
+      state.storeSettings = cached;
+      applyStoreBranding(cached);
+    }
   }
 }
 
@@ -325,7 +444,7 @@ function applyStoreBranding(st) {
   };
   setText("loginStoreName", st.nome_fantasia || "NortePDV");
   setText("loginStorePill", `● ${st.nome_fantasia || "NortePDV"}`);
-  setText("loginStoreFooter", `${st.razao_social} · CNPJ ${fmtCnpj(st.cnpj)} · ${st.cidade_uf || "Offline-First"}`);
+  setText("loginStoreFooter", st.razao_social || "NORTEPDV COMERCIO LTDA");
   setText("hubStoreName", st.nome_fantasia || "NortePDV");
   setText("hubStoreTag", st.nome_fantasia || "NortePDV");
   setText("sidebarStoreName", st.nome_fantasia || "NortePDV");
@@ -521,6 +640,7 @@ document.getElementById("loginForm").addEventListener("submit", async (e) => {
     state.token = data.access_token;
     state.user = data.user;
     localStorage.setItem("pdv_token", state.token);
+    writeLocalJson(OFFLINE_KEYS.user, state.user);
     await bootstrapAfterLogin();
     toast(`Bem-vindo(a), ${state.user.nome}!`, "ok");
   } catch (err) {
@@ -534,6 +654,7 @@ function logout(silent = false) {
   state.user = null;
   state.module = "login";
   localStorage.removeItem("pdv_token");
+  localStorage.removeItem(OFFLINE_KEYS.user);
   showOnlyView("loginView");
   if (!silent) toast("Sessão encerrada.", "info");
 }
@@ -776,43 +897,63 @@ document.addEventListener("keydown", (e) => {
 /* ======================== BALCÃO SCANNER-FIRST ======================== */
 async function loadCatalogProducts() {
   try {
-    state.products = await api("/produtos");
+    const prods = await api("/produtos");
+    writeLocalJson(OFFLINE_KEYS.products, prods);
+    state.products = applyOfflineStockToProducts(prods);
   } catch (err) {
-    toast(err.message, "error");
+    const cached = readLocalJson(OFFLINE_KEYS.products, []);
+    if (cached.length) {
+      state.products = applyOfflineStockToProducts(cached);
+    } else if (!isNetworkFailure(err)) {
+      toast(err.message, "error");
+    }
   }
 }
 
 async function loadCustomersCache() {
   try {
     state.customers = await api("/clientes?filtro=ativos");
+    writeLocalJson(OFFLINE_KEYS.customers, state.customers);
   } catch {
-    state.customers = [];
+    state.customers = readLocalJson(OFFLINE_KEYS.customers, []);
   }
+}
+
+function renderBestsellersGrid() {
+  const grid = document.getElementById("bestsellersGrid");
+  if (!grid) return;
+  if (!state.bestsellers.length) {
+    grid.innerHTML = `<div class="muted">${canAccessGestao() ? "Cadastre produtos na Gestão ou importe uma NF-e para aparecerem aqui." : "Nenhum produto cadastrado ainda. Solicite ao gerente o cadastro na Gestão."}</div>`;
+    return;
+  }
+  grid.innerHTML = state.bestsellers
+    .map(
+      (p) => `
+    <button type="button" class="bestseller-btn" onclick="addProductIdToCart(${p.id})">
+      <strong>${escapeHtml(p.nome)}</strong>
+      <span class="bestseller-price tabular">${fmtBRL(p.preco_efetivo)}</span>
+      <span class="muted" style="font-size:11px;">
+        ${p.promocao_ativa ? '<span class="badge badge-amber">PROMO</span> ' : ""}Est.: ${p.estoque_atual} ${escapeHtml(p.unidade)}
+      </span>
+    </button>`
+    )
+    .join("");
 }
 
 async function loadBestsellers() {
   try {
-    state.bestsellers = await api("/caixa/mais-vendidos?limit=8");
-    const grid = document.getElementById("bestsellersGrid");
-    if (!grid) return;
-    if (!state.bestsellers.length) {
-      grid.innerHTML = `<div class="muted">${canAccessGestao() ? "Cadastre produtos na Gestão ou importe uma NF-e para aparecerem aqui." : "Nenhum produto cadastrado ainda. Solicite ao gerente o cadastro na Gestão."}</div>`;
-      return;
-    }
-    grid.innerHTML = state.bestsellers
-      .map(
-        (p) => `
-      <button type="button" class="bestseller-btn" onclick="addProductIdToCart(${p.id})">
-        <strong>${escapeHtml(p.nome)}</strong>
-        <span class="bestseller-price tabular">${fmtBRL(p.preco_efetivo)}</span>
-        <span class="muted" style="font-size:11px;">
-          ${p.promocao_ativa ? '<span class="badge badge-amber">PROMO</span> ' : ""}Est.: ${p.estoque_atual} ${escapeHtml(p.unidade)}
-        </span>
-      </button>`
-      )
-      .join("");
+    const list = await api("/caixa/mais-vendidos?limit=8");
+    writeLocalJson(OFFLINE_KEYS.bestsellers, list);
+    state.bestsellers = applyOfflineStockToProducts(list);
+    renderBestsellersGrid();
   } catch (err) {
-    toast(err.message, "error");
+    const cached = readLocalJson(OFFLINE_KEYS.bestsellers, []);
+    if (cached.length) {
+      state.bestsellers = applyOfflineStockToProducts(cached);
+      renderBestsellersGrid();
+    } else if (!isNetworkFailure(err)) {
+      toast(err.message, "error");
+    }
   }
 }
 
@@ -825,6 +966,7 @@ async function refreshCashSession() {
   try {
     const res = await api("/caixa/sessao-atual");
     state.cashSession = res.aberta ? res.sessao : null;
+    writeLocalJson("nortepdv_cache_cash_session_v1", state.cashSession);
     const dot = document.getElementById("balcaoCashDot");
     const txt = document.getElementById("balcaoCashStatusText");
     const drawerSum = document.getElementById("drawerCashSummary");
@@ -838,7 +980,14 @@ async function refreshCashSession() {
       if (drawerSum) drawerSum.textContent = "CAIXA FECHADO — abra o caixa para iniciar as vendas.";
     }
   } catch {
-    // ignore
+    const cachedSess = readLocalJson("nortepdv_cache_cash_session_v1", null);
+    if (cachedSess) {
+      state.cashSession = cachedSess;
+      const dot = document.getElementById("balcaoCashDot");
+      const txt = document.getElementById("balcaoCashStatusText");
+      if (dot) { dot.classList.remove("closed"); dot.classList.add("ok"); }
+      if (txt) txt.textContent = `Caixa #${cachedSess.id} (offline)`;
+    }
   }
 }
 
@@ -1638,7 +1787,7 @@ function openCheckoutModal() {
     toast("Adicione ao menos um item no carrinho antes de finalizar.", "error");
     return;
   }
-  if (!state.cashSession) {
+  if (!state.cashSession && state.isOnline !== false && navigator.onLine) {
     toast("O caixa está fechado. Abra o caixa no menu ≡ Operações primeiro.", "error");
     openCashModal();
     return;
@@ -1985,6 +2134,184 @@ function updateCheckoutPayStatus() {
   }
 }
 
+function generateClientSaleId() {
+  const ts = Date.now().toString(36).toUpperCase();
+  const rnd = Math.random().toString(36).slice(2, 7).toUpperCase();
+  return `OFF-${ts}-${rnd}`;
+}
+
+function enqueueOfflineSale(salePayload, meta, emitNfce) {
+  const queue = getOfflineQueue();
+  const entry = {
+    client_sale_id: salePayload.client_sale_id,
+    data_offline: salePayload.data_offline,
+    payload: salePayload,
+    emit_nfce: Boolean(emitNfce),
+    resumo: meta,
+    status: "PENDENTE",
+    erro: null,
+  };
+  queue.push(entry);
+  saveOfflineQueue(queue);
+  // Atualiza estoque local em memória para o caixa refletir imediatamente
+  const cachedProds = readLocalJson(OFFLINE_KEYS.products, state.products);
+  state.products = applyOfflineStockToProducts(cachedProds);
+  const cachedBest = readLocalJson(OFFLINE_KEYS.bestsellers, state.bestsellers);
+  state.bestsellers = applyOfflineStockToProducts(cachedBest);
+  renderBestsellersGrid();
+  return entry;
+}
+
+async function syncOfflineSalesQueue(manual = false) {
+  const queue = getOfflineQueue();
+  if (!queue.length) {
+    if (manual) toast("Nenhuma venda pendente na fila offline.", "info");
+    return { synced: 0, errors: 0 };
+  }
+  if (state.isSyncingOffline) return { synced: 0, errors: 0 };
+  if (!state.token) return { synced: 0, errors: 0 };
+
+  state.isSyncingOffline = true;
+  try {
+    // Testa conectividade rápida antes de enviar lote
+    const ping = await fetch("/health", { cache: "no-store" });
+    if (!ping.ok) throw new Error("Servidor indisponível");
+    updateConnectivityUI(true);
+
+    const res = await api("/caixa/sincronizar-offline", {
+      method: "POST",
+      body: JSON.stringify({
+        abrir_caixa_se_fechado: true,
+        vendas: queue.map((q) => q.payload),
+      }),
+    });
+
+    const resultById = new Map();
+    for (const r of res.resultados || []) {
+      if (r.client_sale_id) resultById.set(r.client_sale_id, r);
+    }
+
+    const remaining = [];
+    let nfceOk = 0;
+    for (const entry of queue) {
+      const r = resultById.get(entry.client_sale_id);
+      if (!r || r.status === "ERRO") {
+        remaining.push({
+          ...entry,
+          status: "ERRO",
+          erro: r?.erro || "Erro desconhecido na sincronização.",
+        });
+      } else if (r.status === "SINCRONIZADA" && entry.emit_nfce && r.sale_id) {
+        try {
+          await api("/fiscal/emitir", {
+            method: "POST",
+            body: JSON.stringify({ sale_id: r.sale_id, modelo: "65" }),
+          });
+          nfceOk += 1;
+        } catch {
+          // Venda já está segura no servidor; NFC-e pode ser emitida depois na aba Notas Fiscais
+        }
+      }
+    }
+
+    saveOfflineQueue(remaining);
+    const totalSynced = (res.sincronizadas || 0) + (res.ja_sincronizadas || 0);
+    if (totalSynced > 0) {
+      const nfceTxt = nfceOk > 0 ? ` (${nfceOk} NFC-e emitida${nfceOk > 1 ? "s" : ""})` : "";
+      toast(`Sincronização concluída: ${totalSynced} venda(s) offline enviada(s) ao sistema${nfceTxt}!`, "ok");
+      await Promise.all([loadCatalogProducts(), loadBestsellers(), refreshCashSession()]);
+      if (!document.getElementById("caixaDrawerBackdrop")?.classList.contains("hidden")) {
+        await loadRecentSalesDrawer();
+      }
+    } else if (manual && res.com_erro > 0) {
+      toast(`${res.com_erro} venda(s) com pendência na sincronização. Abra a Fila Offline para revisar.`, "warn");
+    }
+    return { synced: totalSynced, errors: res.com_erro || 0 };
+  } catch (err) {
+    updateConnectivityUI(false);
+    if (manual) toast("Ainda sem conexão com o servidor. As vendas continuam protegidas na fila offline.", "warn");
+    return { synced: 0, errors: queue.length };
+  } finally {
+    state.isSyncingOffline = false;
+  }
+}
+
+function removeOfflineQueueItem(clientSaleId) {
+  const queue = getOfflineQueue().filter((q) => q.client_sale_id !== clientSaleId);
+  saveOfflineQueue(queue);
+  openOfflineQueueModal();
+  toast("Registro removido da fila local.", "info");
+}
+
+function openOfflineQueueModal() {
+  const queue = getOfflineQueue();
+  const rows = queue
+    .map(
+      (q) => `<tr>
+      <td><code>${escapeHtml(q.client_sale_id)}</code></td>
+      <td>${fmtDate(q.data_offline)}</td>
+      <td class="tabular"><strong>${fmtBRL(q.resumo?.total || 0)}</strong></td>
+      <td>${escapeHtml(q.resumo?.formas || "-")}</td>
+      <td>
+        ${q.status === "ERRO"
+          ? `<span class="badge badge-red">Pendência</span><div class="muted" style="font-size:11px;margin-top:2px;">${escapeHtml(q.erro || "")}</div>`
+          : `<span class="badge badge-amber">Aguardando rede</span>`}
+      </td>
+      <td>
+        <button type="button" class="btn btn-outline btn-sm" onclick="removeOfflineQueueItem('${escapeHtml(q.client_sale_id)}')" title="Descartar da fila local">Remover</button>
+      </td>
+    </tr>`
+    )
+    .join("");
+
+  openModal(
+    `Fila Offline do Caixa (${queue.length})`,
+    `<div class="alert-box ${queue.length ? "alert-warn" : "alert-info"}" style="margin-bottom:12px;">
+      ${queue.length
+        ? "Quando a internet cair, o Caixa continua vendendo normalmente usando o catálogo em cache e salva as vendas aqui. Assim que a conexão voltar, tudo é enviado automaticamente ao servidor sem duplicar vendas."
+        : "Nenhuma venda pendente na fila offline. Tudo já está sincronizado com o sistema geral."}
+    </div>
+    <div class="btn-row" style="margin-bottom:12px;">
+      <button type="button" class="btn btn-primary btn-sm" onclick="syncOfflineSalesQueue(true).then(() => openOfflineQueueModal())" ${queue.length ? "" : "disabled"}>↻ Sincronizar agora</button>
+      <button type="button" class="btn btn-outline btn-sm" onclick="closeModal()">Fechar</button>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Código Offline</th><th>Data/Hora</th><th>Total</th><th>Pagamento</th><th>Status</th><th>Ação</th></tr></thead>
+        <tbody>${rows || '<tr><td colspan="6" class="muted">Fila vazia.</td></tr>'}</tbody>
+      </table>
+    </div>`,
+    true
+  );
+}
+
+function startConnectivityMonitor() {
+  updateConnectivityUI(navigator.onLine);
+  window.addEventListener("online", () => {
+    updateConnectivityUI(true);
+    toast("Conexão restabelecida! Verificando vendas offline...", "info");
+    syncOfflineSalesQueue(false);
+  });
+  window.addEventListener("offline", () => {
+    updateConnectivityUI(false);
+    toast("Sem internet: Caixa entrou em modo contingência offline.", "warn");
+  });
+  setInterval(async () => {
+    if (!state.token) return;
+    const hasPending = getOfflineQueue().length > 0;
+    if (!hasPending && state.isOnline !== false) return;
+    try {
+      const r = await fetch("/health", { cache: "no-store" });
+      if (r.ok) {
+        updateConnectivityUI(true);
+        if (hasPending) await syncOfflineSalesQueue(false);
+      }
+    } catch {
+      updateConnectivityUI(false);
+    }
+  }, 15000);
+}
+
 async function submitCheckoutSale(e) {
   e.preventDefault();
   const desconto_geral_pct = Number(document.getElementById("ckDiscountPct").value || 0);
@@ -2002,26 +2329,40 @@ async function submitCheckoutSale(e) {
     manager_auth_tokens.push(state.checkoutGeneralDiscountAuth.auth_token);
   }
 
+  const totalVenda = getCheckoutTotal();
+  const totalPago = Number(state.checkoutPayments.reduce((a, p) => a + Number(p.valor || 0), 0).toFixed(2));
+  const trocoCalc = Math.max(0, Number((totalPago - totalVenda).toFixed(2)));
+  if (totalPago + 0.01 < totalVenda) {
+    toast(`Pagamento insuficiente. Falta ${fmtBRL(totalVenda - totalPago)}.`, "error");
+    return;
+  }
+
+  const clientSaleId = generateClientSaleId();
+  const nowIso = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 19);
+  const salePayload = {
+    client_sale_id: clientSaleId,
+    data_offline: nowIso,
+    customer_id,
+    desconto_geral_pct,
+    manager_auth_tokens,
+    itens: state.cart.map((it) => ({
+      produto_id: it.produto_id,
+      descricao_avulsa: it.descricao_avulsa,
+      quantidade: it.quantidade,
+      preco_unitario: it.preco_unitario,
+      desconto_item: it.desconto_item,
+    })),
+    pagamentos: state.checkoutPayments.map((p) => ({
+      forma: p.forma,
+      valor: Number(p.valor),
+      parcelas: p.forma === "CREDITO" ? Number(p.parcelas || 1) : 1,
+    })),
+  };
+
   try {
     const sale = await api("/venda", {
       method: "POST",
-      body: JSON.stringify({
-        customer_id,
-        desconto_geral_pct,
-        manager_auth_tokens,
-        itens: state.cart.map((it) => ({
-          produto_id: it.produto_id,
-          descricao_avulsa: it.descricao_avulsa,
-          quantidade: it.quantidade,
-          preco_unitario: it.preco_unitario,
-          desconto_item: it.desconto_item,
-        })),
-        pagamentos: state.checkoutPayments.map((p) => ({
-          forma: p.forma,
-          valor: Number(p.valor),
-          parcelas: p.forma === "CREDITO" ? Number(p.parcelas || 1) : 1,
-        })),
-      }),
+      body: JSON.stringify(salePayload),
     });
 
     let msg = `Venda #${sale.id} concluída (${fmtBRL(sale.total)})${sale.troco > 0 ? ` · Troco: ${fmtBRL(sale.troco)}` : ""}!`;
@@ -2041,6 +2382,27 @@ async function submitCheckoutSale(e) {
     clearBalcaoCart();
     await Promise.all([loadCatalogProducts(), loadBestsellers(), loadCustomersCache()]);
   } catch (err) {
+    if (isNetworkFailure(err)) {
+      const formasTxt = state.checkoutPayments.map((p) => p.forma).join(" + ");
+      enqueueOfflineSale(
+        salePayload,
+        {
+          total: totalVenda,
+          troco: trocoCalc,
+          itens_count: state.cart.length,
+          formas: formasTxt,
+          operador: state.user?.username || "operador",
+        },
+        emitirNfce
+      );
+      toast(
+        `Sem internet: venda ${clientSaleId} (${fmtBRL(totalVenda)}) salva offline${trocoCalc > 0 ? ` · Troco: ${fmtBRL(trocoCalc)}` : ""}! Será sincronizada ao reconectar.`,
+        "warn"
+      );
+      closeModal();
+      clearBalcaoCart();
+      return;
+    }
     toast(err.message, "error");
   }
 }
@@ -2066,22 +2428,35 @@ async function runPriceLookup() {
   const box = document.getElementById("plResult");
   try {
     const items = await api(`/caixa/consulta-preco?q=${encodeURIComponent(q)}`);
-    if (!items.length) {
-      box.innerHTML = `<div class="muted">Nenhum produto encontrado para "${escapeHtml(q)}".</div>`;
+    renderPriceLookupItems(box, q, items);
+  } catch (err) {
+    if (isNetworkFailure(err) && state.products.length) {
+      const ql = q.toLowerCase();
+      const localItems = state.products
+        .filter((p) => p.nome.toLowerCase().includes(ql) || (p.ean || "").toLowerCase().includes(ql) || (p.codigo_interno || "").toLowerCase().includes(ql))
+        .slice(0, 15)
+        .map((p) => ({ ...p, promocao_ativa: Boolean(p.preco_promocional && p.preco_efetivo < p.preco_venda) }));
+      renderPriceLookupItems(box, q, localItems, true);
       return;
     }
-    box.innerHTML = `<table><thead><tr><th>Produto</th><th>EAN</th><th>Normal</th><th>Efetivo</th><th>Estoque</th></tr></thead><tbody>
-      ${items.map((p) => `<tr>
-        <td><strong>${escapeHtml(p.nome)}</strong> ${p.promocao_ativa ? '<span class="badge badge-amber">PROMO</span>' : ""}</td>
-        <td>${escapeHtml(p.ean || p.codigo_interno || "-")}</td>
-        <td class="tabular">${fmtBRL(p.preco_venda)}</td>
-        <td class="tabular"><strong>${fmtBRL(p.preco_efetivo)}</strong></td>
-        <td class="tabular">${p.estoque_atual} ${escapeHtml(p.unidade)}</td>
-      </tr>`).join("")}
-    </tbody></table>`;
-  } catch (err) {
     toast(err.message, "error");
   }
+}
+
+function renderPriceLookupItems(box, q, items, fromCache = false) {
+  if (!items.length) {
+    box.innerHTML = `<div class="muted">Nenhum produto encontrado para "${escapeHtml(q)}".</div>`;
+    return;
+  }
+  box.innerHTML = `${fromCache ? '<div class="alert-box alert-warn" style="margin-bottom:8px;">Consulta via catálogo em cache (modo offline).</div>' : ""}<table><thead><tr><th>Produto</th><th>EAN</th><th>Normal</th><th>Efetivo</th><th>Estoque</th></tr></thead><tbody>
+    ${items.map((p) => `<tr>
+      <td><strong>${escapeHtml(p.nome)}</strong> ${p.promocao_ativa ? '<span class="badge badge-amber">PROMO</span>' : ""}</td>
+      <td>${escapeHtml(p.ean || p.codigo_interno || "-")}</td>
+      <td class="tabular">${fmtBRL(p.preco_venda)}</td>
+      <td class="tabular"><strong>${fmtBRL(p.preco_efetivo)}</strong></td>
+      <td class="tabular">${p.estoque_atual} ${escapeHtml(p.unidade)}</td>
+    </tr>`).join("")}
+  </tbody></table>`;
 }
 
 async function openCaixaDrawer() {
@@ -2447,14 +2822,27 @@ async function initApp() {
   registerPwaSw();
   startBalcaoClock();
   setupScannerInput();
+  startConnectivityMonitor();
   await loadPublicStoreSettings();
 
   if (state.token) {
     try {
       state.user = await api("/auth/me");
+      writeLocalJson(OFFLINE_KEYS.user, state.user);
       await bootstrapAfterLogin();
-    } catch {
-      logout(true);
+      if (getOfflineQueue().length > 0) {
+        syncOfflineSalesQueue(false);
+      }
+    } catch (err) {
+      const cachedUser = readLocalJson(OFFLINE_KEYS.user, null);
+      if (isNetworkFailure(err) && cachedUser) {
+        state.user = cachedUser;
+        updateConnectivityUI(false);
+        await bootstrapAfterLogin();
+        toast("Iniciado em modo contingência offline (usando dados em cache).", "warn");
+      } else {
+        logout(true);
+      }
     }
   } else {
     showOnlyView("loginView");

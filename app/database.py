@@ -54,6 +54,7 @@ def ensure_schema_migrations(target_engine=None) -> None:
         ("products", "vendido_por_peso", "BOOLEAN NOT NULL DEFAULT 0"),
         ("products", "codigo_balanca", "VARCHAR(10)"),
         ("sales", "customer_id", "INTEGER REFERENCES customers(id)"),
+        ("sales", "client_sale_id", "VARCHAR(80)"),
         ("sale_items", "descricao_avulsa", "VARCHAR(200)"),
         ("fiscal_documents", "motivo_recusa", "VARCHAR(255)"),
         ("fiscal_groups", "aliquota_zero_pis_cofins", "BOOLEAN NOT NULL DEFAULT 0"),
@@ -68,6 +69,10 @@ def ensure_schema_migrations(target_engine=None) -> None:
             existing_cols = {row[1] for row in conn.exec_driver_sql(f"PRAGMA table_info({table})").fetchall()}
             if existing_cols and column not in existing_cols:
                 conn.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {column} {col_def}")
+        conn.exec_driver_sql(
+            "CREATE UNIQUE INDEX IF NOT EXISTS ix_sales_client_sale_id_unique "
+            "ON sales (client_sale_id) WHERE client_sale_id IS NOT NULL"
+        )
 
 
 def init_db() -> None:

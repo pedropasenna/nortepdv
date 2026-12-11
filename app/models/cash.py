@@ -55,6 +55,7 @@ class Sale(Base):
     total: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     status: Mapped[str] = mapped_column(String(20), nullable=False, default=SaleStatus.CONCLUIDA.value, index=True)
     motivo_cancelamento: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    client_sale_id: Mapped[str | None] = mapped_column(String(80), nullable=True, unique=True, index=True)
 
     session: Mapped["CashSession"] = relationship("CashSession", back_populates="sales")
     items: Mapped[list["SaleItem"]] = relationship("SaleItem", back_populates="sale", cascade="all, delete-orphan")
