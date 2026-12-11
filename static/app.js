@@ -30,7 +30,6 @@ const state = {
   user: null,
   module: "login", // login | hub | balcao | gestao
   activeTab: "painel",
-  viewMode: localStorage.getItem("nortepdv_view_mode") || "dono", // dono | contador
   storeSettings: null,
   cashSession: null,
   products: [],
@@ -606,16 +605,6 @@ function applyRoleNavigation() {
   if (btnBalcao) btnBalcao.classList.toggle("hidden", !hasBalcao);
   if (btnHub) btnHub.classList.toggle("hidden", !(hasBalcao && hasGestao));
   if (btnLogout) btnLogout.classList.toggle("hidden", hasBalcao);
-
-  const viewToggle = document.getElementById("viewModeToggle");
-  if (viewToggle) {
-    viewToggle.classList.toggle("hidden", role !== "ADMIN");
-  }
-  if (role === "CONTADOR") {
-    setViewMode("contador", true);
-  } else if (role === "GERENTE") {
-    setViewMode("dono", true);
-  }
 
   const usersCard = document.getElementById("lojaUsersCard");
   if (usersCard) {
@@ -1822,27 +1811,8 @@ document.querySelectorAll("#gestaoNav .nav-item").forEach((btn) => {
   btn.addEventListener("click", () => switchTab(btn.getAttribute("data-tab")));
 });
 
-function setViewMode(mode, silent = false) {
-  const safe = mode === "contador" ? "contador" : "dono";
-  state.viewMode = safe;
-  localStorage.setItem("nortepdv_view_mode", safe);
-  document.documentElement.setAttribute("data-view-mode", safe);
-  document.querySelectorAll("#viewModeToggle .view-mode-btn").forEach((b) => {
-    b.classList.toggle("active", b.getAttribute("data-vmode") === safe);
-  });
-  if (!silent) {
-    toast(
-      safe === "contador"
-        ? "Modo Contador ativado: detalhes fiscais (CST, NCM, Tema 69, fechamento e cruzamento) em destaque."
-        : "Modo Dono ativado: visão direta focada em vendas, lucro real, giro e caixa.",
-      "info"
-    );
-  }
-}
-
 async function initApp() {
   document.getElementById("loginGreeting").textContent = `${greetingText()}. Vamos abrir o caixa?`;
-  setViewMode(state.viewMode, true);
   initThemeSwitchers();
   initLoginPhotoGallery();
   initLoginMascot();

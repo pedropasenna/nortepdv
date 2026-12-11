@@ -1901,7 +1901,7 @@ async function loadApuracaoMensal() {
           </tbody>
         </table>
       </div>
-      <div class="muted contador-tech-only" style="margin-top:8px;">${escapeHtml(ref26.observacao || "")}</div>
+      <div class="muted" style="margin-top:8px;">${escapeHtml(ref26.observacao || "")}</div>
     `;
   } catch (err) {
     box.innerHTML = `<div class="muted">${escapeHtml(err.message)}</div>`;
