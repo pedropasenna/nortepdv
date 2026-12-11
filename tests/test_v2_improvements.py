@@ -73,7 +73,7 @@ def test_store_settings_fiscal_health_and_groups(test_env):
     assert client.get(f"/produtos/{p['id']}", headers=gerente).json()["fiscal_group_id"] == bebida_grp["id"]
 
 
-def test_fiado_diverso_bestsellers_dashboard_and_livro_caixa_saldo_anterior(test_env):
+def test_customers_fiado_blocked_diverso_bestsellers_dashboard_and_livro_caixa_saldo_anterior(test_env):
     client = test_env["client"]
     gerente = login_headers(client, "gerente", "gerente123")
 
@@ -81,7 +81,7 @@ def test_fiado_diverso_bestsellers_dashboard_and_livro_caixa_saldo_anterior(test
     cust = client.post(
         "/clientes",
         headers=gerente,
-        json={"nome": "Maria Silva", "cpf_cnpj": "123.456.789-00", "telefone": "(11) 99999-0000", "limite_credito": 300.0},
+        json={"nome": "Maria Silva", "cpf_cnpj": "123.456.789-00", "telefone": "(11) 99999-0000"},
     ).json()
     prod = client.post(
         "/produtos",
@@ -89,8 +89,21 @@ def test_fiado_diverso_bestsellers_dashboard_and_livro_caixa_saldo_anterior(test
         json={"nome": "Cafe Torrado 500g", "ean": "7891112223334", "custo_atual": 12.0, "preco_venda": 20.0, "estoque_atual": 15, "estoque_minimo": 5},
     ).json()
 
-    # 2. Abre caixa e faz venda com item normal + Produto Diverso (avulso) + pagamento dividido (PIX + FIADO)
+    # 2. Abre caixa e confirma que pagamento FIADO é rejeitado com HTTP 400
     client.post("/caixa/abrir", headers=gerente, json={"valor_inicial": 50.0})
+    blocked_fiado = client.post(
+        "/venda",
+        headers=gerente,
+        json={
+            "customer_id": cust["id"],
+            "itens": [{"produto_id": prod["id"], "quantidade": 1}],
+            "pagamentos": [{"forma": "FIADO", "valor": 20.0}],
+        },
+    )
+    assert blocked_fiado.status_code == 400
+    assert "FIADO" in blocked_fiado.json()["detail"].upper()
+
+    # 3. Faz venda com item normal + Produto Diverso (avulso) + pagamento dividido (PIX + DINHEIRO)
     sale_r = client.post(
         "/venda",
         headers=gerente,
@@ -102,7 +115,7 @@ def test_fiado_diverso_bestsellers_dashboard_and_livro_caixa_saldo_anterior(test
             ],
             "pagamentos": [
                 {"forma": "PIX", "valor": 20.0},
-                {"forma": "FIADO", "valor": 30.0},
+                {"forma": "DINHEIRO", "valor": 30.0},
             ],
         },
     )
@@ -120,22 +133,16 @@ def test_fiado_diverso_bestsellers_dashboard_and_livro_caixa_saldo_anterior(test
     best = client.get("/caixa/mais-vendidos", headers=gerente).json()
     assert any(b["id"] == prod["id"] for b in best)
 
-    # 3. Verifica resumo de Clientes/Fiado e recebe pagamento parcial/total
+    # 4. Verifica resumo e histórico de compras do cliente (sem rotas de fiado)
     resumo = client.get("/clientes/resumo", headers=gerente).json()
-    assert resumo["total_na_rua"] == 30.0
-    assert resumo["clientes_devendo"] == 1
+    assert resumo["total_cadastrados"] == 1
+    assert resumo["com_documento"] == 1
 
-    extrato = client.get(f"/clientes/{cust['id']}/fiado", headers=gerente).json()
-    rec_id = extrato["fiados"][0]["id"]
-    rec_pay = client.post(
-        f"/clientes/fiado/{rec_id}/receber",
-        headers=gerente,
-        json={"valor": 30.0, "forma_pagamento": "DINHEIRO", "cobrar_juros": True},
-    )
-    assert rec_pay.status_code == 200, rec_pay.text
-    assert rec_pay.json()["status_fiado"] == "PAGO"
+    hist = client.get(f"/clientes/{cust['id']}/compras", headers=gerente).json()
+    assert hist["total_compras"] == 1
+    assert hist["total_gasto"] == 50.0
 
-    # 4. Livro Caixa: hoje deve conter VENDA (R$ 20 PIX) + RECEBIMENTO_FIADO (R$ 30); amanhã deve transportar saldo_anterior = 50.0
+    # 5. Livro Caixa: hoje deve conter VENDA (R$ 50); amanhã deve transportar saldo_anterior = 50.0
     hoje = date.today()
     lc_today = client.get(
         f"/financeiro/livro-caixa?data_inicio={hoje.isoformat()}&data_fim={hoje.isoformat()}",
@@ -143,7 +150,6 @@ def test_fiado_diverso_bestsellers_dashboard_and_livro_caixa_saldo_anterior(test
     ).json()
     assert lc_today["saldo_anterior"] == 0.0
     assert lc_today["total_entradas"] == 50.0
-    assert any(l["origem"] == "RECEBIMENTO_FIADO" for l in lc_today["lancamentos"])
 
     amanha = hoje + timedelta(days=1)
     lc_tomorrow = client.get(
@@ -153,10 +159,12 @@ def test_fiado_diverso_bestsellers_dashboard_and_livro_caixa_saldo_anterior(test
     assert lc_tomorrow["saldo_anterior"] == 50.0
     assert lc_tomorrow["saldo_final"] == 50.0
 
-    # 5. Painel Gerencial com gráficos e Busca Global (Ctrl+K)
+    # 6. Painel Gerencial com gráficos, KPI de estoque e Busca Global (Ctrl+K)
     painel = client.get("/painel?periodo=30d", headers=gerente).json()
     assert painel["kpis"]["faturado"] == 50.0
     assert painel["kpis"]["vendas"] == 1
+    assert painel["kpis"]["valor_estoque_venda"] > 0
+    assert "fiado_a_receber" not in painel["kpis"]
     assert len(painel["faturamento_por_dia"]) == 30
     assert len(painel["movimento_por_hora"]) == 17
 
@@ -284,7 +292,7 @@ def test_operador_balcao_only_and_gestao_restricted_to_gerente_admin(test_env):
         "/painel?periodo=30d",
         "/busca-global?q=agua",
         "/clientes/resumo",
-        f"/clientes/{cust['id']}/fiado",
+        f"/clientes/{cust['id']}/compras",
         "/produtos/resumo-estoque",
         "/produtos/estoque-baixo",
         f"/produtos/{prod['id']}/lotes",
@@ -342,7 +350,7 @@ def test_operador_balcao_only_and_gestao_restricted_to_gerente_admin(test_env):
         json={
             "customer_id": cust["id"],
             "itens": [{"produto_id": prod["id"], "quantidade": 2}],
-            "pagamentos": [{"forma": "FIADO", "valor": 6.0}],
+            "pagamentos": [{"forma": "PIX", "valor": 6.0}],
         },
     )
     assert r_sale.status_code == 201, r_sale.text

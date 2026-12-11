@@ -201,7 +201,7 @@
           <div>
             <div class="hub-key"><span class="kbd">1</span> Atalho de teclado</div>
             <h2>Balcão</h2>
-            <p>Passar as compras com leitor de código de barras, cobrar (inclusive fiado e pagamento dividido) e emitir a nota. É a tela limpa do dia inteiro.</p>
+            <p>Passar as compras com leitor de código de barras, cobrar (inclusive pagamento dividido e troco) e emitir a nota. É a tela limpa do dia inteiro.</p>
           </div>
           <div class="hub-card-cta">Abrir Balcão →</div>
         </button>
@@ -210,7 +210,7 @@
           <div>
             <div class="hub-key"><span class="kbd">2</span> Atalho de teclado</div>
             <h2>Gestão</h2>
-            <p>Conferir o painel com gráficos, cuidar do estoque, validade FEFO, cobrar o fiado, importar NF-e, fechar DRE e baixar o pacote do contador.</p>
+            <p>Conferir o painel com gráficos, cuidar do estoque, validade FEFO, importar NF-e, fechar DRE e baixar o pacote do contador.</p>
           </div>
           <div class="hub-card-cta">Abrir Gestão →</div>
         </button>
@@ -423,7 +423,7 @@
         </button>
         <button type="button" class="nav-item" data-tab="clientes">
           <span class="nav-icon">◎</span>
-          <span class="nav-texts"><span class="nav-title">Clientes</span><span class="nav-sub">Cadastro e fiado</span></span>
+          <span class="nav-texts"><span class="nav-title">Clientes</span><span class="nav-sub">Cadastro e histórico</span></span>
         </button>
         <button type="button" class="nav-item" data-tab="produtos">
           <span class="nav-icon">◰</span>
@@ -650,14 +650,14 @@
           </div>
         </section>
 
-        <!-- 2. CLIENTES & FIADO -->
+        <!-- 2. CLIENTES -->
         <section id="tab-clientes" class="tab-panel">
           <div id="clientesKpis" class="grid-4" style="margin-bottom:16px;"></div>
           <div class="card">
             <div class="card-header">
               <div>
-                <div class="card-title">Clientes &amp; Crediário (Fiado)</div>
-                <div class="card-subtitle">Quem deve aparece primeiro, e quem deve mais aparece antes. Clique no cliente para receber ou ver o extrato.</div>
+                <div class="card-title">Cadastro de Clientes</div>
+                <div class="card-subtitle">Cadastre clientes para identificar vendas (CPF/CNPJ na nota) e acompanhar o histórico de compras.</div>
               </div>
               <button type="button" class="btn btn-primary btn-sm" onclick="openNewCustomerModal()">+ Novo cliente</button>
             </div>
@@ -665,15 +665,13 @@
               <input id="clientesSearch" type="text" placeholder="Procurar por nome, telefone ou CPF/CNPJ..." style="max-width:340px;" oninput="loadClientes()" />
               <div class="pill-tabs" id="clientesFilterTabs">
                 <button type="button" class="pill-tab active" data-cfilter="ativos" onclick="setClientesFilter('ativos')">Ativos</button>
-                <button type="button" class="pill-tab" data-cfilter="inadimplentes" onclick="setClientesFilter('inadimplentes')">Em atraso</button>
-                <button type="button" class="pill-tab" data-cfilter="devendo" onclick="setClientesFilter('devendo')">Devendo</button>
                 <button type="button" class="pill-tab" data-cfilter="arquivados" onclick="setClientesFilter('arquivados')">Arquivados</button>
               </div>
             </div>
             <div class="table-wrap">
               <table>
                 <thead>
-                  <tr><th>Cliente</th><th>Telefone</th><th>Limite</th><th>Deve (c/ juros)</th><th>Situação</th><th>Ações</th></tr>
+                  <tr><th>Cliente</th><th>Telefone</th><th>Endereço / Obs.</th><th>Situação</th><th>Ações</th></tr>
                 </thead>
                 <tbody id="clientesBody"></tbody>
               </table>
@@ -1125,7 +1123,7 @@
             <div class="card-header">
               <div>
                 <div class="card-title">Livro Caixa (com saldo transportado do mês anterior)</div>
-                <div class="card-subtitle">Entradas de vendas, recebimentos de fiado, suprimentos, sangrias e pagamentos de contas em ordem cronológica.</div>
+                <div class="card-subtitle">Entradas de vendas, suprimentos, sangrias e pagamentos de contas em ordem cronológica.</div>
               </div>
               <div class="btn-row">
                 <input id="lcInicio" type="date" style="width:150px;" />
@@ -1213,15 +1211,6 @@
                   <label>Aviso de validade (dias antes)</label>
                   <input id="ruleValidadeDias" type="number" min="1" max="180" />
                   <span class="field-help">Janela padrão da tela Validade e dos alertas do Painel.</span>
-                </div>
-                <div class="field">
-                  <label>Juros do fiado atrasado (% ao mês)</label>
-                  <input id="ruleJurosFiado" type="number" step="0.1" min="0" />
-                  <span class="field-help">Juro composto por dia de atraso (0 para não cobrar).</span>
-                </div>
-                <div class="field">
-                  <label>Prazo padrão do fiado (dias)</label>
-                  <input id="rulePrazoFiado" type="number" min="1" max="365" />
                 </div>
               </div>
 

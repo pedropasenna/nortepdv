@@ -11,7 +11,7 @@ const THEMES = {
 const TAB_META = {
   painel: { title: "Painel", sub: "O movimento, projeção e lucro do período" },
   caixas: { title: "Caixas", sub: "Operadores, turnos abertos e quebra de caixa" },
-  clientes: { title: "Clientes", sub: "Cadastro e fiado" },
+  clientes: { title: "Clientes", sub: "Cadastro e histórico" },
   produtos: { title: "Produtos", sub: "Preço, custo, balança e cadastro" },
   estoque: { title: "Estoque", sub: "O que entrou e o que saiu" },
   validade: { title: "Validade", sub: "Lotes perto de vencer e giro de vendas" },
@@ -1143,7 +1143,7 @@ function openCheckoutModal() {
           <input id="ckDiscountPct" type="number" step="0.5" min="0" max="100" value="0" oninput="recalcCheckoutModal()" />
         </div>
         <div class="field">
-          <label>Cliente (obrigatório para FIADO)</label>
+          <label>Cliente (opcional · CPF/CNPJ na nota)</label>
           <select id="ckCustomerId">
             <option value="">Consumidor não identificado</option>
             ${custOpts}
@@ -1168,7 +1168,7 @@ function openCheckoutModal() {
 
       <div style="margin-bottom:12px;">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
-          <strong style="font-size:13.5px;">Formas de Pagamento (aceita dividido &amp; FIADO)</strong>
+          <strong style="font-size:13.5px;">Formas de Pagamento (aceita pagamento dividido)</strong>
           <button type="button" class="btn btn-outline btn-sm" onclick="addCheckoutPaymentRow()">+ Dividir pagamento</button>
         </div>
         <div id="ckPaymentsList"></div>
@@ -1283,7 +1283,7 @@ function renderCheckoutPayments() {
       (p, i) => `
     <div style="display:grid;grid-template-columns:1.3fr 1fr 0.7fr auto;gap:8px;margin-bottom:8px;align-items:center;">
       <select onchange="state.checkoutPayments[${i}].forma=this.value;renderCheckoutPayments();">
-        ${["PIX", "DINHEIRO", "DEBITO", "CREDITO", "FIADO", "VALE"]
+        ${["PIX", "DINHEIRO", "DEBITO", "CREDITO", "VALE"]
           .map((f) => `<option value="${f}" ${p.forma === f ? "selected" : ""}>${f}</option>`)
           .join("")}
       </select>
@@ -1347,12 +1347,6 @@ async function submitCheckoutSale(e) {
   const emitirNfce = Boolean(document.getElementById("ckEmitNfce").checked);
   const manager_username = document.getElementById("ckMgrUser")?.value.trim() || null;
   const manager_password = document.getElementById("ckMgrPass")?.value || null;
-
-  const hasFiado = state.checkoutPayments.some((p) => p.forma === "FIADO");
-  if (hasFiado && !customer_id) {
-    toast("Selecione um cliente para lançar pagamento no FIADO.", "error");
-    return;
-  }
 
   try {
     const sale = await api("/venda", {
@@ -1655,7 +1649,7 @@ function renderCmdKResults(q, remote = null) {
       html += `<div class="cmdk-group-title">Clientes</div>`;
       html += remote.clientes
         .map(
-          (c) => `<button type="button" class="cmdk-item" onclick="goToGestaoTab('clientes');openCustomerStatementModal(${c.id});"><span><strong>${escapeHtml(c.nome)}</strong> <span class="muted">${escapeHtml(c.telefone || c.cpf_cnpj || "")}</span></span><span class="badge badge-blue">Ver fiado</span></button>`
+          (c) => `<button type="button" class="cmdk-item" onclick="goToGestaoTab('clientes');openCustomerHistoryModal(${c.id});"><span><strong>${escapeHtml(c.nome)}</strong> <span class="muted">${escapeHtml(c.telefone || c.cpf_cnpj || "")}</span></span><span class="badge badge-blue">Ver histórico</span></button>`
         )
         .join("");
     }

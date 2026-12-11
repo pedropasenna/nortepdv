@@ -163,10 +163,9 @@ def get_dashboard_data(db: Session, periodo: str = "30d") -> dict[str, Any]:
         for h in range(6, 23)
     ]
 
-    fiado_resumo = get_customers_summary(db)
     st = get_or_create_store_settings(db)
 
-    # Alertas operacionais rápidos
+    # Alertas operacionais rápidos e valor em estoque
     active_prods = (
         db.query(Product)
         .filter(
@@ -177,6 +176,8 @@ def get_dashboard_data(db: Session, periodo: str = "30d") -> dict[str, Any]:
     )
     estoque_baixo = sum(1 for p in active_prods if 0 < p.estoque_atual <= p.estoque_minimo)
     estoque_zerado = sum(1 for p in active_prods if p.estoque_atual <= 0)
+    valor_estoque_venda = round(sum(max(0.0, p.estoque_atual) * p.preco_venda for p in active_prods), 2)
+    valor_estoque_custo = round(sum(max(0.0, p.estoque_atual) * p.custo_atual for p in active_prods), 2)
 
     limite_val = hoje + timedelta(days=st.dias_aviso_validade)
     lotes_alerta = (
@@ -263,9 +264,9 @@ def get_dashboard_data(db: Session, periodo: str = "30d") -> dict[str, Any]:
             "ticket_medio": ticket_medio,
             "ticket_anterior": prev_ticket,
             "variacao_ticket_pct": _pct_delta(ticket_medio, prev_ticket),
-            "fiado_a_receber": fiado_resumo["total_na_rua"],
-            "fiado_clientes": fiado_resumo["clientes_devendo"],
-            "fiado_em_atraso": fiado_resumo["clientes_em_atraso"],
+            "valor_estoque_venda": valor_estoque_venda,
+            "valor_estoque_custo": valor_estoque_custo,
+            "total_produtos_ativos": len(active_prods),
             "lucro_liquido_dre_mes": dre_atual["lucro_liquido"],
             "receita_dre_mes": dre_atual["receita_total"],
         },
@@ -288,7 +289,6 @@ def get_dashboard_data(db: Session, periodo: str = "30d") -> dict[str, Any]:
             "estoque_zerado": estoque_zerado,
             "lotes_validade": lotes_alerta,
             "contas_vencidas": contas_vencidas,
-            "fiado_atrasado": fiado_resumo["clientes_em_atraso"],
         },
     }
 

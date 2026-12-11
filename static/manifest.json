@@ -1,7 +1,7 @@
 {
   "name": "NortePDV — Sistema PDV Offline-First",
   "short_name": "NortePDV",
-  "description": "Frente de Caixa rápida, Estoque FEFO, Validade, Fiado, NF-e, DRE e Gestão Offline-First.",
+  "description": "Frente de Caixa rápida, Estoque FEFO, Validade, NF-e, DRE e Gestão Offline-First.",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#E9F8F2",

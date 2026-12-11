@@ -126,36 +126,66 @@ def list_customers(
     elif filtro == "devendo":
         rows = [r for r in rows if r["saldo_devedor"] > 0]
 
-    # Quem deve mais e tem mais atraso aparece primeiro
-    rows.sort(key=lambda r: (-r["total_com_juros"], -r["dias_atraso"], r["nome"].lower()))
+    # 4. Ordena alfabeticamente pelo nome
+    rows.sort(key=lambda r: r["nome"].lower())
     return rows
 
 
 def get_customers_summary(db: Session) -> dict[str, Any]:
-    """Retorna KPIs do crediário/fiado: total na rua, clientes devendo, em atraso e recebidos no mês."""
-    rows = list_customers(db, filtro="ativos")
-    total_na_rua = round(sum(r["saldo_devedor"] for r in rows), 2)
-    total_juros = round(sum(r["juros_acumulados"] for r in rows), 2)
-    clientes_devendo = sum(1 for r in rows if r["saldo_devedor"] > 0)
-    clientes_em_atraso = sum(1 for r in rows if r["dias_atraso"] > 0)
-
-    hoje = date.today()
-    inicio_mes = datetime(hoje.year, hoje.month, 1, 0, 0, 0)
-    pagos_mes = (
-        db.query(CreditPayment)
-        .filter(CreditPayment.data_pagamento >= inicio_mes)
-        .all()
-    )
-    recebido_mes = round(sum(p.valor for p in pagos_mes), 2)
+    """Retorna KPIs do cadastro de clientes da loja."""
+    all_customers = db.query(Customer).all()
+    ativos = [c for c in all_customers if c.ativo]
+    arquivados = [c for c in all_customers if not c.ativo]
+    com_doc = sum(1 for c in ativos if (c.cpf_cnpj or "").strip())
+    com_tel = sum(1 for c in ativos if (c.telefone or "").strip())
 
     return {
-        "total_na_rua": total_na_rua,
-        "total_juros_atraso": total_juros,
-        "total_com_juros": round(total_na_rua + total_juros, 2),
-        "clientes_devendo": clientes_devendo,
-        "clientes_em_atraso": clientes_em_atraso,
-        "total_cadastrados": len(rows),
-        "recebido_mes": recebido_mes,
+        "total_cadastrados": len(ativos),
+        "arquivados": len(arquivados),
+        "com_documento": com_doc,
+        "com_telefone": com_tel,
+    }
+
+
+def get_customer_sales_history(db: Session, customer_id: int) -> dict[str, Any]:
+    """Retorna os dados do cliente e o histórico de compras vinculadas a ele."""
+    from app.models.cash import Sale
+
+    customer = db.query(Customer).filter(Customer.id == customer_id).first()
+    if customer is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Cliente não encontrado.")
+
+    sales = (
+        db.query(Sale)
+        .filter(Sale.customer_id == customer_id)
+        .order_by(Sale.data.desc())
+        .limit(50)
+        .all()
+    )
+    total_gasto = round(sum(s.total for s in sales if s.status == "CONCLUIDA"), 2)
+    return {
+        "cliente": {
+            "id": customer.id,
+            "nome": customer.nome,
+            "cpf_cnpj": customer.cpf_cnpj,
+            "telefone": customer.telefone,
+            "email": customer.email,
+            "endereco": customer.endereco,
+            "observacoes": customer.observacoes,
+            "ativo": customer.ativo,
+        },
+        "total_compras": sum(1 for s in sales if s.status == "CONCLUIDA"),
+        "total_gasto": total_gasto,
+        "vendas": [
+            {
+                "id": s.id,
+                "data": s.data.isoformat(),
+                "total": round(s.total, 2),
+                "status": s.status,
+                "formas": ", ".join(sorted({p.forma for p in s.payments})) or "-",
+            }
+            for s in sales
+        ],
     }
 
 

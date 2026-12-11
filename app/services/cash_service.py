@@ -26,7 +26,6 @@ from app.models.product import Product, ProductStatus, ProductType, StockMovemen
 from app.models.user import User
 from app.schemas.cash import SaleCreateRequest
 from app.services.audit_service import log_audit
-from app.services.customer_service import create_fiado_receivable
 from app.services.stock_service import (
     consume_stock_fefo,
     get_effective_price,
@@ -341,10 +340,10 @@ def create_sale(db: Session, payload: SaleCreateRequest, user: User) -> dict[str
         )
 
     total_fiado = round(sum(p.valor for p in payload.pagamentos if p.forma.upper() == "FIADO"), 2)
-    if total_fiado > 0 and payload.customer_id is None:
+    if total_fiado > 0:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Para vender no FIADO, selecione um cliente cadastrado (customer_id).",
+            detail="Venda no FIADO está desabilitada. Utilize PIX, DINHEIRO, DEBITO, CREDITO ou VALE.",
         )
     if payload.customer_id is not None:
         cust = db.query(Customer).filter(Customer.id == payload.customer_id, Customer.ativo.is_(True)).first()
@@ -397,15 +396,6 @@ def create_sale(db: Session, payload: SaleCreateRequest, user: User) -> dict[str
                 valor=round(pay.valor, 2),
                 parcelas=pay.parcelas,
             )
-        )
-
-    if total_fiado > 0 and payload.customer_id is not None:
-        create_fiado_receivable(
-            db,
-            customer_id=payload.customer_id,
-            valor=total_fiado,
-            descricao=f"Compra no Balcão — Venda #{sale.id}",
-            sale_id=sale.id,
         )
 
     if discount_exceeded:

@@ -114,10 +114,10 @@ async function loadPainel(period = null) {
         <div class="kpi-val tabular">${fmtBRL(k.ticket_medio)}</div>
         ${deltaHtml(k.variacao_ticket_pct)}
       </div>
-      <div class="kpi" style="cursor:pointer;" onclick="switchTab('clientes')">
-        <div class="kpi-label">Fiado a receber</div>
-        <div class="kpi-val tabular">${fmtBRL(k.fiado_a_receber)}</div>
-        <div class="kpi-desc">${k.fiado_clientes} cliente(s) devendo · <strong>${k.fiado_em_atraso} em atraso</strong></div>
+      <div class="kpi" style="cursor:pointer;" onclick="switchTab('estoque')">
+        <div class="kpi-label">Estoque em prateleira</div>
+        <div class="kpi-val tabular">${fmtBRL(k.valor_estoque_venda || 0)}</div>
+        <div class="kpi-desc">${k.total_produtos_ativos || 0} produto(s) ativos · Custo <strong>${fmtBRL(k.valor_estoque_custo || 0)}</strong></div>
       </div>
     `;
 
@@ -165,7 +165,6 @@ async function loadPainel(period = null) {
     if (al.estoque_zerado > 0) alerts.push(`<button type="button" class="btn btn-danger btn-sm" onclick="setProdutosFilter('zerado');switchTab('produtos');">! ${al.estoque_zerado} produto(s) zerado(s)</button>`);
     if (al.estoque_baixo > 0) alerts.push(`<button type="button" class="btn btn-outline btn-sm" onclick="setProdutosFilter('baixo');switchTab('produtos');">${al.estoque_baixo} abaixo do mínimo</button>`);
     if (al.contas_vencidas > 0) alerts.push(`<button type="button" class="btn btn-danger btn-sm" onclick="switchTab('financeiro');switchFinSub('contas');">${al.contas_vencidas} conta(s) a pagar vencida(s)</button>`);
-    if (al.fiado_atrasado > 0) alerts.push(`<button type="button" class="btn btn-outline btn-sm" onclick="setClientesFilter('inadimplentes');switchTab('clientes');">${al.fiado_atrasado} fiado(s) em atraso</button>`);
 
     document.getElementById("painelAlertStrip").innerHTML = alerts.length
       ? `<div class="alert-box alert-warn" style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;"><strong>Atenção hoje na loja:</strong><div class="btn-row">${alerts.join("")}</div></div>`
@@ -198,7 +197,7 @@ async function loadPainel(period = null) {
   }
 }
 
-/* ======================== 2. CLIENTES & FIADO ======================== */
+/* ======================== 2. CLIENTES (CADASTRO E HISTÓRICO) ======================== */
 function setClientesFilter(f) {
   state.clientesFilter = f;
   document.querySelectorAll("#clientesFilterTabs .pill-tab").forEach((b) => {
@@ -217,15 +216,15 @@ async function loadClientes() {
     state.customers = rows;
 
     document.getElementById("clientesKpis").innerHTML = `
-      <div class="kpi"><div class="kpi-label">Na rua (a receber)</div><div class="kpi-val tabular">${fmtBRL(resumo.total_na_rua)}</div><div class="kpi-desc">${resumo.clientes_devendo} cliente(s) devem à loja.</div></div>
-      <div class="kpi"><div class="kpi-label">Em atraso</div><div class="kpi-val tabular" style="color:${resumo.clientes_em_atraso > 0 ? "var(--danger)" : "var(--success)"};">${resumo.clientes_em_atraso}</div><div class="kpi-desc">Passaram da data combinada (+ ${fmtBRL(resumo.total_juros_atraso)} juros).</div></div>
-      <div class="kpi"><div class="kpi-label">Recebido no mês</div><div class="kpi-val tabular" style="color:var(--success);">${fmtBRL(resumo.recebido_mes)}</div><div class="kpi-desc">Entrou automaticamente no Livro Caixa.</div></div>
-      <div class="kpi"><div class="kpi-label">Cadastrados ativos</div><div class="kpi-val tabular">${resumo.total_cadastrados}</div><div class="kpi-desc">Total no cadastro da loja.</div></div>
+      <div class="kpi"><div class="kpi-label">Clientes ativos</div><div class="kpi-val tabular">${resumo.total_cadastrados}</div><div class="kpi-desc">Disponíveis para identificação no caixa.</div></div>
+      <div class="kpi"><div class="kpi-label">Com CPF/CNPJ</div><div class="kpi-val tabular">${resumo.com_documento}</div><div class="kpi-desc">Prontos para emissão de nota identificada.</div></div>
+      <div class="kpi"><div class="kpi-label">Com telefone</div><div class="kpi-val tabular">${resumo.com_telefone}</div><div class="kpi-desc">Contato / WhatsApp cadastrado.</div></div>
+      <div class="kpi"><div class="kpi-label">Arquivados</div><div class="kpi-val tabular">${resumo.arquivados}</div><div class="kpi-desc">Podem ser reativados a qualquer momento.</div></div>
     `;
 
     const body = document.getElementById("clientesBody");
     if (!rows.length) {
-      body.innerHTML = `<tr><td colspan="6" class="muted" style="text-align:center;padding:22px;">Nenhum cliente encontrado neste filtro.</td></tr>`;
+      body.innerHTML = `<tr><td colspan="5" class="muted" style="text-align:center;padding:22px;">Nenhum cliente encontrado neste filtro.</td></tr>`;
       return;
     }
     body.innerHTML = rows
@@ -233,11 +232,11 @@ async function loadClientes() {
         (c) => `<tr>
         <td><strong>${escapeHtml(c.nome)}</strong><div class="muted" style="font-size:11.5px;">${escapeHtml(c.cpf_cnpj || "Sem CPF/CNPJ")}</div></td>
         <td>${escapeHtml(c.telefone || "-")}</td>
-        <td class="tabular">${fmtBRL(c.limite_credito)}</td>
-        <td class="tabular"><strong>${fmtBRL(c.total_com_juros)}</strong>${c.juros_acumulados > 0 ? `<div class="muted" style="font-size:11px;">Principal ${fmtBRL(c.saldo_devedor)} + Juros ${fmtBRL(c.juros_acumulados)}</div>` : ""}</td>
-        <td><span class="badge ${c.dias_atraso > 0 ? "badge-red" : c.saldo_devedor > 0 ? "badge-amber" : "badge-green"}">${escapeHtml(c.situacao)}</span></td>
+        <td class="muted">${escapeHtml(c.endereco || c.observacoes || "-")}</td>
+        <td><span class="badge ${c.ativo ? "badge-green" : "badge-gray"}">${c.ativo ? "Ativo" : "Arquivado"}</span></td>
         <td class="btn-row">
-          <button type="button" class="btn btn-primary btn-sm" onclick="openCustomerStatementModal(${c.id})">Extrato / Receber</button>
+          <button type="button" class="btn btn-primary btn-sm" onclick="openCustomerHistoryModal(${c.id})">Histórico</button>
+          <button type="button" class="btn btn-outline btn-sm" onclick="openEditCustomerModal(${c.id})">Editar</button>
           <button type="button" class="btn btn-outline btn-sm" onclick="toggleArchiveCustomer(${c.id})">${c.ativo ? "Arquivar" : "Reativar"}</button>
         </td>
       </tr>`
@@ -258,10 +257,10 @@ function openNewCustomerModal() {
       </div>
       <div class="form-row">
         <div class="field"><label>Telefone / WhatsApp</label><input id="ncTel" type="text" placeholder="(00) 90000-0000" /></div>
-        <div class="field"><label>Limite de Fiado (R$)</label><input id="ncLim" type="number" step="10" min="0" value="500" /></div>
-        <div class="field"><label>Prazo padrão (dias)</label><input id="ncPrazo" type="number" min="1" value="30" /></div>
+        <div class="field"><label>E-mail</label><input id="ncEmail" type="email" placeholder="Opcional" /></div>
       </div>
-      <div class="field" style="margin-bottom:12px;"><label>Endereço / Observações</label><input id="ncEnd" type="text" /></div>
+      <div class="field" style="margin-bottom:10px;"><label>Endereço</label><input id="ncEnd" type="text" placeholder="Opcional" /></div>
+      <div class="field" style="margin-bottom:12px;"><label>Observações</label><input id="ncObs" type="text" placeholder="Opcional" /></div>
       <button type="submit" class="btn btn-primary btn-block">Salvar Cliente</button>
     </form>`
   );
@@ -274,14 +273,54 @@ function openNewCustomerModal() {
           nome: document.getElementById("ncNome").value.trim(),
           cpf_cnpj: document.getElementById("ncDoc").value.trim() || null,
           telefone: document.getElementById("ncTel").value.trim() || null,
-          limite_credito: Number(document.getElementById("ncLim").value || 500),
-          prazo_dias: Number(document.getElementById("ncPrazo").value || 30),
+          email: document.getElementById("ncEmail").value.trim() || null,
           endereco: document.getElementById("ncEnd").value.trim() || null,
+          observacoes: document.getElementById("ncObs").value.trim() || null,
         }),
       });
       closeModal();
       await loadClientes();
       toast("Cliente cadastrado!", "ok");
+    } catch (err) { toast(err.message, "error"); }
+  });
+}
+
+function openEditCustomerModal(customerId) {
+  const c = (state.customers || []).find((x) => x.id === customerId);
+  if (!c) return;
+  openModal(
+    `Editar Cliente — ${c.nome}`,
+    `<form id="editCustForm">
+      <div class="form-row">
+        <div class="field"><label>Nome completo</label><input id="ecNome" type="text" value="${escapeHtml(c.nome)}" required /></div>
+        <div class="field"><label>CPF ou CNPJ</label><input id="ecDoc" type="text" value="${escapeHtml(c.cpf_cnpj || "")}" /></div>
+      </div>
+      <div class="form-row">
+        <div class="field"><label>Telefone / WhatsApp</label><input id="ecTel" type="text" value="${escapeHtml(c.telefone || "")}" /></div>
+        <div class="field"><label>E-mail</label><input id="ecEmail" type="email" value="${escapeHtml(c.email || "")}" /></div>
+      </div>
+      <div class="field" style="margin-bottom:10px;"><label>Endereço</label><input id="ecEnd" type="text" value="${escapeHtml(c.endereco || "")}" /></div>
+      <div class="field" style="margin-bottom:12px;"><label>Observações</label><input id="ecObs" type="text" value="${escapeHtml(c.observacoes || "")}" /></div>
+      <button type="submit" class="btn btn-primary btn-block">Atualizar Cliente</button>
+    </form>`
+  );
+  document.getElementById("editCustForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      await api(`/clientes/${customerId}`, {
+        method: "PUT",
+        body: JSON.stringify({
+          nome: document.getElementById("ecNome").value.trim(),
+          cpf_cnpj: document.getElementById("ecDoc").value.trim() || null,
+          telefone: document.getElementById("ecTel").value.trim() || null,
+          email: document.getElementById("ecEmail").value.trim() || null,
+          endereco: document.getElementById("ecEnd").value.trim() || null,
+          observacoes: document.getElementById("ecObs").value.trim() || null,
+        }),
+      });
+      closeModal();
+      await loadClientes();
+      toast("Cliente atualizado!", "ok");
     } catch (err) { toast(err.message, "error"); }
   });
 }
@@ -294,107 +333,36 @@ async function toggleArchiveCustomer(id) {
   } catch (err) { toast(err.message, "error"); }
 }
 
-async function openCustomerStatementModal(customerId) {
+async function openCustomerHistoryModal(customerId) {
   try {
-    const st = await api(`/clientes/${customerId}/fiado`);
-    const c = st.cliente;
-    const rows = st.fiados.length
-      ? st.fiados
+    const h = await api(`/clientes/${customerId}/compras`);
+    const c = h.cliente;
+    const rows = h.vendas.length
+      ? h.vendas
           .map(
-            (f) => `<tr>
-          <td><strong>${escapeHtml(f.descricao)}</strong><div class="muted" style="font-size:11px;">Venc.: ${fmtShortDate(f.data_vencimento)} ${f.dias_atraso > 0 ? `(${f.dias_atraso}d atraso)` : ""}</div></td>
-          <td class="tabular">${fmtBRL(f.valor_original)}</td>
-          <td class="tabular">${fmtBRL(f.total_atualizado)}</td>
-          <td><span class="badge ${f.status === "PAGO" ? "badge-green" : f.em_atraso ? "badge-red" : "badge-amber"}">${escapeHtml(f.status)}</span></td>
-          <td>${f.status === "ABERTO" || f.status === "PARCIAL" ? `<button type="button" class="btn btn-success btn-sm" onclick="openReceiveFiadoModal(${f.id}, ${f.total_atualizado}, ${customerId})">Receber</button>` : "-"}</td>
+            (v) => `<tr>
+          <td>#${v.id}</td>
+          <td>${fmtDate(v.data)}</td>
+          <td>${escapeHtml(v.formas)}</td>
+          <td class="tabular"><strong>${fmtBRL(v.total)}</strong></td>
+          <td><span class="badge ${v.status === "CONCLUIDA" ? "badge-green" : "badge-red"}">${escapeHtml(v.status)}</span></td>
         </tr>`
           )
           .join("")
-      : `<tr><td colspan="5" class="muted">Nenhum lançamento de fiado.</td></tr>`;
+      : `<tr><td colspan="5" class="muted" style="text-align:center;padding:16px;">Nenhuma compra identificada para este cliente ainda.</td></tr>`;
 
     openModal(
-      `Fiado & Extrato — ${c.nome}`,
-      `<div class="grid-3" style="margin-bottom:12px;">
-        <div class="kpi"><div class="kpi-label">Principal devido</div><div class="kpi-val tabular">${fmtBRL(c.saldo_devedor)}</div></div>
-        <div class="kpi"><div class="kpi-label">Juros atraso (${st.juros_mensal_pct}%/m)</div><div class="kpi-val tabular">${fmtBRL(c.juros_acumulados)}</div></div>
-        <div class="kpi"><div class="kpi-label">Total atualizado</div><div class="kpi-val tabular" style="color:var(--danger);">${fmtBRL(c.total_com_juros)}</div></div>
+      `Histórico de Compras — ${c.nome}`,
+      `<div class="grid-2" style="margin-bottom:12px;">
+        <div class="kpi"><div class="kpi-label">Compras concluídas</div><div class="kpi-val tabular">${h.total_compras}</div></div>
+        <div class="kpi"><div class="kpi-label">Total acumulado</div><div class="kpi-val tabular" style="color:var(--success);">${fmtBRL(h.total_gasto)}</div></div>
       </div>
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
-        <strong>Lançamentos em fiado</strong>
-        <button type="button" class="btn btn-outline btn-sm" onclick="openManualFiadoModal(${c.id})">+ Lançar fiado avulso</button>
-      </div>
-      <div class="table-wrap" style="margin-bottom:14px;">
-        <table><thead><tr><th>Descrição / Vencimento</th><th>Original</th><th>Atualizado</th><th>Status</th><th>Ação</th></tr></thead><tbody>${rows}</tbody></table>
-      </div>
-      ${st.pagamentos.length ? `<strong>Últimos recebimentos</strong><div class="table-wrap" style="margin-top:6px;"><table><thead><tr><th>Data</th><th>Forma</th><th>Valor</th><th>Juros</th><th>Operador</th></tr></thead><tbody>${st.pagamentos.map((p) => `<tr><td>${fmtDate(p.data_pagamento)}</td><td>${escapeHtml(p.forma_pagamento)}</td><td class="tabular">${fmtBRL(p.valor)}</td><td class="tabular">${fmtBRL(p.juros_cobrado)}</td><td>${escapeHtml(p.operador)}</td></tr>`).join("")}</tbody></table></div>` : ""}`,
+      <div class="table-wrap">
+        <table><thead><tr><th>Venda</th><th>Data</th><th>Pagamento</th><th>Total</th><th>Status</th></tr></thead><tbody>${rows}</tbody></table>
+      </div>`,
       true
     );
   } catch (err) { toast(err.message, "error"); }
-}
-
-function openManualFiadoModal(customerId) {
-  openModal(
-    "Lançar Fiado Manual",
-    `<form id="manFiadoForm">
-      <div class="field" style="margin-bottom:10px;"><label>Descrição</label><input id="mfDesc" type="text" required placeholder="Ex.: Compra anotada no caderno" /></div>
-      <div class="form-row">
-        <div class="field"><label>Valor (R$)</label><input id="mfVal" type="number" step="0.01" min="0.01" required /></div>
-        <div class="field"><label>Vencimento</label><input id="mfVenc" type="date" /></div>
-      </div>
-      <button type="submit" class="btn btn-primary btn-block">Registrar Fiado</button>
-    </form>`
-  );
-  document.getElementById("manFiadoForm").addEventListener("submit", async (e) => {
-    e.preventDefault();
-    try {
-      await api(`/clientes/${customerId}/fiado`, {
-        method: "POST",
-        body: JSON.stringify({
-          descricao: document.getElementById("mfDesc").value.trim(),
-          valor: Number(document.getElementById("mfVal").value),
-          data_vencimento: document.getElementById("mfVenc").value || null,
-        }),
-      });
-      await loadClientes();
-      openCustomerStatementModal(customerId);
-      toast("Fiado lançado!", "ok");
-    } catch (err) { toast(err.message, "error"); }
-  });
-}
-
-function openReceiveFiadoModal(recId, totalAtualizado, customerId) {
-  openModal(
-    `Receber Pagamento de Fiado (#${recId})`,
-    `<form id="recFiadoForm">
-      <div class="form-row">
-        <div class="field"><label>Valor recebido (R$)</label><input id="rfVal" type="number" step="0.01" min="0.01" value="${totalAtualizado.toFixed(2)}" required /></div>
-        <div class="field"><label>Forma de pagamento</label><select id="rfForma"><option value="DINHEIRO">DINHEIRO</option><option value="PIX">PIX</option><option value="DEBITO">DEBITO</option><option value="CREDITO">CREDITO</option></select></div>
-      </div>
-      <label class="switch-row" style="margin-bottom:12px;">
-        <div><strong>Incluir juros de atraso no recebimento</strong><span>Desmarque se quiser abonar os juros para este cliente.</span></div>
-        <input type="checkbox" id="rfJuros" checked />
-      </label>
-      <div class="field" style="margin-bottom:12px;"><label>Observação</label><input id="rfObs" type="text" placeholder="Opcional" /></div>
-      <button type="submit" class="btn btn-success btn-block">Confirmar Recebimento (entra no Livro Caixa)</button>
-    </form>`
-  );
-  document.getElementById("recFiadoForm").addEventListener("submit", async (e) => {
-    e.preventDefault();
-    try {
-      await api(`/clientes/fiado/${recId}/receber`, {
-        method: "POST",
-        body: JSON.stringify({
-          valor: Number(document.getElementById("rfVal").value),
-          forma_pagamento: document.getElementById("rfForma").value,
-          cobrar_juros: Boolean(document.getElementById("rfJuros").checked),
-          observacao: document.getElementById("rfObs").value.trim() || null,
-        }),
-      });
-      await loadClientes();
-      openCustomerStatementModal(customerId);
-      toast("Pagamento de fiado recebido!", "ok");
-    } catch (err) { toast(err.message, "error"); }
-  });
 }
 
 /* ======================== 3. PRODUTOS (ABAS + PAGINAÇÃO + GRUPO FISCAL) ======================== */
@@ -1521,7 +1489,7 @@ async function loadLivroCaixa() {
     const r = await api(`/financeiro/livro-caixa?data_inicio=${ini}&data_fim=${fim}`);
     document.getElementById("lcKpis").innerHTML = `
       <div class="kpi"><div class="kpi-label">Saldo anterior</div><div class="kpi-val tabular">${fmtBRL(r.saldo_anterior || 0)}</div><div class="kpi-desc">Transportado de antes de ${fmtShortDate(r.data_inicio)}.</div></div>
-      <div class="kpi"><div class="kpi-label">Entradas</div><div class="kpi-val tabular" style="color:var(--success);">${fmtBRL(r.total_entradas)}</div><div class="kpi-desc">Vendas, fiado recebido e suprimentos.</div></div>
+      <div class="kpi"><div class="kpi-label">Entradas</div><div class="kpi-val tabular" style="color:var(--success);">${fmtBRL(r.total_entradas)}</div><div class="kpi-desc">Vendas e suprimentos.</div></div>
       <div class="kpi"><div class="kpi-label">Saídas</div><div class="kpi-val tabular" style="color:var(--danger);">${fmtBRL(r.total_saidas)}</div><div class="kpi-desc">Sangrias, contas pagas e despesas.</div></div>
       <div class="kpi"><div class="kpi-label">Saldo final</div><div class="kpi-val tabular">${fmtBRL(r.saldo_final)}</div><div class="kpi-desc">Posição ao fim de ${fmtShortDate(r.data_fim)}.</div></div>
     `;
@@ -1611,13 +1579,11 @@ async function loadLojaTab() {
     state.storeSettings = st;
     document.getElementById("ruleMargem").value = st.margem_padrao_pct;
     document.getElementById("ruleValidadeDias").value = st.dias_aviso_validade;
-    document.getElementById("ruleJurosFiado").value = st.juros_fiado_mensal_pct;
-    document.getElementById("rulePrazoFiado").value = st.prazo_fiado_padrao_dias;
     document.getElementById("ruleEmitirNfce").checked = Boolean(st.emitir_nfce_ao_cobrar);
     document.getElementById("ruleImprimirAuto").checked = Boolean(st.imprimir_automatico);
 
     try {
-      const users = await api("/auth/users");
+      const users = await api("/auth/usuarios");
       document.getElementById("usersBody").innerHTML = users
         .map((u) => `<tr><td><strong>${escapeHtml(u.username)}</strong></td><td>${escapeHtml(u.nome)}</td><td><span class="badge badge-blue">${escapeHtml(u.role)}</span></td><td><span class="badge ${u.ativo ? "badge-green" : "badge-red"}">${u.ativo ? "Ativo" : "Inativo"}</span></td></tr>`)
         .join("");
@@ -1635,8 +1601,6 @@ document.getElementById("lojaRulesForm").addEventListener("submit", async (e) =>
       body: JSON.stringify({
         margem_padrao_pct: Number(document.getElementById("ruleMargem").value || 35),
         dias_aviso_validade: Number(document.getElementById("ruleValidadeDias").value || 15),
-        juros_fiado_mensal_pct: Number(document.getElementById("ruleJurosFiado").value || 0),
-        prazo_fiado_padrao_dias: Number(document.getElementById("rulePrazoFiado").value || 30),
         emitir_nfce_ao_cobrar: Boolean(document.getElementById("ruleEmitirNfce").checked),
         imprimir_automatico: Boolean(document.getElementById("ruleImprimirAuto").checked),
       }),
@@ -1664,7 +1628,7 @@ function openNewUserModal() {
   document.getElementById("newUsrForm").addEventListener("submit", async (e) => {
     e.preventDefault();
     try {
-      await api("/auth/users", {
+      await api("/auth/usuarios", {
         method: "POST",
         body: JSON.stringify({
           username: document.getElementById("nuUser").value.trim(),

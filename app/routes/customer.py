@@ -1,8 +1,6 @@
-"""Rotas de Clientes e Fiado (Crediário de Loja)."""
+"""Rotas de Cadastro de Clientes e Histórico de Compras."""
 
 from __future__ import annotations
-
-from datetime import date
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
@@ -14,14 +12,12 @@ from app.models.customer import Customer
 from app.models.user import User
 from app.services.audit_service import log_audit
 from app.services.customer_service import (
-    create_fiado_receivable,
-    get_customer_statement,
+    get_customer_sales_history,
     get_customers_summary,
     list_customers,
-    receive_fiado_payment,
 )
 
-router = APIRouter(prefix="/clientes", tags=["Clientes & Fiado"])
+router = APIRouter(prefix="/clientes", tags=["Clientes"])
 
 
 class CustomerCreate(BaseModel):
@@ -45,19 +41,6 @@ class CustomerUpdate(BaseModel):
     prazo_dias: int | None = Field(default=None, ge=1, le=365)
     ativo: bool | None = None
     observacoes: str | None = Field(default=None, max_length=400)
-
-
-class ManualFiadoRequest(BaseModel):
-    valor: float = Field(..., gt=0)
-    descricao: str = Field(..., min_length=2, max_length=255)
-    data_vencimento: date | None = None
-
-
-class ReceiveFiadoRequest(BaseModel):
-    valor: float = Field(..., gt=0)
-    forma_pagamento: str = Field(default="DINHEIRO", min_length=1, max_length=30)
-    cobrar_juros: bool = True
-    observacao: str | None = Field(default=None, max_length=255)
 
 
 @router.get("/resumo")
@@ -160,64 +143,11 @@ def toggle_archive_cliente(
     return {"id": customer.id, "ativo": customer.ativo}
 
 
-@router.get("/{customer_id}/fiado")
+@router.get("/{customer_id}/compras")
 @require_permission("ACESSAR_GESTAO")
-def get_cliente_fiado(
+def get_cliente_compras(
     customer_id: int,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    return get_customer_statement(db, customer_id)
-
-
-@router.post("/{customer_id}/fiado", status_code=status.HTTP_201_CREATED)
-@require_permission("ACESSAR_GESTAO")
-def post_cliente_fiado_manual(
-    customer_id: int,
-    payload: ManualFiadoRequest,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
-    rec = create_fiado_receivable(
-        db,
-        customer_id=customer_id,
-        valor=payload.valor,
-        descricao=payload.descricao,
-        data_vencimento=payload.data_vencimento,
-    )
-    log_audit(
-        db,
-        acao="LANCAMENTO_FIADO",
-        detalhes={"receivable_id": rec.id, "customer_id": customer_id, "valor": rec.valor_original},
-        user_id=current_user.id,
-        username=current_user.username,
-    )
-    db.commit()
-    db.refresh(rec)
-    return {
-        "id": rec.id,
-        "customer_id": rec.customer_id,
-        "descricao": rec.descricao,
-        "valor_original": rec.valor_original,
-        "data_vencimento": rec.data_vencimento.isoformat(),
-        "status": rec.status,
-    }
-
-
-@router.post("/fiado/{receivable_id}/receber")
-@require_permission("ACESSAR_GESTAO")
-def post_receber_fiado(
-    receivable_id: int,
-    payload: ReceiveFiadoRequest,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
-    return receive_fiado_payment(
-        db,
-        receivable_id,
-        valor=payload.valor,
-        forma_pagamento=payload.forma_pagamento,
-        cobrar_juros=payload.cobrar_juros,
-        observacao=payload.observacao,
-        user=current_user,
-    )
+    return get_customer_sales_history(db, customer_id)
