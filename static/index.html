@@ -472,7 +472,7 @@
         </button>
         <button type="button" class="nav-item" data-tab="auditoria" data-nav-group="config">
           <span class="nav-icon">✓</span>
-          <span class="nav-texts"><span class="nav-title">Auditoria &amp; 25 Pontos</span><span class="nav-sub">Trilha e rastreabilidade</span></span>
+          <span class="nav-texts"><span class="nav-title">Auditoria</span><span class="nav-sub">Trilha imutável de ações</span></span>
         </button>
       </nav>
 
@@ -1268,29 +1268,17 @@
           </div>
         </section>
 
-        <!-- 13. AUDITORIA & 25 PONTOS -->
+        <!-- 13. AUDITORIA (EXCLUSIVO ADMIN) -->
         <section id="tab-auditoria" class="tab-panel">
           <div class="card">
             <div class="card-header">
               <div>
-                <div class="card-title">Matriz de Rastreabilidade (25 Pontos Pratech)</div>
-                <div class="card-subtitle" id="traceSummaryLine">Verificando cobertura...</div>
-              </div>
-              <button type="button" class="btn btn-outline btn-sm" onclick="loadAuditoria()">Atualizar</button>
-            </div>
-            <div class="table-wrap">
-              <table>
-                <thead><tr><th>#</th><th>Ponto Rastreado</th><th>Seção</th><th>Status</th></tr></thead>
-                <tbody id="traceBody"></tbody>
-              </table>
-            </div>
-          </div>
-
-          <div class="card">
-            <div class="card-header">
-              <div>
                 <div class="card-title">Trilha de Auditoria Imutável</div>
-                <div class="card-subtitle">Cancelamentos, descontos acima do limite, sangrias, ajustes de estoque, descartes e backups.</div>
+                <div class="card-subtitle">Histórico seguro de cancelamentos, descontos acima do limite, sangrias, ajustes de estoque, descartes e backups.</div>
+              </div>
+              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                <input id="auditFilterInput" type="text" placeholder="Filtrar ação, usuário ou detalhe..." oninput="renderAuditoriaTable()" style="min-width:230px;" />
+                <button type="button" class="btn btn-outline btn-sm" onclick="loadAuditoria()">Atualizar</button>
               </div>
             </div>
             <div class="table-wrap">

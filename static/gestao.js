@@ -1680,19 +1680,25 @@ async function runSqliteBackup() {
   } catch (err) { toast(err.message, "error"); }
 }
 
-/* ======================== 13. AUDITORIA & 25 PONTOS ======================== */
+/* ======================== 13. AUDITORIA (EXCLUSIVO ADMIN) ======================== */
 async function loadAuditoria() {
   try {
-    const [trace, logs] = await Promise.all([api("/rastreabilidade"), api("/auditoria").catch(() => [])]);
-    document.getElementById("traceSummaryLine").textContent = `${trace.total_pontos} pontos mapeados · ${trace.cobertura_pct}% implementados no NortePDV.`;
-    document.getElementById("traceBody").innerHTML = trace.pontos
-      .map((p) => `<tr><td>${p.numero}</td><td><strong>${escapeHtml(p.ponto)}</strong></td><td>Seção ${escapeHtml(p.secao)}</td><td><span class="badge badge-green">${escapeHtml(p.status)}</span></td></tr>`)
-      .join("");
-
-    document.getElementById("auditBody").innerHTML = logs.length
-      ? logs.slice(0, 60).map((a) => `<tr><td>${fmtDate(a.data)}</td><td><span class="badge badge-blue">${escapeHtml(a.acao)}</span></td><td>${escapeHtml(a.username || "-")}</td><td>${escapeHtml(a.autorizado_por || "-")}</td><td class="muted" style="font-size:11.5px;max-width:360px;word-break:break-word;">${escapeHtml(a.detalhes)}</td></tr>`).join("")
-      : `<tr><td colspan="5" class="muted">Sem registros ou permissão restrita a GERENTE/ADMIN.</td></tr>`;
+    const logs = await api("/auditoria");
+    state.auditLogs = Array.isArray(logs) ? logs : [];
+    renderAuditoriaTable();
   } catch (err) { toast(err.message, "error"); }
+}
+
+function renderAuditoriaTable() {
+  const q = (document.getElementById("auditFilterInput")?.value || "").trim().toLowerCase();
+  const logs = (state.auditLogs || []).filter((a) => {
+    if (!q) return true;
+    const hay = `${a.acao || ""} ${a.username || ""} ${a.autorizado_por || ""} ${a.detalhes || ""}`.toLowerCase();
+    return hay.includes(q);
+  });
+  document.getElementById("auditBody").innerHTML = logs.length
+    ? logs.slice(0, 100).map((a) => `<tr><td>${fmtDate(a.data)}</td><td><span class="badge badge-blue">${escapeHtml(a.acao)}</span></td><td>${escapeHtml(a.username || "-")}</td><td>${escapeHtml(a.autorizado_por || "-")}</td><td class="muted" style="font-size:11.5px;max-width:360px;word-break:break-word;">${escapeHtml(a.detalhes)}</td></tr>`).join("")
+    : `<tr><td colspan="5" class="muted">Nenhum registro de auditoria encontrado.</td></tr>`;
 }
 
 

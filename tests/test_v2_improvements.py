@@ -312,7 +312,6 @@ def test_operador_balcao_only_and_gestao_restricted_to_gerente_admin(test_env):
         f"/produtos/{prod['id']}/kardex",
         "/validade/resumo",
         "/validade/alertas",
-        "/auditoria",
     ]
     notas_entrada_gets = [
         "/fiscal/documentos",
@@ -335,7 +334,7 @@ def test_operador_balcao_only_and_gestao_restricted_to_gerente_admin(test_env):
         "/contador/cruzamento-fiscal",
         "/contador/fechamentos",
     ]
-    admin_only_gets = ["/auth/usuarios"]
+    admin_only_gets = ["/auth/usuarios", "/auditoria"]
 
     all_gestao_gets = operacao_gets + notas_entrada_gets + contabil_fiscal_gets + admin_only_gets + ["/busca-global?q=agua"]
 

@@ -22,7 +22,7 @@ const TAB_META = {
   contador: { title: "Contador", sub: "ZIP mensal, cruzamento Cartão/PIX × notas, fechamento e inventário" },
   empresa: { title: "Empresa e fiscal", sub: "CNPJ, regime, saúde fiscal e SEFAZ" },
   loja: { title: "A loja", sub: "Regras operacionais, usuários e backup SQLite" },
-  auditoria: { title: "Auditoria & 25 Pontos", sub: "Trilha imutável e matriz de rastreabilidade" },
+  auditoria: { title: "Auditoria", sub: "Trilha imutável de ações sensíveis" },
 };
 
 const state = {
@@ -551,7 +551,7 @@ const ROLE_ALLOWED_TABS = {
   ],
   GERENTE: [
     "painel", "caixas", "clientes", "produtos", "estoque", "validade",
-    "notas", "entrada", "loja", "auditoria",
+    "notas", "entrada", "loja",
   ],
   CONTADOR: [
     "notas", "entrada", "financeiro", "tributacao", "contador", "empresa",

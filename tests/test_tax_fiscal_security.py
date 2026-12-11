@@ -210,9 +210,11 @@ def test_security_manager_override_audit_log_and_sqlite_backup(test_env):
     assert sale_ok.status_code == 201
     assert sale_ok.json()["total"] == 7.50
 
-    # Consulta AuditLog por período
+    # Consulta AuditLog por período (exclusivo ADMIN; GERENTE recebe 403)
     hoje = date.today().isoformat()
-    logs = client.get(f"/auditoria?data_inicio={hoje}&data_fim={hoje}", headers=gerente).json()
+    assert client.get(f"/auditoria?data_inicio={hoje}&data_fim={hoje}", headers=gerente).status_code == 403
+    admin = login_headers(client, "admin", "admin123")
+    logs = client.get(f"/auditoria?data_inicio={hoje}&data_fim={hoje}", headers=admin).json()
     desconto_logs = [l for l in logs if l["acao"] == "DESCONTO_ACIMA_LIMITE"]
     assert len(desconto_logs) == 1
     assert desconto_logs[0]["username"] == "operador"

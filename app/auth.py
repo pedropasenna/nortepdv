@@ -43,7 +43,6 @@ ROLE_PERMISSIONS: dict[str, set[str]] = {
         "NOTAS_FISCAIS",
         "IMPORTAR_NFE",
         "CONFIG_LOJA",
-        "AUDITORIA",
         "BACKUP",
     },
     UserRole.CONTADOR.value: {
