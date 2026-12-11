@@ -98,9 +98,11 @@ def test_nfe_import_weighted_average_cost_payables_and_duplicate_block(test_env)
     assert created["status"] == "PENDENTE_REVISAO"
     assert created["estoque_atual"] == 5.0
 
-    # Duplicatas viraram 2 contas a pagar
+    # Duplicatas viraram 2 contas a pagar (visualizadas pelo Contador/Admin; Gerente não acessa Financeiro)
     assert len(data["contas_pagar_geradas"]) == 2
-    payables = client.get("/financeiro/contas-pagar", headers=gerente).json()
+    assert client.get("/financeiro/contas-pagar", headers=gerente).status_code == 403
+    contador = login_headers(client, "contador", "contador123")
+    payables = client.get("/financeiro/contas-pagar", headers=contador).json()
     assert len(payables) == 2
 
     # Reimportar a mesma NF-e deve retornar HTTP 409 Conflict
@@ -115,6 +117,7 @@ def test_nfe_import_weighted_average_cost_payables_and_duplicate_block(test_env)
 def test_finance_dre_and_livro_caixa(test_env):
     client = test_env["client"]
     gerente = login_headers(client, "gerente", "gerente123")
+    contador = login_headers(client, "contador", "contador123")
     hoje = date.today()
 
     # Produto custo 10, venda 25 -> vende 4 un (receita 100, CMV 40, lucro bruto 60)
@@ -134,10 +137,10 @@ def test_finance_dre_and_livro_caixa(test_env):
         },
     )
 
-    # Lança despesa de R$ 20 no mês corrente e baixa a conta a pagar
+    # Lança despesa de R$ 20 no mês corrente e baixa a conta a pagar (Contador / Admin)
     exp = client.post(
         "/financeiro/despesas",
-        headers=gerente,
+        headers=contador,
         json={
             "descricao": "Conta de Energia",
             "categoria": "Utilidades",
@@ -146,18 +149,18 @@ def test_finance_dre_and_livro_caixa(test_env):
         },
     )
     assert exp.status_code == 201
-    payables = client.get("/financeiro/contas-pagar", headers=gerente).json()
+    payables = client.get("/financeiro/contas-pagar", headers=contador).json()
     assert len(payables) == 1
     baixar = client.post(
         f"/financeiro/contas-pagar/{payables[0]['id']}/baixar",
-        headers=gerente,
+        headers=contador,
         json={"valor_pago": 20.0, "data_pagamento": hoje.isoformat()},
     )
     assert baixar.status_code == 200
     assert baixar.json()["status"] == "PAGO"
 
     # DRE do mês corrente
-    dre = client.get(f"/financeiro/dre?ano={hoje.year}&mes={hoje.month}", headers=gerente).json()
+    dre = client.get(f"/financeiro/dre?ano={hoje.year}&mes={hoje.month}", headers=contador).json()
     assert dre["receita_total"] == 100.0
     assert dre["cmv"] == 40.0
     assert dre["lucro_bruto"] == 60.0
@@ -169,7 +172,7 @@ def test_finance_dre_and_livro_caixa(test_env):
     # Livro Caixa
     lc = client.get(
         f"/financeiro/livro-caixa?data_inicio={hoje.isoformat()}&data_fim={hoje.isoformat()}",
-        headers=gerente,
+        headers=contador,
     ).json()
     assert lc["total_entradas"] == 100.0
     assert lc["total_saidas"] == 20.0

@@ -28,7 +28,7 @@ class ApplyPromoRequest(BaseModel):
 
 
 @router.get("/resumo")
-@require_permission("ACESSAR_GESTAO")
+@require_permission("GESTAO_OPERACAO")
 def validade_resumo(
     janela_dias: int | None = Query(default=None, ge=1, le=180),
     data_referencia: date | None = Query(default=None),
@@ -56,7 +56,7 @@ def validade_aplicar_promocao(
 
 
 @router.get("/alertas", response_model=list[ExpiryAlertOut])
-@require_permission("ACESSAR_GESTAO")
+@require_permission("GESTAO_OPERACAO")
 def validade_alertas(
     data_referencia: date | None = Query(default=None),
     db: Session = Depends(get_db),
@@ -66,7 +66,7 @@ def validade_alertas(
 
 
 @router.post("/verificar", response_model=CheckExpiryResponse)
-@require_permission("ACESSAR_GESTAO")
+@require_permission("GESTAO_OPERACAO")
 def validade_verificar(
     data_referencia: date | None = Query(default=None),
     db: Session = Depends(get_db),

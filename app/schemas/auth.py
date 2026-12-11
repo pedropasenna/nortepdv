@@ -35,7 +35,7 @@ class UserCreate(BaseModel):
     username: str = Field(..., min_length=3, max_length=80)
     nome: str = Field(..., min_length=1, max_length=120)
     password: str = Field(..., min_length=4, max_length=120)
-    role: Literal["OPERADOR", "GERENTE", "ADMIN"] = "OPERADOR"
+    role: Literal["OPERADOR", "GERENTE", "CONTADOR", "ADMIN"] = "OPERADOR"
 
 
 class ManagerAuthFields(BaseModel):

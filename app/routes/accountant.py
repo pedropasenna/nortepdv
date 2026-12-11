@@ -27,7 +27,7 @@ router = APIRouter(prefix="/contador", tags=["Área do Contador"])
 
 
 @router.get("/pacote-zip")
-@require_permission("FISCAL")
+@require_permission("CONTADOR")
 def download_pacote_zip(
     ano: int = Query(default_factory=lambda: date.today().year, ge=2000, le=2100),
     mes: int = Query(default_factory=lambda: date.today().month, ge=1, le=12),
@@ -43,7 +43,7 @@ def download_pacote_zip(
 
 
 @router.get("/inventario")
-@require_permission("FINANCEIRO")
+@require_permission("CONTADOR")
 def get_inventario(
     data_corte: date | None = Query(default=None, description="AAAA-MM-DD (padrão: hoje)"),
     db: Session = Depends(get_db),
@@ -54,7 +54,7 @@ def get_inventario(
 
 
 @router.get("/inventario/pdf")
-@require_permission("FINANCEIRO")
+@require_permission("CONTADOR")
 def get_inventario_pdf(
     data_corte: date | None = Query(default=None),
     db: Session = Depends(get_db),
@@ -71,7 +71,7 @@ def get_inventario_pdf(
 
 
 @router.get("/inventario/csv")
-@require_permission("FINANCEIRO")
+@require_permission("CONTADOR")
 def get_inventario_csv(
     data_corte: date | None = Query(default=None),
     db: Session = Depends(get_db),
@@ -88,7 +88,7 @@ def get_inventario_csv(
 
 
 @router.get("/livro-caixa/pdf")
-@require_permission("FINANCEIRO")
+@require_permission("CONTADOR")
 def get_livro_caixa_pdf(
     data_inicio: date | None = Query(default=None),
     data_fim: date | None = Query(default=None),
@@ -104,7 +104,7 @@ def get_livro_caixa_pdf(
 
 
 @router.get("/livro-caixa/csv")
-@require_permission("FINANCEIRO")
+@require_permission("CONTADOR")
 def get_livro_caixa_csv(
     data_inicio: date | None = Query(default=None),
     data_fim: date | None = Query(default=None),
@@ -120,7 +120,7 @@ def get_livro_caixa_csv(
 
 
 @router.get("/cruzamento-fiscal")
-@require_permission("ACESSAR_GESTAO")
+@require_permission("CONTADOR")
 def get_cruzamento_cartao_pix_notas(
     ano: int = Query(default_factory=lambda: date.today().year, ge=2000, le=2100),
     mes: int = Query(default_factory=lambda: date.today().month, ge=1, le=12),
@@ -140,7 +140,7 @@ class AccountingCloseRequest(BaseModel):
 
 
 @router.get("/fechamentos")
-@require_permission("ACESSAR_GESTAO")
+@require_permission("CONTADOR")
 def list_fechamentos(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -155,7 +155,7 @@ def list_fechamentos(
 
 
 @router.post("/fechamento-mes")
-@require_permission("FISCAL")
+@require_permission("CONTADOR")
 def post_fechamento_mes(
     payload: AccountingCloseRequest,
     db: Session = Depends(get_db),

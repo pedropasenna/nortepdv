@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
-from app.auth import get_current_user, require_permission
+from app.auth import get_current_user, require_any_permission, require_permission
 from app.database import get_db
 from app.models.fiscal import FiscalDocument
 from app.models.user import User
@@ -25,7 +25,7 @@ router = APIRouter(prefix="/fiscal", tags=["Fiscal (NFC-e / NF-e)"])
 
 
 @router.get("/documentos", response_model=list[FiscalDocumentOut])
-@require_permission("ACESSAR_GESTAO")
+@require_permission("NOTAS_FISCAIS")
 def list_fiscal_docs(
     status_filtro: str | None = Query(default=None, alias="status"),
     modelo: str | None = Query(default=None),
@@ -41,7 +41,7 @@ def list_fiscal_docs(
 
 
 @router.get("/pendentes-inutilizacao")
-@require_permission("ACESSAR_GESTAO")
+@require_permission("NOTAS_FISCAIS")
 def get_pendentes_inutilizacao(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -50,7 +50,7 @@ def get_pendentes_inutilizacao(
 
 
 @router.post("/emitir", response_model=FiscalDocumentOut, status_code=status.HTTP_201_CREATED)
-@require_permission("OPERAR_CAIXA")
+@require_any_permission("OPERAR_CAIXA", "NOTAS_FISCAIS")
 def post_fiscal_emitir(
     payload: FiscalEmitRequest,
     db: Session = Depends(get_db),
@@ -67,7 +67,7 @@ def post_fiscal_emitir(
 
 
 @router.post("/cancelar", response_model=FiscalDocumentOut)
-@require_permission("FISCAL")
+@require_permission("NOTAS_FISCAIS")
 def post_fiscal_cancelar(
     payload: FiscalCancelRequest,
     db: Session = Depends(get_db),
@@ -86,7 +86,7 @@ def post_fiscal_cancelar(
 
 
 @router.post("/inutilizar", status_code=status.HTTP_201_CREATED)
-@require_permission("FISCAL")
+@require_permission("NOTAS_FISCAIS")
 def post_fiscal_inutilizar(
     payload: FiscalInutilizarRequest,
     db: Session = Depends(get_db),
@@ -105,7 +105,7 @@ def post_fiscal_inutilizar(
 
 
 @router.get("/documentos/{doc_id}/xml")
-@require_permission("ACESSAR_GESTAO")
+@require_permission("NOTAS_FISCAIS")
 def download_xml(
     doc_id: int,
     db: Session = Depends(get_db),
@@ -118,7 +118,7 @@ def download_xml(
 
 
 @router.get("/documentos/{doc_id}/danfe")
-@require_permission("ACESSAR_GESTAO")
+@require_permission("NOTAS_FISCAIS")
 def download_danfe(
     doc_id: int,
     db: Session = Depends(get_db),

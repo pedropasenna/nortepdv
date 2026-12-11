@@ -54,6 +54,7 @@ def post_abrir_caixa(
 
 
 @router.get("/caixa/sessao-atual")
+@require_permission("OPERAR_CAIXA")
 def get_sessao_atual(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -80,6 +81,7 @@ def get_sessao_atual(
 
 
 @router.get("/caixa/sessoes", response_model=list[CashSessionOut])
+@require_permission("OPERAR_CAIXA")
 def list_sessoes(
     limit: int = Query(default=30, ge=1, le=200),
     db: Session = Depends(get_db),
@@ -114,6 +116,7 @@ def post_venda(
 
 
 @router.get("/vendas", response_model=list[SaleOut])
+@require_permission("OPERAR_CAIXA")
 def list_vendas(
     sessao_id: int | None = Query(default=None),
     limit: int = Query(default=50, ge=1, le=500),
@@ -128,6 +131,7 @@ def list_vendas(
 
 
 @router.get("/venda/{sale_id}", response_model=SaleOut)
+@require_permission("OPERAR_CAIXA")
 def get_venda(
     sale_id: int,
     db: Session = Depends(get_db),
@@ -212,6 +216,7 @@ def post_suprimento(
 
 
 @router.get("/caixa/relatorio-dia")
+@require_permission("OPERAR_CAIXA")
 def get_relatorio_dia(
     data: date | None = Query(default=None, description="AAAA-MM-DD (padrão: hoje)"),
     db: Session = Depends(get_db),
@@ -221,6 +226,7 @@ def get_relatorio_dia(
 
 
 @router.get("/caixa/consulta-preco", response_model=list[PriceLookupOut])
+@require_permission("OPERAR_CAIXA")
 def caixa_consulta_preco(
     q: str = Query(..., min_length=1, description="EAN, código interno ou nome"),
     db: Session = Depends(get_db),
@@ -264,6 +270,7 @@ def caixa_consulta_preco(
 
 
 @router.get("/caixa/mais-vendidos")
+@require_permission("OPERAR_CAIXA")
 def caixa_mais_vendidos(
     limit: int = Query(default=8, ge=1, le=20),
     db: Session = Depends(get_db),
@@ -338,7 +345,7 @@ def caixa_mais_vendidos(
 
 
 @router.get("/caixa/painel-caixas")
-@require_permission("ACESSAR_GESTAO")
+@require_permission("GESTAO_OPERACAO")
 def get_painel_caixas(
     data: date | None = Query(default=None, description="Data no formato AAAA-MM-DD (padrão: hoje)"),
     db: Session = Depends(get_db),
@@ -349,6 +356,7 @@ def get_painel_caixas(
 
 
 @router.get("/caixa/ler-etiqueta")
+@require_permission("OPERAR_CAIXA")
 def ler_etiqueta_balanca(
     codigo: str = Query(..., min_length=13, max_length=20, description="Código de barras EAN-13 da balança (inicia com 2)"),
     db: Session = Depends(get_db),

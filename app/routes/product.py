@@ -102,7 +102,7 @@ def list_products(
 
 
 @router.get("/resumo-estoque")
-@require_permission("ACESSAR_GESTAO")
+@require_permission("GESTAO_OPERACAO")
 def stock_summary_and_movements(
     incluir_vendas: bool = Query(default=False),
     limit: int = Query(default=60, ge=1, le=300),
@@ -155,7 +155,7 @@ def stock_summary_and_movements(
 
 
 @router.get("/estoque-baixo", response_model=list[ProductOut])
-@require_permission("ACESSAR_GESTAO")
+@require_permission("GESTAO_OPERACAO")
 def low_stock_alerts(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -324,7 +324,7 @@ def post_batch(
 
 
 @router.get("/{produto_id}/lotes", response_model=list[BatchOut])
-@require_permission("ACESSAR_GESTAO")
+@require_permission("GESTAO_OPERACAO")
 def list_batches(
     produto_id: int,
     db: Session = Depends(get_db),
@@ -373,7 +373,7 @@ def post_stock_adjustment(
 
 
 @router.get("/{produto_id}/kardex", response_model=KardexResponse)
-@require_permission("ACESSAR_GESTAO")
+@require_permission("GESTAO_OPERACAO")
 def get_product_kardex(
     produto_id: int,
     db: Session = Depends(get_db),

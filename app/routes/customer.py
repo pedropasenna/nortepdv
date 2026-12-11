@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from app.auth import get_current_user, require_permission
+from app.auth import get_current_user, require_any_permission, require_permission
 from app.database import get_db
 from app.models.customer import Customer
 from app.models.user import User
@@ -44,7 +44,7 @@ class CustomerUpdate(BaseModel):
 
 
 @router.get("/resumo")
-@require_permission("ACESSAR_GESTAO")
+@require_permission("GESTAO_OPERACAO")
 def clientes_resumo(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -53,6 +53,7 @@ def clientes_resumo(
 
 
 @router.get("")
+@require_any_permission("OPERAR_CAIXA", "GESTAO_OPERACAO")
 def get_clientes(
     q: str | None = Query(default=None, description="Busca por nome, telefone ou CPF/CNPJ"),
     filtro: str = Query(default="ativos", description="ativos | arquivados | inadimplentes | devendo | todos"),
@@ -63,7 +64,7 @@ def get_clientes(
 
 
 @router.post("", status_code=status.HTTP_201_CREATED)
-@require_permission("ACESSAR_GESTAO")
+@require_permission("GESTAO_OPERACAO")
 def post_cliente(
     payload: CustomerCreate,
     db: Session = Depends(get_db),
@@ -103,7 +104,7 @@ def post_cliente(
 
 
 @router.put("/{customer_id}")
-@require_permission("ACESSAR_GESTAO")
+@require_permission("GESTAO_OPERACAO")
 def put_cliente(
     customer_id: int,
     payload: CustomerUpdate,
@@ -129,7 +130,7 @@ def put_cliente(
 
 
 @router.post("/{customer_id}/arquivar")
-@require_permission("FINANCEIRO")
+@require_permission("GESTAO_OPERACAO")
 def toggle_archive_cliente(
     customer_id: int,
     db: Session = Depends(get_db),
@@ -144,7 +145,7 @@ def toggle_archive_cliente(
 
 
 @router.get("/{customer_id}/compras")
-@require_permission("ACESSAR_GESTAO")
+@require_permission("GESTAO_OPERACAO")
 def get_cliente_compras(
     customer_id: int,
     db: Session = Depends(get_db),

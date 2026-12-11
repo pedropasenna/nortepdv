@@ -16,47 +16,56 @@ from tests.conftest import login_headers
 def test_store_settings_fiscal_health_and_groups(test_env):
     client = test_env["client"]
     gerente = login_headers(client, "gerente", "gerente123")
+    contador = login_headers(client, "contador", "contador123")
 
     # Leitura pública de configurações (usada na tela de login)
     r_pub = client.get("/configuracoes/loja")
     assert r_pub.status_code == 200
     assert r_pub.json()["regime_tributario"] == "SIMPLES"
 
-    # Atualização de configurações da loja e fiscal
-    r_upd = client.put(
+    # Gerente altera apenas regras operacionais da loja (A Loja); tentar alterar Empresa/Fiscal deve falhar com 403
+    assert client.put("/configuracoes/loja", headers=gerente, json={"nome_fantasia": "Bloqueado"}).status_code == 403
+    r_upd_loja = client.put(
         "/configuracoes/loja",
         headers=gerente,
         json={
-            "nome_fantasia": "Supermercado Norte Teste",
             "margem_padrao_pct": 40.0,
             "dias_aviso_validade": 20,
-            "juros_fiado_mensal_pct": 3.0,
             "emitir_nfce_ao_cobrar": True,
         },
     )
-    assert r_upd.status_code == 200, r_upd.text
-    assert r_upd.json()["nome_fantasia"] == "Supermercado Norte Teste"
-    assert r_upd.json()["margem_padrao_pct"] == 40.0
-    assert r_upd.json()["emitir_nfce_ao_cobrar"] is True
+    assert r_upd_loja.status_code == 200, r_upd_loja.text
+    assert r_upd_loja.json()["margem_padrao_pct"] == 40.0
+    assert r_upd_loja.json()["emitir_nfce_ao_cobrar"] is True
 
-    # Checklist de saúde fiscal e teste SEFAZ
-    r_health = client.get("/configuracoes/saude-fiscal", headers=gerente)
+    # Contador altera dados de Empresa e Fiscal; tentar alterar regra operacional da loja deve falhar com 403
+    assert client.put("/configuracoes/loja", headers=contador, json={"margem_padrao_pct": 50.0}).status_code == 403
+    r_upd_fiscal = client.put(
+        "/configuracoes/loja",
+        headers=contador,
+        json={"nome_fantasia": "Supermercado Norte Teste"},
+    )
+    assert r_upd_fiscal.status_code == 200, r_upd_fiscal.text
+    assert r_upd_fiscal.json()["nome_fantasia"] == "Supermercado Norte Teste"
+
+    # Checklist de saúde fiscal e teste SEFAZ (Contador / Admin)
+    r_health = client.get("/configuracoes/saude-fiscal", headers=contador)
     assert r_health.status_code == 200
     assert len(r_health.json()["itens"]) >= 5
-    r_sefaz = client.post("/configuracoes/testar-sefaz", headers=gerente)
+    r_sefaz = client.post("/configuracoes/testar-sefaz", headers=contador)
     assert r_sefaz.status_code == 200
     assert r_sefaz.json()["ok"] is True
 
-    # Grupos fiscais + presets por ramo + vínculo em massa
-    r_grps = client.get("/tributacao/grupos", headers=gerente)
+    # Grupos fiscais + presets por ramo + vínculo em massa (Contador / Admin)
+    r_grps = client.get("/tributacao/grupos", headers=contador)
     assert r_grps.status_code == 200
     assert r_grps.json()["total_grupos"] >= 4
 
-    r_preset = client.post("/tributacao/grupos/modelos-ramo", headers=gerente, json={"ramo": "PADARIA"})
+    r_preset = client.post("/tributacao/grupos/modelos-ramo", headers=contador, json={"ramo": "PADARIA"})
     assert r_preset.status_code == 200
     assert r_preset.json()["criados"] >= 1
 
-    # Cadastra produto sem grupo e aplica em massa
+    # Cadastra produto sem grupo (gerente) e aplica grupo em massa (contador)
     p = client.post(
         "/produtos",
         headers=gerente,
@@ -65,12 +74,12 @@ def test_store_settings_fiscal_health_and_groups(test_env):
     bebida_grp = next(g for g in r_grps.json()["grupos"] if g["monofasico"])
     r_bulk = client.post(
         "/tributacao/grupos/aplicar-em-massa",
-        headers=gerente,
+        headers=contador,
         json={"fiscal_group_id": bebida_grp["id"], "somente_sem_grupo": True},
     )
     assert r_bulk.status_code == 200
     assert r_bulk.json()["produtos_atualizados"] == 1
-    assert client.get(f"/produtos/{p['id']}", headers=gerente).json()["fiscal_group_id"] == bebida_grp["id"]
+    assert client.get(f"/produtos/{p['id']}", headers=contador).json()["fiscal_group_id"] == bebida_grp["id"]
 
 
 def test_customers_fiado_blocked_diverso_bestsellers_dashboard_and_livro_caixa_saldo_anterior(test_env):
@@ -142,11 +151,12 @@ def test_customers_fiado_blocked_diverso_bestsellers_dashboard_and_livro_caixa_s
     assert hist["total_compras"] == 1
     assert hist["total_gasto"] == 50.0
 
-    # 5. Livro Caixa: hoje deve conter VENDA (R$ 50); amanhã deve transportar saldo_anterior = 50.0
+    # 5. Livro Caixa (Contador/Admin): hoje deve conter VENDA (R$ 50); amanhã deve transportar saldo_anterior = 50.0
+    contador = login_headers(client, "contador", "contador123")
     hoje = date.today()
     lc_today = client.get(
         f"/financeiro/livro-caixa?data_inicio={hoje.isoformat()}&data_fim={hoje.isoformat()}",
-        headers=gerente,
+        headers=contador,
     ).json()
     assert lc_today["saldo_anterior"] == 0.0
     assert lc_today["total_entradas"] == 50.0
@@ -154,7 +164,7 @@ def test_customers_fiado_blocked_diverso_bestsellers_dashboard_and_livro_caixa_s
     amanha = hoje + timedelta(days=1)
     lc_tomorrow = client.get(
         f"/financeiro/livro-caixa?data_inicio={amanha.isoformat()}&data_fim={amanha.isoformat()}",
-        headers=gerente,
+        headers=contador,
     ).json()
     assert lc_tomorrow["saldo_anterior"] == 50.0
     assert lc_tomorrow["saldo_final"] == 50.0
@@ -246,8 +256,9 @@ def test_accountant_zip_inventory_nfe_preview_csv_and_expiry_financials(test_env
     ).json()
     client.post("/fiscal/emitir", headers=gerente, json={"sale_id": sale["id"], "modelo": "65"})
 
+    contador = login_headers(client, "contador", "contador123")
     hoje = date.today()
-    r_zip = client.get(f"/contador/pacote-zip?ano={hoje.year}&mes={hoje.month}", headers=gerente)
+    r_zip = client.get(f"/contador/pacote-zip?ano={hoje.year}&mes={hoje.month}", headers=contador)
     assert r_zip.status_code == 200
     assert r_zip.headers["content-type"] == "application/zip"
     with zipfile.ZipFile(io.BytesIO(r_zip.content)) as zf:
@@ -255,13 +266,13 @@ def test_accountant_zip_inventory_nfe_preview_csv_and_expiry_financials(test_env
         assert any(n.endswith(".xml") for n in names)
         assert any("resumo_notas" in n for n in names)
 
-    r_inv = client.get(f"/contador/inventario?data_corte={hoje.isoformat()}", headers=gerente)
+    r_inv = client.get(f"/contador/inventario?data_corte={hoje.isoformat()}", headers=contador)
     assert r_inv.status_code == 200
     assert r_inv.json()["produtos_com_estoque"] >= 1
-    assert client.get(f"/contador/inventario/pdf?data_corte={hoje.isoformat()}", headers=gerente).status_code == 200
-    assert client.get(f"/contador/inventario/csv?data_corte={hoje.isoformat()}", headers=gerente).status_code == 200
-    assert client.get("/contador/livro-caixa/pdf", headers=gerente).status_code == 200
-    assert client.get("/contador/livro-caixa/csv", headers=gerente).status_code == 200
+    assert client.get(f"/contador/inventario/pdf?data_corte={hoje.isoformat()}", headers=contador).status_code == 200
+    assert client.get(f"/contador/inventario/csv?data_corte={hoje.isoformat()}", headers=contador).status_code == 200
+    assert client.get("/contador/livro-caixa/pdf", headers=contador).status_code == 200
+    assert client.get("/contador/livro-caixa/csv", headers=contador).status_code == 200
 
     # 6. Pendentes de inutilização e PWA manifest/sw
     assert client.get("/fiscal/pendentes-inutilizacao", headers=gerente).status_code == 200
@@ -270,9 +281,11 @@ def test_accountant_zip_inventory_nfe_preview_csv_and_expiry_financials(test_env
 
 
 def test_operador_balcao_only_and_gestao_restricted_to_gerente_admin(test_env):
+    """Testa matriz completa de permissões dos 4 perfis: ADMIN, GERENTE, CONTADOR e OPERADOR."""
     client = test_env["client"]
     operador = login_headers(client, "operador", "operador123")
     gerente = login_headers(client, "gerente", "gerente123")
+    contador = login_headers(client, "contador", "contador123")
     admin = login_headers(client, "admin", "admin123")
 
     # Setup pelo gerente: produto e cliente
@@ -287,10 +300,10 @@ def test_operador_balcao_only_and_gestao_restricted_to_gerente_admin(test_env):
         json={"nome": "Carlos Balcao", "telefone": "(11) 98888-7777", "limite_credito": 100.0},
     ).json()
 
-    # 1. Rotas exclusivas de Gestão DEVEM bloquear OPERADOR (403)
-    gestao_gets = [
+    # Grupos de rotas GET por perfil
+    operacao_gets = [
         "/painel?periodo=30d",
-        "/busca-global?q=agua",
+        "/caixa/painel-caixas",
         "/clientes/resumo",
         f"/clientes/{cust['id']}/compras",
         "/produtos/resumo-estoque",
@@ -299,33 +312,76 @@ def test_operador_balcao_only_and_gestao_restricted_to_gerente_admin(test_env):
         f"/produtos/{prod['id']}/kardex",
         "/validade/resumo",
         "/validade/alertas",
+        "/auditoria",
+    ]
+    notas_entrada_gets = [
         "/fiscal/documentos",
         "/fiscal/pendentes-inutilizacao",
         "/nfe/importadas",
         "/nfe/mapeamentos",
+    ]
+    contabil_fiscal_gets = [
         "/financeiro/fornecedores",
         "/financeiro/despesas",
         "/financeiro/contas-pagar",
         "/financeiro/dre",
         "/financeiro/livro-caixa",
+        "/financeiro/funcionarios",
         "/tributacao/grupos",
+        "/tributacao/apuracao-mensal",
+        f"/tributacao/simular-produto/{prod['id']}",
         "/configuracoes/saude-fiscal",
         "/contador/inventario",
-        "/auditoria",
-        "/auth/usuarios",
+        "/contador/cruzamento-fiscal",
+        "/contador/fechamentos",
     ]
-    for path in gestao_gets:
+    admin_only_gets = ["/auth/usuarios"]
+
+    all_gestao_gets = operacao_gets + notas_entrada_gets + contabil_fiscal_gets + admin_only_gets + ["/busca-global?q=agua"]
+
+    # 1. ADMIN acessa 100% de todas as rotas
+    for path in all_gestao_gets:
+        assert client.get(path, headers=admin).status_code == 200, f"ADMIN falhou em GET {path}"
+
+    # 2. OPERADOR recebe 403 em TODAS as rotas de Gestão
+    for path in all_gestao_gets:
         r_op = client.get(path, headers=operador)
         assert r_op.status_code == 403, f"OPERADOR deveria receber 403 em GET {path}, recebeu {r_op.status_code}"
-        # Admin tem acesso a todas (incluindo /auth/usuarios)
-        assert client.get(path, headers=admin).status_code == 200, f"ADMIN falhou em GET {path}"
-        if path != "/auth/usuarios":
-            assert client.get(path, headers=gerente).status_code == 200, f"GERENTE falhou em GET {path}"
 
-    # POSTs de Gestão bloqueados para OPERADOR
+    # 3. GERENTE acessa Operação + Notas/Entrada + busca-global, mas recebe 403 em Financeiro/DRE, Tributação, Contador, Empresa/Fiscal e Usuários
+    for path in operacao_gets + notas_entrada_gets + ["/busca-global?q=agua"]:
+        assert client.get(path, headers=gerente).status_code == 200, f"GERENTE falhou em GET {path}"
+    for path in contabil_fiscal_gets + admin_only_gets:
+        r_ger = client.get(path, headers=gerente)
+        assert r_ger.status_code == 403, f"GERENTE deveria receber 403 em GET {path}, recebeu {r_ger.status_code}"
+
+    # Painel do GERENTE não vaza DRE nem RBT12
+    painel_ger = client.get("/painel?periodo=30d", headers=gerente).json()
+    assert painel_ger["dre_mes"] is None
+    assert painel_ger["rbt12"] is None
+    assert painel_ger["projecao_mes"]["lucro_liquido_dre_atual"] is None
+
+    # 4. CONTADOR acessa Fiscal & Compras (Notas, Entrada, Financeiro/DRE, Tributação, Contador) + Empresa e Fiscal, e recebe 403 em Operação, Balcão, Auditoria, Backup e Usuários
+    for path in notas_entrada_gets + contabil_fiscal_gets + ["/busca-global?q=agua"]:
+        assert client.get(path, headers=contador).status_code == 200, f"CONTADOR falhou em GET {path}"
+    for path in operacao_gets + admin_only_gets:
+        r_cnt = client.get(path, headers=contador)
+        assert r_cnt.status_code == 403, f"CONTADOR deveria receber 403 em GET {path}, recebeu {r_cnt.status_code}"
+
+    # CONTADOR bloqueado no Balcão, Caixa, Clientes, Produtos (escrita) e Backup
+    assert client.post("/caixa/abrir", headers=contador, json={"valor_inicial": 50.0}).status_code == 403
+    assert client.get("/caixa/sessao-atual", headers=contador).status_code == 403
+    assert client.get("/caixa/mais-vendidos", headers=contador).status_code == 403
+    assert client.get("/clientes?filtro=ativos", headers=contador).status_code == 403
+    assert client.post("/clientes", headers=contador, json={"nome": "Bloqueado"}).status_code == 403
+    assert client.post("/produtos", headers=contador, json={"nome": "Bloqueado", "custo_atual": 1, "preco_venda": 2}).status_code == 403
+    assert client.post("/backup", headers=contador).status_code == 403
+
+    # POSTs de Gestão bloqueados para OPERADOR e GERENTE (contábil/fiscal)
     assert client.post("/clientes", headers=operador, json={"nome": "Bloqueado"}).status_code == 403
     assert client.post("/validade/verificar", headers=operador).status_code == 403
     assert client.post("/configuracoes/testar-sefaz", headers=operador).status_code == 403
+    assert client.post("/configuracoes/testar-sefaz", headers=gerente).status_code == 403
     assert (
         client.post(
             "/impostos/comparar",
@@ -334,9 +390,17 @@ def test_operador_balcao_only_and_gestao_restricted_to_gerente_admin(test_env):
         ).status_code
         == 403
     )
+    assert (
+        client.post(
+            "/impostos/comparar",
+            headers=gerente,
+            json={"receita_mes": 10000.0, "faturamento_12m": 120000.0},
+        ).status_code
+        == 403
+    )
     assert client.put("/configuracoes/loja", headers=operador, json={"nome_fantasia": "Hack"}).status_code == 403
 
-    # 2. Fluxo completo do Balcão continua 100% funcional para OPERADOR
+    # 5. Fluxo completo do Balcão continua 100% funcional para OPERADOR
     assert client.get("/configuracoes/loja").status_code == 200
     assert client.get("/produtos", headers=operador).status_code == 200
     assert client.get("/caixa/consulta-preco?q=Agua", headers=operador).status_code == 200

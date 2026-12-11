@@ -39,7 +39,7 @@ router = APIRouter(prefix="/financeiro", tags=["Financeiro (Despesas, DRE & Livr
 
 # --- FORNECEDORES ---
 @router.get("/fornecedores", response_model=list[SupplierOut])
-@require_permission("ACESSAR_GESTAO")
+@require_permission("FINANCEIRO")
 def list_suppliers(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -103,7 +103,7 @@ def delete_supplier(
 
 # --- DESPESAS ---
 @router.get("/despesas", response_model=list[ExpenseOut])
-@require_permission("ACESSAR_GESTAO")
+@require_permission("FINANCEIRO")
 def list_expenses(
     categoria: str | None = Query(default=None),
     db: Session = Depends(get_db),
@@ -189,7 +189,7 @@ def delete_expense(
 
 # --- CONTAS A PAGAR ---
 @router.get("/contas-pagar", response_model=list[PayableOut])
-@require_permission("ACESSAR_GESTAO")
+@require_permission("FINANCEIRO")
 def list_payables(
     status_filtro: str | None = Query(default=None, alias="status"),
     db: Session = Depends(get_db),
@@ -258,7 +258,7 @@ def pay_payable(
 
 # --- DRE E LIVRO CAIXA ---
 @router.get("/dre")
-@require_permission("ACESSAR_GESTAO")
+@require_permission("FINANCEIRO")
 def dre_mensal(
     ano: int = Query(default=date.today().year, ge=2000, le=2100),
     mes: int = Query(default=date.today().month, ge=1, le=12),
@@ -269,7 +269,7 @@ def dre_mensal(
 
 
 @router.get("/livro-caixa")
-@require_permission("ACESSAR_GESTAO")
+@require_permission("FINANCEIRO")
 def livro_caixa(
     data_inicio: date | None = Query(default=None),
     data_fim: date | None = Query(default=None),
@@ -300,7 +300,7 @@ class EmployeeUpdateRequest(BaseModel):
 
 
 @router.get("/funcionarios")
-@require_permission("ACESSAR_GESTAO")
+@require_permission("FINANCEIRO")
 def list_employees_and_payroll(
     incluir_inativos: bool = Query(default=False),
     db: Session = Depends(get_db),

@@ -543,8 +543,84 @@ function logout(silent = false) {
   if (!silent) toast("Sessão encerrada.", "info");
 }
 
+const ROLE_ALLOWED_TABS = {
+  ADMIN: [
+    "painel", "caixas", "clientes", "produtos", "estoque", "validade",
+    "notas", "entrada", "financeiro", "tributacao", "contador",
+    "empresa", "loja", "auditoria",
+  ],
+  GERENTE: [
+    "painel", "caixas", "clientes", "produtos", "estoque", "validade",
+    "notas", "entrada", "loja", "auditoria",
+  ],
+  CONTADOR: [
+    "notas", "entrada", "financeiro", "tributacao", "contador", "empresa",
+  ],
+  OPERADOR: [],
+};
+
+const ROLE_DEFAULT_TAB = {
+  ADMIN: "painel",
+  GERENTE: "painel",
+  CONTADOR: "contador",
+};
+
 function canAccessGestao() {
-  return Boolean(state.user && (state.user.role === "GERENTE" || state.user.role === "ADMIN"));
+  return Boolean(state.user && (ROLE_ALLOWED_TABS[state.user.role] || []).length > 0);
+}
+
+function canAccessBalcao() {
+  return Boolean(state.user && ["OPERADOR", "GERENTE", "ADMIN"].includes(state.user.role));
+}
+
+function canAccessTab(tabId) {
+  return Boolean(state.user && (ROLE_ALLOWED_TABS[state.user.role] || []).includes(tabId));
+}
+
+function getDefaultTabForRole() {
+  return (state.user && ROLE_DEFAULT_TAB[state.user.role]) || "painel";
+}
+
+function applyRoleNavigation() {
+  const role = state.user ? state.user.role : null;
+  const allowed = new Set(ROLE_ALLOWED_TABS[role] || []);
+
+  document.querySelectorAll("#gestaoNav .nav-item").forEach((btn) => {
+    const tab = btn.getAttribute("data-tab");
+    btn.classList.toggle("hidden", !allowed.has(tab));
+  });
+
+  document.querySelectorAll("#gestaoNav .nav-section-label[data-nav-section]").forEach((lbl) => {
+    const sec = lbl.getAttribute("data-nav-section");
+    const hasVisible = Array.from(document.querySelectorAll(`#gestaoNav .nav-item[data-nav-group="${sec}"]`)).some(
+      (b) => !b.classList.contains("hidden")
+    );
+    lbl.classList.toggle("hidden", !hasVisible);
+  });
+
+  const hasBalcao = canAccessBalcao();
+  const hasGestao = canAccessGestao();
+  const btnBalcao = document.getElementById("btnSidebarGoBalcao");
+  const btnHub = document.getElementById("btnSidebarSwitchMod");
+  const btnLogout = document.getElementById("btnSidebarLogout");
+  if (btnBalcao) btnBalcao.classList.toggle("hidden", !hasBalcao);
+  if (btnHub) btnHub.classList.toggle("hidden", !(hasBalcao && hasGestao));
+  if (btnLogout) btnLogout.classList.toggle("hidden", hasBalcao);
+
+  const viewToggle = document.getElementById("viewModeToggle");
+  if (viewToggle) {
+    viewToggle.classList.toggle("hidden", role !== "ADMIN");
+  }
+  if (role === "CONTADOR") {
+    setViewMode("contador", true);
+  } else if (role === "GERENTE") {
+    setViewMode("dono", true);
+  }
+
+  const usersCard = document.getElementById("lojaUsersCard");
+  if (usersCard) {
+    usersCard.classList.toggle("hidden", role !== "ADMIN");
+  }
 }
 
 function showOnlyView(viewId) {
@@ -577,13 +653,21 @@ async function bootstrapAfterLogin() {
   if (greet) greet.textContent = `${greetingText()}, ${state.user.nome}. Onde você vai trabalhar agora?`;
 
   const hasGestao = canAccessGestao();
+  const hasBalcao = canAccessBalcao();
   const btnSwitchMod = document.getElementById("btnBalcaoSwitchModule");
-  if (btnSwitchMod) btnSwitchMod.classList.toggle("hidden", !hasGestao);
+  if (btnSwitchMod) btnSwitchMod.classList.toggle("hidden", !(hasGestao && hasBalcao));
   const btnOpenGestao = document.getElementById("btnOpenGestao");
   if (btnOpenGestao) btnOpenGestao.classList.toggle("hidden", !hasGestao);
 
+  applyRoleNavigation();
+  if (!canAccessTab(state.activeTab)) {
+    state.activeTab = getDefaultTabForRole();
+  }
+
   if (!hasGestao) {
     await enterModule("balcao");
+  } else if (!hasBalcao) {
+    await enterModule("gestao");
   } else {
     enterModule("hub");
   }
@@ -592,9 +676,15 @@ async function bootstrapAfterLogin() {
 async function enterModule(mod) {
   if ((mod === "gestao" || mod === "hub") && !canAccessGestao()) {
     if (mod === "gestao") {
-      toast("Acesso à Gestão é exclusivo para Gerente e Administrador.", "warn");
+      toast("Acesso à Gestão não permitido para este perfil.", "warn");
     }
     mod = "balcao";
+  }
+  if ((mod === "balcao" || mod === "hub") && !canAccessBalcao()) {
+    if (mod === "balcao") {
+      toast("O perfil Contador tem acesso exclusivo aos módulos fiscais e contábeis na Gestão.", "warn");
+    }
+    mod = "gestao";
   }
   state.module = mod;
   if (mod === "hub") {
@@ -613,7 +703,9 @@ async function enterModule(mod) {
   }
   if (mod === "gestao") {
     showOnlyView("gestaoView");
-    await switchTab(state.activeTab || "painel");
+    applyRoleNavigation();
+    const targetTab = canAccessTab(state.activeTab) ? state.activeTab : getDefaultTabForRole();
+    await switchTab(targetTab);
   }
 }
 
@@ -1616,13 +1708,17 @@ function renderCmdKResults(q, remote = null) {
   const ql = (q || "").trim().toLowerCase();
 
   const navItems = [
-    { type: "mod", label: "Ir para o Balcão (Frente de Caixa)", sub: "Tecla 1 · Vendas rápidas", action: "enterModule('balcao');closeCmdK();" },
-    ...Object.entries(TAB_META).map(([id, meta]) => ({
-      type: "tab",
-      label: meta.title,
-      sub: meta.sub,
-      action: `goToGestaoTab('${id}')`,
-    })),
+    ...(canAccessBalcao()
+      ? [{ type: "mod", label: "Ir para o Balcão (Frente de Caixa)", sub: "Tecla 1 · Vendas rápidas", action: "enterModule('balcao');closeCmdK();" }]
+      : []),
+    ...Object.entries(TAB_META)
+      .filter(([id]) => canAccessTab(id))
+      .map(([id, meta]) => ({
+        type: "tab",
+        label: meta.title,
+        sub: meta.sub,
+        action: `goToGestaoTab('${id}')`,
+      })),
   ].filter((item) => !ql || item.label.toLowerCase().includes(ql) || item.sub.toLowerCase().includes(ql));
 
   let html = "";
@@ -1637,7 +1733,7 @@ function renderCmdKResults(q, remote = null) {
   }
 
   if (remote) {
-    if (remote.produtos?.length) {
+    if (remote.produtos?.length && canAccessTab("produtos")) {
       html += `<div class="cmdk-group-title">Produtos</div>`;
       html += remote.produtos
         .map(
@@ -1645,7 +1741,7 @@ function renderCmdKResults(q, remote = null) {
         )
         .join("");
     }
-    if (remote.clientes?.length) {
+    if (remote.clientes?.length && canAccessTab("clientes")) {
       html += `<div class="cmdk-group-title">Clientes</div>`;
       html += remote.clientes
         .map(
@@ -1653,7 +1749,7 @@ function renderCmdKResults(q, remote = null) {
         )
         .join("");
     }
-    if (remote.fornecedores?.length) {
+    if (remote.fornecedores?.length && canAccessTab("financeiro")) {
       html += `<div class="cmdk-group-title">Fornecedores</div>`;
       html += remote.fornecedores
         .map(
@@ -1670,7 +1766,11 @@ function renderCmdKResults(q, remote = null) {
 function goToGestaoTab(tabId) {
   closeCmdK();
   if (!canAccessGestao()) {
-    toast("Acesso à Gestão é exclusivo para Gerente e Administrador.", "warn");
+    toast("Acesso à Gestão não permitido para este perfil.", "warn");
+    return;
+  }
+  if (!canAccessTab(tabId)) {
+    toast("Esta tela não está liberada para o seu perfil de acesso.", "warn");
     return;
   }
   state.activeTab = tabId;

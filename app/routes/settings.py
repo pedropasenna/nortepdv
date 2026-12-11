@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
-from app.auth import get_current_user, require_permission
+from app.auth import get_current_user, require_permission, user_has_permission
 from app.database import get_db
 from app.models.product import Product
 from app.models.settings import FiscalGroup
@@ -132,15 +132,60 @@ def get_loja_settings(
     return get_or_create_store_settings(db)
 
 
+_EMPRESA_FISCAL_FIELDS = {
+    "nome_fantasia",
+    "razao_social",
+    "cnpj",
+    "inscricao_estadual",
+    "endereco",
+    "cidade_uf",
+    "uf",
+    "telefone",
+    "regime_tributario",
+    "anexo_padrao",
+    "focus_ambiente",
+    "serie_nfce",
+    "serie_nfe",
+    "faturamento_anterior_12m",
+    "certificado_tipo",
+    "certificado_validade",
+}
+_CONFIG_LOJA_FIELDS = {
+    "margem_padrao_pct",
+    "dias_aviso_validade",
+    "juros_fiado_mensal_pct",
+    "prazo_fiado_padrao_dias",
+    "emitir_nfce_ao_cobrar",
+    "imprimir_automatico",
+}
+
+
 @router.put("/configuracoes/loja", response_model=StoreSettingsOut)
-@require_permission("FISCAL")
 def update_loja_settings(
     payload: StoreSettingsUpdate,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    st = get_or_create_store_settings(db)
     changes = payload.model_dump(exclude_unset=True)
+    touched_fiscal = bool(set(changes.keys()) & _EMPRESA_FISCAL_FIELDS)
+    touched_loja = bool(set(changes.keys()) & _CONFIG_LOJA_FIELDS)
+    if touched_fiscal and not user_has_permission(current_user, "EMPRESA_FISCAL"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Acesso negado: perfil '{current_user.role}' não pode alterar dados de Empresa e Fiscal.",
+        )
+    if touched_loja and not user_has_permission(current_user, "CONFIG_LOJA"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Acesso negado: perfil '{current_user.role}' não pode alterar regras operacionais da loja.",
+        )
+    if not touched_fiscal and not touched_loja:
+        if not (user_has_permission(current_user, "EMPRESA_FISCAL") or user_has_permission(current_user, "CONFIG_LOJA")):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Acesso negado para o perfil '{current_user.role}'.",
+            )
+    st = get_or_create_store_settings(db)
     if "cnpj" in changes and changes["cnpj"] is not None:
         changes["cnpj"] = "".join(c for c in changes["cnpj"] if c.isdigit()) or st.cnpj
     if "uf" in changes and changes["uf"] is not None:
@@ -166,7 +211,7 @@ def update_loja_settings(
 
 
 @router.get("/configuracoes/saude-fiscal")
-@require_permission("ACESSAR_GESTAO")
+@require_permission("EMPRESA_FISCAL")
 def get_saude_fiscal(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -175,7 +220,7 @@ def get_saude_fiscal(
 
 
 @router.post("/configuracoes/testar-sefaz")
-@require_permission("ACESSAR_GESTAO")
+@require_permission("EMPRESA_FISCAL")
 def post_testar_sefaz(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -184,7 +229,7 @@ def post_testar_sefaz(
 
 
 @router.get("/tributacao/grupos")
-@require_permission("ACESSAR_GESTAO")
+@require_permission("TRIBUTACAO")
 def get_fiscal_groups(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -193,7 +238,7 @@ def get_fiscal_groups(
 
 
 @router.post("/tributacao/grupos", status_code=status.HTTP_201_CREATED)
-@require_permission("FISCAL")
+@require_permission("TRIBUTACAO")
 def create_fiscal_group(
     payload: FiscalGroupCreate,
     db: Session = Depends(get_db),
@@ -232,7 +277,7 @@ def create_fiscal_group(
 
 
 @router.put("/tributacao/grupos/{group_id}")
-@require_permission("FISCAL")
+@require_permission("TRIBUTACAO")
 def update_fiscal_group(
     group_id: int,
     payload: FiscalGroupUpdate,
@@ -263,7 +308,7 @@ def update_fiscal_group(
 
 
 @router.post("/tributacao/grupos/aplicar-em-massa")
-@require_permission("FISCAL")
+@require_permission("TRIBUTACAO")
 def bulk_assign_fiscal_group(
     payload: BulkAssignGroupRequest,
     db: Session = Depends(get_db),
@@ -299,7 +344,7 @@ def bulk_assign_fiscal_group(
 
 
 @router.post("/tributacao/grupos/modelos-ramo")
-@require_permission("FISCAL")
+@require_permission("TRIBUTACAO")
 def post_modelos_ramo(
     payload: RamoPresetRequest,
     db: Session = Depends(get_db),
@@ -309,7 +354,7 @@ def post_modelos_ramo(
 
 
 @router.post("/tributacao/sincronizar-regime")
-@require_permission("FISCAL")
+@require_permission("TRIBUTACAO")
 def post_sincronizar_regime(
     reclassificar_produtos_ncm: bool = True,
     db: Session = Depends(get_db),
@@ -345,7 +390,7 @@ def post_sincronizar_regime(
 
 
 @router.get("/tributacao/classificar-ncm")
-@require_permission("ACESSAR_GESTAO")
+@require_permission("TRIBUTACAO")
 def get_classificar_ncm(
     ncm: str,
     db: Session = Depends(get_db),
@@ -358,7 +403,7 @@ def get_classificar_ncm(
 
 
 @router.get("/tributacao/simular-produto/{produto_id}")
-@require_permission("ACESSAR_GESTAO")
+@require_permission("TRIBUTACAO")
 def get_simular_produto_100(
     produto_id: int,
     db: Session = Depends(get_db),
@@ -374,7 +419,7 @@ def get_simular_produto_100(
 
 
 @router.get("/tributacao/apuracao-mensal")
-@require_permission("ACESSAR_GESTAO")
+@require_permission("TRIBUTACAO")
 def get_apuracao_mensal(
     ano: int | None = None,
     mes: int | None = None,

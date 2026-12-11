@@ -16,7 +16,7 @@ calculator = TaxCalculator()
 
 
 @router.post("/calcular")
-@require_permission("ACESSAR_GESTAO")
+@require_permission("TRIBUTACAO")
 def calcular_imposto(
     payload: TaxCalculateRequest,
     db: Session = Depends(get_db),
@@ -45,7 +45,7 @@ def calcular_imposto(
 
 
 @router.post("/comparar")
-@require_permission("ACESSAR_GESTAO")
+@require_permission("TRIBUTACAO")
 def comparar_regimes(
     payload: TaxCompareRequest,
     db: Session = Depends(get_db),

@@ -19,7 +19,7 @@ from app.config import SECRET_KEY, TOKEN_TTL_HOURS
 from app.database import get_db
 from app.models.user import User, UserRole
 
-# Permissões por perfil
+# Permissões por perfil (somente ADMIN tem acesso a tudo)
 ROLE_PERMISSIONS: dict[str, set[str]] = {
     UserRole.OPERADOR.value: {
         "OPERAR_CAIXA",
@@ -28,6 +28,7 @@ ROLE_PERMISSIONS: dict[str, set[str]] = {
     },
     UserRole.GERENTE.value: {
         "ACESSAR_GESTAO",
+        "GESTAO_OPERACAO",
         "OPERAR_CAIXA",
         "CONSULTAR_PRODUTO",
         "SUPRIMENTO",
@@ -39,14 +40,26 @@ ROLE_PERMISSIONS: dict[str, set[str]] = {
         "VISUALIZAR_CUSTO",
         "DESCARTE_LOTE",
         "GERENCIAR_PRODUTOS",
-        "FINANCEIRO",
+        "NOTAS_FISCAIS",
         "IMPORTAR_NFE",
-        "FISCAL",
+        "CONFIG_LOJA",
         "AUDITORIA",
         "BACKUP",
     },
+    UserRole.CONTADOR.value: {
+        "ACESSAR_GESTAO",
+        "CONSULTAR_PRODUTO",
+        "VISUALIZAR_CUSTO",
+        "NOTAS_FISCAIS",
+        "IMPORTAR_NFE",
+        "FINANCEIRO",
+        "TRIBUTACAO",
+        "CONTADOR",
+        "EMPRESA_FISCAL",
+    },
     UserRole.ADMIN.value: {
         "ACESSAR_GESTAO",
+        "GESTAO_OPERACAO",
         "OPERAR_CAIXA",
         "CONSULTAR_PRODUTO",
         "SUPRIMENTO",
@@ -58,9 +71,13 @@ ROLE_PERMISSIONS: dict[str, set[str]] = {
         "VISUALIZAR_CUSTO",
         "DESCARTE_LOTE",
         "GERENCIAR_PRODUTOS",
-        "FINANCEIRO",
+        "NOTAS_FISCAIS",
         "IMPORTAR_NFE",
-        "FISCAL",
+        "FINANCEIRO",
+        "TRIBUTACAO",
+        "CONTADOR",
+        "EMPRESA_FISCAL",
+        "CONFIG_LOJA",
         "AUDITORIA",
         "BACKUP",
         "GERENCIAR_USUARIOS",
@@ -71,6 +88,7 @@ ROLE_PERMISSIONS: dict[str, set[str]] = {
 DEFAULT_USERS: list[tuple[str, str, str, str]] = [
     ("admin", "Administrador", "admin123", UserRole.ADMIN.value),
     ("gerente", "Gerente de Loja", "gerente123", UserRole.GERENTE.value),
+    ("contador", "Contador", "contador123", UserRole.CONTADOR.value),
     ("operador", "Operador de Caixa", "operador123", UserRole.OPERADOR.value),
 ]
 
@@ -234,6 +252,42 @@ def _extract_manager_credentials(kwargs: dict[str, Any]) -> tuple[str | None, st
         elif isinstance(val, dict) and val.get("manager_username") and val.get("manager_password"):
             return str(val["manager_username"]), str(val["manager_password"])
     return None, None
+
+
+def require_any_permission(*permissions: str) -> Callable:
+    """Decorador que exige ao menos uma das permissões listadas."""
+
+    def decorator(func: Callable) -> Callable:
+        if inspect.iscoroutinefunction(func):
+            @functools.wraps(func)
+            async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
+                current_user: User | None = kwargs.get("current_user")
+                if current_user is None:
+                    raise HTTPException(status_code=500, detail="Dependências de autenticação ausentes na rota.")
+                if not any(user_has_permission(current_user, p) for p in permissions):
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail=f"Acesso negado para o perfil '{current_user.role}'.",
+                    )
+                return await func(*args, **kwargs)
+
+            return async_wrapper
+
+        @functools.wraps(func)
+        def sync_wrapper(*args: Any, **kwargs: Any) -> Any:
+            current_user: User | None = kwargs.get("current_user")
+            if current_user is None:
+                raise HTTPException(status_code=500, detail="Dependências de autenticação ausentes na rota.")
+            if not any(user_has_permission(current_user, p) for p in permissions):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=f"Acesso negado para o perfil '{current_user.role}'.",
+                )
+            return func(*args, **kwargs)
+
+        return sync_wrapper
+
+    return decorator
 
 
 def require_permission(permission: str) -> Callable:

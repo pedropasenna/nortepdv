@@ -140,6 +140,7 @@
           <div class="demo-creds">
             <button type="button" class="demo-pill" onclick="quickFillLogin('admin','admin123')">Admin</button>
             <button type="button" class="demo-pill" onclick="quickFillLogin('gerente','gerente123')">Gerente</button>
+            <button type="button" class="demo-pill" onclick="quickFillLogin('contador','contador123')">Contador</button>
             <button type="button" class="demo-pill" onclick="quickFillLogin('operador','operador123')">Operador</button>
           </div>
           <div style="margin-top:10px;font-size:11.5px;">
@@ -412,75 +413,78 @@
       </div>
 
       <nav class="nav-list" id="gestaoNav">
-        <div class="nav-section-label">Operação</div>
-        <button type="button" class="nav-item active" data-tab="painel">
+        <div class="nav-section-label" data-nav-section="operacao">Operação</div>
+        <button type="button" class="nav-item active" data-tab="painel" data-nav-group="operacao">
           <span class="nav-icon">◫</span>
           <span class="nav-texts"><span class="nav-title">Painel</span><span class="nav-sub">O movimento e projeção do mês</span></span>
         </button>
-        <button type="button" class="nav-item" data-tab="caixas">
+        <button type="button" class="nav-item" data-tab="caixas" data-nav-group="operacao">
           <span class="nav-icon">⊞</span>
           <span class="nav-texts"><span class="nav-title">Caixas</span><span class="nav-sub">Operadores, turnos e quebra</span></span>
         </button>
-        <button type="button" class="nav-item" data-tab="clientes">
+        <button type="button" class="nav-item" data-tab="clientes" data-nav-group="operacao">
           <span class="nav-icon">◎</span>
           <span class="nav-texts"><span class="nav-title">Clientes</span><span class="nav-sub">Cadastro e histórico</span></span>
         </button>
-        <button type="button" class="nav-item" data-tab="produtos">
+        <button type="button" class="nav-item" data-tab="produtos" data-nav-group="operacao">
           <span class="nav-icon">◰</span>
           <span class="nav-texts"><span class="nav-title">Produtos</span><span class="nav-sub">Preço, custo e cadastro</span></span>
         </button>
-        <button type="button" class="nav-item" data-tab="estoque">
+        <button type="button" class="nav-item" data-tab="estoque" data-nav-group="operacao">
           <span class="nav-icon">⇵</span>
           <span class="nav-texts"><span class="nav-title">Estoque</span><span class="nav-sub">O que entrou e o que saiu</span></span>
         </button>
-        <button type="button" class="nav-item" data-tab="validade">
+        <button type="button" class="nav-item" data-tab="validade" data-nav-group="operacao">
           <span class="nav-icon">◷</span>
           <span class="nav-texts"><span class="nav-title">Validade</span><span class="nav-sub">Lotes perto de vencer</span></span>
         </button>
 
-        <div class="nav-section-label">Fiscal & Compras</div>
-        <button type="button" class="nav-item" data-tab="notas">
+        <div class="nav-section-label" data-nav-section="fiscal">Fiscal &amp; Compras</div>
+        <button type="button" class="nav-item" data-tab="notas" data-nav-group="fiscal">
           <span class="nav-icon">▤</span>
           <span class="nav-texts"><span class="nav-title">Notas fiscais</span><span class="nav-sub">Emitidas, canceladas e recusadas</span></span>
         </button>
-        <button type="button" class="nav-item" data-tab="entrada">
+        <button type="button" class="nav-item" data-tab="entrada" data-nav-group="fiscal">
           <span class="nav-icon">⤓</span>
           <span class="nav-texts"><span class="nav-title">Entrada de NF-e</span><span class="nav-sub">Importar XML ou planilha</span></span>
         </button>
-        <button type="button" class="nav-item" data-tab="financeiro">
+        <button type="button" class="nav-item" data-tab="financeiro" data-nav-group="fiscal">
           <span class="nav-icon">◈</span>
-          <span class="nav-texts"><span class="nav-title">Financeiro & DRE</span><span class="nav-sub">Contas, despesas e lucro</span></span>
+          <span class="nav-texts"><span class="nav-title">Financeiro &amp; DRE</span><span class="nav-sub">Contas, despesas e lucro</span></span>
         </button>
-        <button type="button" class="nav-item" data-tab="tributacao">
+        <button type="button" class="nav-item" data-tab="tributacao" data-nav-group="fiscal">
           <span class="nav-icon">%</span>
           <span class="nav-texts"><span class="nav-title">Tributação</span><span class="nav-sub">Grupos fiscais e impostos</span></span>
         </button>
-        <button type="button" class="nav-item" data-tab="contador">
+        <button type="button" class="nav-item" data-tab="contador" data-nav-group="fiscal">
           <span class="nav-icon">▣</span>
           <span class="nav-texts"><span class="nav-title">Contador</span><span class="nav-sub">ZIP do mês, inventário e caixa</span></span>
         </button>
 
-        <div class="nav-section-label">Configuração</div>
-        <button type="button" class="nav-item" data-tab="empresa">
+        <div class="nav-section-label" data-nav-section="config">Configuração</div>
+        <button type="button" class="nav-item" data-tab="empresa" data-nav-group="config">
           <span class="nav-icon">⚑</span>
           <span class="nav-texts"><span class="nav-title">Empresa e fiscal</span><span class="nav-sub">CNPJ, regime e saúde SEFAZ</span></span>
         </button>
-        <button type="button" class="nav-item" data-tab="loja">
+        <button type="button" class="nav-item" data-tab="loja" data-nav-group="config">
           <span class="nav-icon">⚙</span>
           <span class="nav-texts"><span class="nav-title">A loja</span><span class="nav-sub">Regras, usuários e backup</span></span>
         </button>
-        <button type="button" class="nav-item" data-tab="auditoria">
+        <button type="button" class="nav-item" data-tab="auditoria" data-nav-group="config">
           <span class="nav-icon">✓</span>
-          <span class="nav-texts"><span class="nav-title">Auditoria & 25 Pontos</span><span class="nav-sub">Trilha e rastreabilidade</span></span>
+          <span class="nav-texts"><span class="nav-title">Auditoria &amp; 25 Pontos</span><span class="nav-sub">Trilha e rastreabilidade</span></span>
         </button>
       </nav>
 
       <div class="sidebar-footer">
-        <button type="button" class="btn btn-sm btn-ghost-dark btn-block" onclick="enterModule('balcao')">
+        <button type="button" class="btn btn-sm btn-ghost-dark btn-block" id="btnSidebarGoBalcao" onclick="enterModule('balcao')">
           <span>⇄</span> <span class="sidebar-foot-text">Ir para o Balcão</span>
         </button>
-        <button type="button" class="btn btn-sm btn-ghost-dark btn-block" onclick="enterModule('hub')">
+        <button type="button" class="btn btn-sm btn-ghost-dark btn-block" id="btnSidebarSwitchMod" onclick="enterModule('hub')">
           <span>⌂</span> <span class="sidebar-foot-text">Trocar de módulo</span>
+        </button>
+        <button type="button" class="btn btn-sm btn-ghost-dark btn-block hidden" id="btnSidebarLogout" onclick="logout()">
+          <span>⎋</span> <span class="sidebar-foot-text">Sair da conta</span>
         </button>
       </div>
     </aside>
@@ -1235,11 +1239,11 @@
           </div>
 
           <div class="grid-2">
-            <div class="card">
+            <div class="card" id="lojaUsersCard">
               <div class="card-header">
                 <div>
                   <div class="card-title">Equipe &amp; Usuários</div>
-                  <div class="card-subtitle">Perfis OPERADOR, GERENTE e ADMIN com permissões granulares.</div>
+                  <div class="card-subtitle">Perfis OPERADOR, GERENTE, CONTADOR e ADMIN com permissões granulares.</div>
                 </div>
                 <button type="button" class="btn btn-primary btn-sm" onclick="openNewUserModal()">+ Novo usuário</button>
               </div>

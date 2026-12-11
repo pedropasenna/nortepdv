@@ -5,6 +5,14 @@ async function switchTab(tabId) {
     enterModule("balcao");
     return;
   }
+  if (typeof canAccessTab === "function" && !canAccessTab(tabId)) {
+    const fallback = typeof getDefaultTabForRole === "function" ? getDefaultTabForRole() : "painel";
+    toast("Esta aba não está disponível para o seu perfil de acesso.", "warn");
+    if (fallback !== tabId && canAccessTab(fallback)) {
+      return switchTab(fallback);
+    }
+    return;
+  }
   state.activeTab = tabId;
   document.querySelectorAll("#gestaoNav .nav-item").forEach((b) => {
     b.classList.toggle("active", b.getAttribute("data-tab") === tabId);
@@ -128,6 +136,10 @@ async function loadPainel(period = null) {
       const lim = rbt.teto_regime || 0;
       const pctLim = lim > 0 ? Math.min(100, Number(((rbt.rbt12 / lim) * 100).toFixed(1))) : 0;
       const fillCls = pctLim >= 90 ? "danger" : pctLim >= 75 ? "warn" : "";
+      const canFin = typeof canAccessTab === "function" ? canAccessTab("financeiro") : true;
+      const canTrib = typeof canAccessTab === "function" ? canAccessTab("tributacao") : true;
+      const showDreCard = canFin && pr.lucro_liquido_dre_atual !== null && pr.lucro_liquido_dre_atual !== undefined;
+      const showRbtCard = canTrib && lim > 0;
       projBox.innerHTML = `
         <div class="info-strip-grid">
           <div class="card" style="margin-bottom:0;padding:14px 16px;">
@@ -138,6 +150,7 @@ async function loadPainel(period = null) {
             <div style="font-size:22px;font-weight:800;margin-top:4px;" class="tabular">${fmtBRL(pr.faturamento_projetado)}</div>
             <div class="muted" style="font-size:12px;margin-top:4px;">${escapeHtml(pr.nota || "")}</div>
           </div>
+          ${showDreCard ? `
           <div class="card" style="margin-bottom:0;padding:14px 16px;cursor:pointer;" onclick="switchTab('financeiro');switchFinSub('dre');">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
               <span class="kpi-label">Lucro líquido real do mês (DRE único)</span>
@@ -145,8 +158,8 @@ async function loadPainel(period = null) {
             </div>
             <div style="font-size:22px;font-weight:800;margin-top:4px;color:${pr.lucro_liquido_dre_atual >= 0 ? "var(--success)" : "var(--danger)"};" class="tabular">${fmtBRL(pr.lucro_liquido_dre_atual)}</div>
             <div class="muted" style="font-size:12px;margin-top:4px;">Receita do mês: ${fmtBRL(pr.receita_mes_atual)} (já considera CMV, folha/provisões, perdas e impostos).</div>
-          </div>
-          ${lim > 0 ? `
+          </div>` : ""}
+          ${showRbtCard ? `
           <div class="card" style="margin-bottom:0;padding:14px 16px;cursor:pointer;" onclick="switchTab('tributacao');">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
               <span class="kpi-label">Faturamento 12m (RBT12) · ${escapeHtml(rbt.regime || "")}</span>
@@ -164,7 +177,7 @@ async function loadPainel(period = null) {
     if (al.lotes_validade > 0) alerts.push(`<button type="button" class="btn btn-warning btn-sm" onclick="switchTab('validade')">◷ ${al.lotes_validade} lote(s) perto de vencer</button>`);
     if (al.estoque_zerado > 0) alerts.push(`<button type="button" class="btn btn-danger btn-sm" onclick="setProdutosFilter('zerado');switchTab('produtos');">! ${al.estoque_zerado} produto(s) zerado(s)</button>`);
     if (al.estoque_baixo > 0) alerts.push(`<button type="button" class="btn btn-outline btn-sm" onclick="setProdutosFilter('baixo');switchTab('produtos');">${al.estoque_baixo} abaixo do mínimo</button>`);
-    if (al.contas_vencidas > 0) alerts.push(`<button type="button" class="btn btn-danger btn-sm" onclick="switchTab('financeiro');switchFinSub('contas');">${al.contas_vencidas} conta(s) a pagar vencida(s)</button>`);
+    if (al.contas_vencidas > 0 && (typeof canAccessTab !== "function" || canAccessTab("financeiro"))) alerts.push(`<button type="button" class="btn btn-danger btn-sm" onclick="switchTab('financeiro');switchFinSub('contas');">${al.contas_vencidas} conta(s) a pagar vencida(s)</button>`);
 
     document.getElementById("painelAlertStrip").innerHTML = alerts.length
       ? `<div class="alert-box alert-warn" style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;"><strong>Atenção hoje na loja:</strong><div class="btn-row">${alerts.join("")}</div></div>`
@@ -387,7 +400,11 @@ function changeProdPage(delta) {
 
 async function loadProdutosTab() {
   try {
-    const [prods, grpData] = await Promise.all([api("/produtos"), api("/tributacao/grupos")]);
+    const canTrib = typeof canAccessTab === "function" ? canAccessTab("tributacao") : true;
+    const [prods, grpData] = await Promise.all([
+      api("/produtos"),
+      canTrib ? api("/tributacao/grupos").catch(() => ({ grupos: [] })) : Promise.resolve({ grupos: [] }),
+    ]);
     state.products = prods;
     state.fiscalGroups = grpData.grupos || [];
     renderProdutosTable();
@@ -762,17 +779,23 @@ async function loadNotasFiscais() {
     const qs = new URLSearchParams();
     if (state.notasFilter.status) qs.set("status", state.notasFilter.status);
     if (state.notasFilter.modelo) qs.set("modelo", state.notasFilter.modelo);
+    const canEmpresa = typeof canAccessTab === "function" ? canAccessTab("empresa") : true;
     const [allDocs, filteredDocs, pend, health] = await Promise.all([
       api("/fiscal/documentos"),
       api(`/fiscal/documentos${qs.toString() ? `?${qs}` : ""}`),
       api("/fiscal/pendentes-inutilizacao"),
-      api("/configuracoes/saude-fiscal"),
+      canEmpresa ? api("/configuracoes/saude-fiscal").catch(() => null) : Promise.resolve(null),
     ]);
 
     const banner = document.getElementById("notasSimuladorBanner");
-    banner.innerHTML = health.modo_simulador
-      ? `<strong>Simulador local SEFAZ ligado (${escapeHtml(health.ambiente)}).</strong> As notas geram XML e DANFE localmente sem valor fiscal. Configure <code>FOCUS_NFE_TOKEN</code> para emitir em produção.`
-      : `<strong>Focus NFe conectado (${escapeHtml(health.ambiente)}).</strong> Emissão real habilitada.`;
+    if (health) {
+      banner.innerHTML = health.modo_simulador
+        ? `<strong>Simulador local SEFAZ ligado (${escapeHtml(health.ambiente)}).</strong> As notas geram XML e DANFE localmente sem valor fiscal. Configure <code>FOCUS_NFE_TOKEN</code> para emitir em produção.`
+        : `<strong>Focus NFe conectado (${escapeHtml(health.ambiente)}).</strong> Emissão real habilitada.`;
+    } else {
+      const amb = (state.storeSettings && state.storeSettings.focus_ambiente) || "homologacao";
+      banner.innerHTML = `<strong>Emissão fiscal (${escapeHtml(amb)}).</strong> Acompanhe aqui as notas emitidas, canceladas e faixas pendentes de inutilização.`;
+    }
 
     const aut = allDocs.filter((d) => d.status === "AUTORIZADO").length;
     const rec = allDocs.filter((d) => d.status === "ERRO").length;
@@ -1582,13 +1605,18 @@ async function loadLojaTab() {
     document.getElementById("ruleEmitirNfce").checked = Boolean(st.emitir_nfce_ao_cobrar);
     document.getElementById("ruleImprimirAuto").checked = Boolean(st.imprimir_automatico);
 
-    try {
-      const users = await api("/auth/usuarios");
-      document.getElementById("usersBody").innerHTML = users
-        .map((u) => `<tr><td><strong>${escapeHtml(u.username)}</strong></td><td>${escapeHtml(u.nome)}</td><td><span class="badge badge-blue">${escapeHtml(u.role)}</span></td><td><span class="badge ${u.ativo ? "badge-green" : "badge-red"}">${u.ativo ? "Ativo" : "Inativo"}</span></td></tr>`)
-        .join("");
-    } catch {
-      document.getElementById("usersBody").innerHTML = `<tr><td colspan="4" class="muted">Apenas ADMIN visualiza a lista de usuários.</td></tr>`;
+    const usersCard = document.getElementById("lojaUsersCard");
+    const isAdmin = state.user && state.user.role === "ADMIN";
+    if (usersCard) usersCard.classList.toggle("hidden", !isAdmin);
+    if (isAdmin) {
+      try {
+        const users = await api("/auth/usuarios");
+        document.getElementById("usersBody").innerHTML = users
+          .map((u) => `<tr><td><strong>${escapeHtml(u.username)}</strong></td><td>${escapeHtml(u.nome)}</td><td><span class="badge badge-blue">${escapeHtml(u.role)}</span></td><td><span class="badge ${u.ativo ? "badge-green" : "badge-red"}">${u.ativo ? "Ativo" : "Inativo"}</span></td></tr>`)
+          .join("");
+      } catch {
+        document.getElementById("usersBody").innerHTML = `<tr><td colspan="4" class="muted">Erro ao carregar usuários.</td></tr>`;
+      }
     }
   } catch (err) { toast(err.message, "error"); }
 }
@@ -1620,7 +1648,7 @@ function openNewUserModal() {
       </div>
       <div class="form-row">
         <div class="field"><label>Senha</label><input id="nuPass" type="password" minlength="4" required /></div>
-        <div class="field"><label>Perfil</label><select id="nuRole"><option value="OPERADOR">OPERADOR</option><option value="GERENTE">GERENTE</option><option value="ADMIN">ADMIN</option></select></div>
+        <div class="field"><label>Perfil</label><select id="nuRole"><option value="OPERADOR">OPERADOR (Balcão)</option><option value="GERENTE">GERENTE (Operação + Compras/Notas)</option><option value="CONTADOR">CONTADOR (Fiscal, Compras e Empresa)</option><option value="ADMIN">ADMIN (Acesso total)</option></select></div>
       </div>
       <button type="submit" class="btn btn-primary btn-block">Criar Usuário</button>
     </form>`

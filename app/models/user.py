@@ -14,6 +14,7 @@ from app.database import Base
 class UserRole(str, enum.Enum):
     OPERADOR = "OPERADOR"
     GERENTE = "GERENTE"
+    CONTADOR = "CONTADOR"
     ADMIN = "ADMIN"
 
 
