@@ -49,6 +49,8 @@ class ProductCreate(BaseModel):
     tipo_produto: Literal["CONSUMO_IMEDIATO", "PREPARO"] = "CONSUMO_IMEDIATO"
     status: Literal["ATIVO", "PENDENTE_REVISAO"] = "ATIVO"
     fiscal_group_id: int | None = None
+    vendido_por_peso: bool = False
+    codigo_balanca: str | None = Field(default=None, max_length=10)
     data_validade_inicial: date | None = None
     codigo_lote_inicial: str | None = None
 
@@ -68,6 +70,8 @@ class ProductUpdate(BaseModel):
     tipo_produto: Literal["CONSUMO_IMEDIATO", "PREPARO"] | None = None
     status: Literal["ATIVO", "PENDENTE_REVISAO"] | None = None
     fiscal_group_id: int | None = None
+    vendido_por_peso: bool | None = None
+    codigo_balanca: str | None = Field(default=None, max_length=10)
 
 
 class ProductOut(BaseModel):
@@ -91,6 +95,8 @@ class ProductOut(BaseModel):
     tipo_produto: str
     status: str
     fiscal_group_id: int | None = None
+    vendido_por_peso: bool = False
+    codigo_balanca: str | None = None
     batches: list[BatchOut] = []
 
 
@@ -134,3 +140,5 @@ class PriceLookupOut(BaseModel):
     estoque_atual: float
     unidade: str
     categoria: str
+    vendido_por_peso: bool = False
+    codigo_balanca: str | None = None

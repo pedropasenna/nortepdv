@@ -88,7 +88,10 @@ class FiscalGroupCreate(BaseModel):
     pis_cofins_cst: str = Field(default="49", max_length=10)
     st_recolhida: bool = False
     monofasico: bool = False
+    aliquota_zero_pis_cofins: bool = False
     aliquota_icms: float = Field(default=0.0, ge=0, le=35)
+    reducao_base_icms_pct: float = Field(default=0.0, ge=0, le=100)
+    ibs_cbs_beneficio: Literal["PADRAO", "ALIQUOTA_ZERO", "REDUCAO_60"] = "PADRAO"
     conferido_contador: bool = False
     padrao: bool = False
 
@@ -102,7 +105,10 @@ class FiscalGroupUpdate(BaseModel):
     pis_cofins_cst: str | None = Field(default=None, max_length=10)
     st_recolhida: bool | None = None
     monofasico: bool | None = None
+    aliquota_zero_pis_cofins: bool | None = None
     aliquota_icms: float | None = Field(default=None, ge=0, le=35)
+    reducao_base_icms_pct: float | None = Field(default=None, ge=0, le=100)
+    ibs_cbs_beneficio: Literal["PADRAO", "ALIQUOTA_ZERO", "REDUCAO_60"] | None = None
     conferido_contador: bool | None = None
     padrao: bool | None = None
 
@@ -139,8 +145,14 @@ def update_loja_settings(
         changes["cnpj"] = "".join(c for c in changes["cnpj"] if c.isdigit()) or st.cnpj
     if "uf" in changes and changes["uf"] is not None:
         changes["uf"] = changes["uf"].strip().upper()
+    prev_regime = st.regime_tributario
+    prev_uf = st.uf
     for field, val in changes.items():
         setattr(st, field, val)
+    if st.regime_tributario != prev_regime or st.uf != prev_uf:
+        from app.services.tax_intelligence_service import sync_fiscal_groups_to_regime
+
+        sync_fiscal_groups_to_regime(db, st.regime_tributario, st.uf)
     log_audit(
         db,
         acao="ATUALIZAR_CONFIG_LOJA",
@@ -294,3 +306,83 @@ def post_modelos_ramo(
     current_user: User = Depends(get_current_user),
 ):
     return load_ramo_presets(db, payload.ramo)
+
+
+@router.post("/tributacao/sincronizar-regime")
+@require_permission("FISCAL")
+def post_sincronizar_regime(
+    reclassificar_produtos_ncm: bool = True,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Alinha grupos fiscais ao regime da loja (CSOSN vs CST) e opcionalmente sugere/aplica grupos por NCM."""
+    from app.services.tax_intelligence_service import (
+        find_matching_fiscal_group_for_ncm,
+        sync_fiscal_groups_to_regime,
+    )
+
+    st = get_or_create_store_settings(db)
+    sync_res = sync_fiscal_groups_to_regime(db, st.regime_tributario, st.uf)
+    reclassificados = 0
+    if reclassificar_produtos_ncm:
+        prods = (
+            db.query(Product)
+            .filter(or_(Product.codigo_interno.is_(None), Product.codigo_interno != "__DIVERSO__"))
+            .all()
+        )
+        for p in prods:
+            if p.ncm:
+                grp = find_matching_fiscal_group_for_ncm(db, p.ncm, st.regime_tributario, st.uf)
+                if grp is not None and p.fiscal_group_id != grp.id:
+                    p.fiscal_group_id = grp.id
+                    reclassificados += 1
+    db.commit()
+    return {
+        **sync_res,
+        "produtos_reclassificados_ncm": reclassificados,
+        "grupos": list_fiscal_groups_with_counts(db),
+    }
+
+
+@router.get("/tributacao/classificar-ncm")
+@require_permission("ACESSAR_GESTAO")
+def get_classificar_ncm(
+    ncm: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    from app.services.tax_intelligence_service import classify_ncm_tax_profile
+
+    st = get_or_create_store_settings(db)
+    return classify_ncm_tax_profile(ncm, regime=st.regime_tributario, uf=st.uf)
+
+
+@router.get("/tributacao/simular-produto/{produto_id}")
+@require_permission("ACESSAR_GESTAO")
+def get_simular_produto_100(
+    produto_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    from app.services.tax_intelligence_service import simulate_product_tax_100
+
+    prod = db.query(Product).filter(Product.id == produto_id).first()
+    if prod is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Produto não encontrado.")
+    st = get_or_create_store_settings(db)
+    return simulate_product_tax_100(db, prod, st)
+
+
+@router.get("/tributacao/apuracao-mensal")
+@require_permission("ACESSAR_GESTAO")
+def get_apuracao_mensal(
+    ano: int | None = None,
+    mes: int | None = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    from datetime import date as _date
+    from app.services.tax_intelligence_service import get_monthly_tax_apuration
+
+    hoje = _date.today()
+    return get_monthly_tax_apuration(db, ano=ano or hoje.year, mes=mes or hoje.month)

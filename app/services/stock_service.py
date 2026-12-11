@@ -93,6 +93,10 @@ def create_product(db: Session, data: dict[str, Any]) -> Product:
     data_validade_inicial: date | None = data.pop("data_validade_inicial", None)
     codigo_lote_inicial: str | None = data.pop("codigo_lote_inicial", None)
 
+    unidade_val = str(data.get("unidade", "UN") or "UN").strip().upper()
+    vendido_por_peso = bool(data.get("vendido_por_peso", False)) or unidade_val in ("KG", "G")
+    codigo_balanca = (str(data.get("codigo_balanca") or "").strip() or None)
+
     product = Product(
         nome=data["nome"],
         ean=ean,
@@ -104,12 +108,14 @@ def create_product(db: Session, data: dict[str, Any]) -> Product:
         fator_piso=float(data.get("fator_piso", 0.7)),
         margem=calculate_margin(preco, custo),
         categoria=data.get("categoria", "Geral"),
-        unidade=data.get("unidade", "UN"),
+        unidade=unidade_val,
         estoque_minimo=float(data.get("estoque_minimo", 0.0)),
         estoque_atual=estoque_inicial,
         tipo_produto=data.get("tipo_produto", "CONSUMO_IMEDIATO"),
         status=data.get("status", "ATIVO"),
         fiscal_group_id=data.get("fiscal_group_id"),
+        vendido_por_peso=vendido_por_peso,
+        codigo_balanca=codigo_balanca,
     )
     db.add(product)
     db.flush()

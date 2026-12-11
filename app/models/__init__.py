@@ -24,6 +24,7 @@ from app.models.product import (
     StockMovement,
     StockMovementType,
 )
+from app.models.payroll import AccountingPeriodClose, Employee, EmployeeType
 from app.models.settings import FiscalGroup, StoreSettings
 from app.models.user import User, UserRole
 
@@ -60,4 +61,7 @@ __all__ = [
     "CreditReceivable",
     "CreditPayment",
     "ReceivableStatus",
+    "Employee",
+    "EmployeeType",
+    "AccountingPeriodClose",
 ]

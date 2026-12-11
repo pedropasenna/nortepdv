@@ -51,9 +51,15 @@ def ensure_schema_migrations(target_engine=None) -> None:
         return
     migrations: list[tuple[str, str, str]] = [
         ("products", "fiscal_group_id", "INTEGER REFERENCES fiscal_groups(id)"),
+        ("products", "vendido_por_peso", "BOOLEAN NOT NULL DEFAULT 0"),
+        ("products", "codigo_balanca", "VARCHAR(10)"),
         ("sales", "customer_id", "INTEGER REFERENCES customers(id)"),
         ("sale_items", "descricao_avulsa", "VARCHAR(200)"),
         ("fiscal_documents", "motivo_recusa", "VARCHAR(255)"),
+        ("fiscal_groups", "aliquota_zero_pis_cofins", "BOOLEAN NOT NULL DEFAULT 0"),
+        ("fiscal_groups", "reducao_base_icms_pct", "REAL NOT NULL DEFAULT 0.0"),
+        ("fiscal_groups", "regime_alvo", "VARCHAR(30) NOT NULL DEFAULT 'SIMPLES'"),
+        ("fiscal_groups", "ibs_cbs_beneficio", "VARCHAR(40) NOT NULL DEFAULT 'PADRAO'"),
     ]
     with eng.begin() as conn:
         for table, column, col_def in migrations:

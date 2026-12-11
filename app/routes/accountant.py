@@ -5,10 +5,12 @@ from __future__ import annotations
 from datetime import date
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.auth import get_current_user, require_permission
 from app.database import get_db
+from app.models.payroll import AccountingPeriodClose
 from app.models.user import User
 from app.services.accountant_service import (
     build_monthly_accountant_zip,
@@ -18,6 +20,8 @@ from app.services.accountant_service import (
     render_livro_caixa_csv,
     render_livro_caixa_pdf,
 )
+from app.services.payroll_service import close_or_update_accounting_period, serialize_period_close
+from app.services.tax_intelligence_service import get_card_pix_fiscal_reconciliation
 
 router = APIRouter(prefix="/contador", tags=["Área do Contador"])
 
@@ -112,4 +116,58 @@ def get_livro_caixa_csv(
         content=csv_bytes,
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": 'attachment; filename="livro_caixa.csv"'},
+    )
+
+
+@router.get("/cruzamento-fiscal")
+@require_permission("ACESSAR_GESTAO")
+def get_cruzamento_cartao_pix_notas(
+    ano: int = Query(default_factory=lambda: date.today().year, ge=2000, le=2100),
+    mes: int = Query(default_factory=lambda: date.today().month, ge=1, le=12),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    return get_card_pix_fiscal_reconciliation(db, ano=ano, mes=mes)
+
+
+class AccountingCloseRequest(BaseModel):
+    ano: int
+    mes: int
+    fechado: bool = True
+    comentario_contador: str | None = None
+    ajuste_dre_valor: float | None = None
+    ajuste_dre_descricao: str | None = None
+
+
+@router.get("/fechamentos")
+@require_permission("ACESSAR_GESTAO")
+def list_fechamentos(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    rows = (
+        db.query(AccountingPeriodClose)
+        .order_by(AccountingPeriodClose.ano.desc(), AccountingPeriodClose.mes.desc())
+        .limit(24)
+        .all()
+    )
+    return [serialize_period_close(r) for r in rows]
+
+
+@router.post("/fechamento-mes")
+@require_permission("FISCAL")
+def post_fechamento_mes(
+    payload: AccountingCloseRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    return close_or_update_accounting_period(
+        db,
+        ano=payload.ano,
+        mes=payload.mes,
+        fechado=payload.fechado,
+        comentario_contador=payload.comentario_contador,
+        ajuste_dre_valor=payload.ajuste_dre_valor,
+        ajuste_dre_descricao=payload.ajuste_dre_descricao,
+        user=current_user,
     )

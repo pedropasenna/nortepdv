@@ -53,6 +53,8 @@ def _serialize_product(product: Product, can_view_cost: bool) -> ProductOut:
         tipo_produto=product.tipo_produto,
         status=product.status,
         fiscal_group_id=product.fiscal_group_id,
+        vendido_por_peso=bool(product.vendido_por_peso or (product.unidade or "").upper() in ("KG", "G")),
+        codigo_balanca=product.codigo_balanca,
         batches=[BatchOut.model_validate(b) for b in product.batches],
     )
 
@@ -288,6 +290,8 @@ def update_product(
 
     for field, value in updates.items():
         setattr(product, field, value)
+    if (product.unidade or "").upper() in ("KG", "G") and "vendido_por_peso" not in updates:
+        product.vendido_por_peso = True
 
     product.margem = calculate_margin(product.preco_venda, product.custo_atual)
     db.commit()

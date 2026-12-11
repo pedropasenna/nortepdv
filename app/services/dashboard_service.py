@@ -197,6 +197,57 @@ def get_dashboard_data(db: Session, periodo: str = "30d") -> dict[str, Any]:
         .count()
     )
 
+    # DRE único do mês atual + projeção inteligente (<7 dias usa média histórica dos últimos 3 meses — Relatórios 1 e 2)
+    import calendar as _cal
+    from app.services.finance_service import get_dre
+    from app.services.tax_intelligence_service import get_rbt12_and_regime_alerts
+
+    dre_atual = get_dre(db, ano=hoje.year, mes=hoje.month)
+    dias_no_mes = _cal.monthrange(hoje.year, hoje.month)[1]
+    dia_atual = hoje.day
+
+    # Calcula média mensal dos últimos 3 meses fechados
+    hist_totais: list[float] = []
+    cur_y, cur_m = hoje.year, hoje.month
+    for _ in range(3):
+        cur_m -= 1
+        if cur_m == 0:
+            cur_m = 12
+            cur_y -= 1
+        m_last = _cal.monthrange(cur_y, cur_m)[1]
+        m_sales = (
+            db.query(Sale)
+            .filter(
+                Sale.status == SaleStatus.CONCLUIDA.value,
+                Sale.data >= datetime(cur_y, cur_m, 1, 0, 0, 0),
+                Sale.data <= datetime(cur_y, cur_m, m_last, 23, 59, 59, 999999),
+            )
+            .all()
+        )
+        m_total = round(sum(s.total for s in m_sales), 2)
+        if m_total > 0:
+            hist_totais.append(m_total)
+
+    usou_media_hist = False
+    if dia_atual < 7:
+        if hist_totais:
+            faturamento_projetado = round(sum(hist_totais) / len(hist_totais), 2)
+            usou_media_hist = True
+            nota_projecao = (
+                f"Início do mês (dia {dia_atual}): projeção baseada na média dos últimos {len(hist_totais)} mês(es) "
+                f"para evitar distorção com poucos dias de venda."
+            )
+        else:
+            faturamento_projetado = dre_atual["receita_total"]
+            nota_projecao = (
+                f"Início do mês (dia {dia_atual}, menos de 7 dias de dados): projeção linear pausada até o 7º dia."
+            )
+    else:
+        faturamento_projetado = round((dre_atual["receita_total"] / dia_atual) * dias_no_mes, 2)
+        nota_projecao = f"Ritmo atual em {dia_atual} de {dias_no_mes} dias do mês."
+
+    rbt12_info = get_rbt12_and_regime_alerts(db, st, referencia=hoje)
+
     return {
         "periodo": periodo,
         "periodo_label": label,
@@ -215,7 +266,20 @@ def get_dashboard_data(db: Session, periodo: str = "30d") -> dict[str, Any]:
             "fiado_a_receber": fiado_resumo["total_na_rua"],
             "fiado_clientes": fiado_resumo["clientes_devendo"],
             "fiado_em_atraso": fiado_resumo["clientes_em_atraso"],
+            "lucro_liquido_dre_mes": dre_atual["lucro_liquido"],
+            "receita_dre_mes": dre_atual["receita_total"],
         },
+        "projecao_mes": {
+            "dia_atual": dia_atual,
+            "dias_no_mes": dias_no_mes,
+            "receita_mes_atual": dre_atual["receita_total"],
+            "faturamento_projetado": faturamento_projetado,
+            "lucro_liquido_dre_atual": dre_atual["lucro_liquido"],
+            "usou_media_historica": usou_media_hist,
+            "poucos_dias": dia_atual < 7,
+            "nota": nota_projecao,
+        },
+        "rbt12": rbt12_info,
         "faturamento_por_dia": faturamento_por_dia,
         "por_forma_pagamento": por_forma,
         "movimento_por_hora": movimento_por_hora,

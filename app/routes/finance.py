@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 from datetime import date
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.auth import get_current_user, require_permission
 from app.database import get_db
 from app.models.finance import Expense, Payable, PayableStatus, Supplier
+from app.models.payroll import Employee
 from app.models.user import User
+from app.services.audit_service import log_audit
+from app.services.payroll_service import assert_period_open, get_payroll_summary
 from app.schemas.finance import (
     ExpenseCreate,
     ExpenseOut,
@@ -117,6 +122,7 @@ def create_expense(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    assert_period_open(db, payload.data_vencimento, "despesa")
     expense = Expense(
         descricao=payload.descricao,
         categoria=payload.categoria,
@@ -271,3 +277,101 @@ def livro_caixa(
     current_user: User = Depends(get_current_user),
 ):
     return get_livro_caixa(db, data_inicio=data_inicio, data_fim=data_fim)
+
+
+# --- FOLHA DE PAGAMENTO INDIVIDUAL (FUNCIONÁRIOS CLT + PRÓ-LABORE) ---
+class EmployeeCreateRequest(BaseModel):
+    nome: str = Field(..., min_length=2, max_length=160)
+    cargo: str = Field(default="Operador", max_length=120)
+    tipo: Literal["CLT", "PRO_LABORE"] = "CLT"
+    salario_bruto: float = Field(..., ge=0)
+    vale_transporte: float = Field(default=0.0, ge=0)
+    data_admissao: date | None = None
+
+
+class EmployeeUpdateRequest(BaseModel):
+    nome: str | None = Field(default=None, min_length=2, max_length=160)
+    cargo: str | None = Field(default=None, max_length=120)
+    tipo: Literal["CLT", "PRO_LABORE"] | None = None
+    salario_bruto: float | None = Field(default=None, ge=0)
+    vale_transporte: float | None = Field(default=None, ge=0)
+    data_admissao: date | None = None
+    ativo: bool | None = None
+
+
+@router.get("/funcionarios")
+@require_permission("ACESSAR_GESTAO")
+def list_employees_and_payroll(
+    incluir_inativos: bool = Query(default=False),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    return get_payroll_summary(db, include_inactive=incluir_inativos)
+
+
+@router.post("/funcionarios", status_code=status.HTTP_201_CREATED)
+@require_permission("FINANCEIRO")
+def create_employee(
+    payload: EmployeeCreateRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    emp = Employee(
+        nome=payload.nome.strip(),
+        cargo=payload.cargo.strip() or "Operador",
+        tipo=payload.tipo,
+        salario_bruto=round(payload.salario_bruto, 2),
+        vale_transporte=round(payload.vale_transporte, 2),
+        data_admissao=payload.data_admissao or date.today(),
+        ativo=True,
+    )
+    db.add(emp)
+    db.flush()
+    log_audit(
+        db,
+        acao="CADASTRAR_FUNCIONARIO",
+        detalhes={"employee_id": emp.id, "nome": emp.nome, "tipo": emp.tipo, "salario_bruto": emp.salario_bruto},
+        user_id=current_user.id,
+        username=current_user.username,
+    )
+    db.commit()
+    return get_payroll_summary(db, include_inactive=True)
+
+
+@router.put("/funcionarios/{employee_id}")
+@require_permission("FINANCEIRO")
+def update_employee(
+    employee_id: int,
+    payload: EmployeeUpdateRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    emp = db.query(Employee).filter(Employee.id == employee_id).first()
+    if emp is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Funcionário/sócio não encontrado.")
+    for field, val in payload.model_dump(exclude_unset=True).items():
+        setattr(emp, field, val)
+    log_audit(
+        db,
+        acao="ATUALIZAR_FUNCIONARIO",
+        detalhes={"employee_id": emp.id, "nome": emp.nome, "ativo": emp.ativo},
+        user_id=current_user.id,
+        username=current_user.username,
+    )
+    db.commit()
+    return get_payroll_summary(db, include_inactive=True)
+
+
+@router.delete("/funcionarios/{employee_id}")
+@require_permission("FINANCEIRO")
+def deactivate_employee(
+    employee_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    emp = db.query(Employee).filter(Employee.id == employee_id).first()
+    if emp is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Funcionário/sócio não encontrado.")
+    emp.ativo = False
+    db.commit()
+    return get_payroll_summary(db, include_inactive=True)

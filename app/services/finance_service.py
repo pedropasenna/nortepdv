@@ -14,6 +14,9 @@ from app.config import EMPRESA_ANEXO_PADRAO
 from app.models.cash import CashMovement, CashMovementType, Sale, SaleStatus
 from app.models.customer import CreditPayment
 from app.models.finance import Expense, Payable, PayableStatus, Supplier
+from app.models.payroll import AccountingPeriodClose
+from app.models.product import StockMovement, StockMovementType
+from app.services.payroll_service import get_payroll_summary, serialize_period_close
 from app.services.settings_service import get_or_create_store_settings
 from app.services.tax_service import TaxCalculator
 
@@ -59,39 +62,111 @@ def get_dre(db: Session, ano: int, mes: int) -> dict[str, Any]:
     despesas_por_categoria: dict[str, float] = defaultdict(float)
     for exp in expenses:
         despesas_por_categoria[exp.categoria] = round(despesas_por_categoria[exp.categoria] + exp.valor, 2)
-    despesas_total = round(sum(despesas_por_categoria.values()), 2)
 
+    # Folha individual + encargos + provisões (férias, 1/3 e 13º) — Erro #9 Relatório 1
+    payroll = get_payroll_summary(db, include_inactive=False)
+    custo_folha_total = round(float(payroll["custo_total_folha"]), 2)
+    if custo_folha_total > 0:
+        despesas_por_categoria["Folha + Encargos + Provisões (Férias/13º)"] = round(
+            despesas_por_categoria["Folha + Encargos + Provisões (Férias/13º)"] + custo_folha_total,
+            2,
+        )
+
+    # Perdas de estoque por descarte/validade no mês — Relatório 1
+    loss_movs = (
+        db.query(StockMovement)
+        .filter(
+            StockMovement.tipo == StockMovementType.PERDA.value,
+            StockMovement.data >= dt_inicio,
+            StockMovement.data <= dt_fim,
+        )
+        .all()
+    )
+    perdas_validade = round(sum(abs(m.quantidade) * float(m.custo_unitario or 0.0) for m in loss_movs), 2)
+    if perdas_validade > 0:
+        despesas_por_categoria["Perdas por Vencimento / Descarte"] = round(
+            despesas_por_categoria["Perdas por Vencimento / Descarte"] + perdas_validade,
+            2,
+        )
+
+    despesas_total = round(sum(despesas_por_categoria.values()), 2)
     lucro_bruto = round(receita_total - cmv, 2)
 
-    # Estimativa de impostos (Simples Nacional Anexo padrão sobre faturamento mensal projetado)
+    # Apuração de impostos respeitando o regime configurado da loja
+    st = get_or_create_store_settings(db)
+    regime = (st.regime_tributario or "SIMPLES").strip().upper()
     if receita_total > 0:
-        calc = TaxCalculator()
-        tax_res = calc.calcular_simples(
-            faturamento_12m=max(receita_total * 12.0, receita_total),
-            anexo=EMPRESA_ANEXO_PADRAO,
-            receita_mes=receita_total,
-        )
-        impostos = tax_res["imposto"]
+        from app.services.tax_intelligence_service import get_monthly_tax_apuration
+
+        apur = get_monthly_tax_apuration(db, ano=ano, mes=mes)
+        impostos = round(float(apur["total_imposto_mes_estimado"]), 2)
     else:
         impostos = 0.0
 
-    lucro_liquido = round(lucro_bruto - despesas_total - impostos, 2)
+    # Ajuste / comentário do contador no fechamento do mês
+    close_rec = (
+        db.query(AccountingPeriodClose)
+        .filter(AccountingPeriodClose.ano == ano, AccountingPeriodClose.mes == mes)
+        .first()
+    )
+    ajuste_contador = round(float(close_rec.ajuste_dre_valor), 2) if close_rec else 0.0
+
+    lucro_liquido = round(lucro_bruto - despesas_total - impostos + ajuste_contador, 2)
     margem_bruta_pct = round((lucro_bruto / receita_total) * 100.0, 2) if receita_total > 0 else 0.0
     margem_liquida_pct = round((lucro_liquido / receita_total) * 100.0, 2) if receita_total > 0 else 0.0
+
+    # Critério transparente de Distribuição de Lucros (Relatório 1 + Lei 15.270/2025)
+    limite_presumido_isento = round(max(0.0, (receita_total * 0.08) - impostos), 2) if receita_total > 0 else 0.0
+    lucro_contabil_disponivel = round(max(0.0, lucro_liquido), 2)
+    if lucro_liquido > 0:
+        criterio_dist = "Com escrituração contábil regular, o lucro contábil apurado pode ser distribuído."
+        pode_distribuir_isento = lucro_contabil_disponivel
+    elif limite_presumido_isento > 0:
+        criterio_dist = (
+            "Resultado contábil negativo/zerado no mês: com escrituração completa o distribuível isento é R$ 0,00. "
+            "Na ausência de contabilidade completa, a Receita admite o limite presumido (8% da receita − tributos federais)."
+        )
+        pode_distribuir_isento = 0.0
+    else:
+        criterio_dist = "Sem lucro distribuível no período."
+        pode_distribuir_isento = 0.0
+
+    alerta_lei_15270 = pode_distribuir_isento > 50_000.0
 
     return {
         "ano": ano,
         "mes": mes,
+        "regime": regime,
         "receita_total": receita_total,
         "cmv": cmv,
         "despesas_total": despesas_total,
         "despesas_por_categoria": dict(despesas_por_categoria),
+        "perdas_validade": perdas_validade,
+        "custo_folha_total": custo_folha_total,
+        "folha_detalhe": {
+            "qtd_clt": payroll["qtd_clt_ativos"],
+            "qtd_socios": payroll["qtd_socios_ativos"],
+            "salarios_clt": payroll["total_salarios_clt"],
+            "pro_labore": payroll["total_pro_labore"],
+            "encargos": payroll["total_encargos"],
+            "provisoes_ferias_13": payroll["total_provisoes_ferias_13"],
+            "vale_transporte": payroll["total_vale_transporte"],
+        },
         "lucro_bruto": lucro_bruto,
         "impostos": impostos,
+        "ajuste_contador": ajuste_contador,
         "lucro_liquido": lucro_liquido,
         "margem_bruta_pct": margem_bruta_pct,
         "margem_liquida_pct": margem_liquida_pct,
         "quantidade_vendas": len(sales),
+        "distribuicao_lucros": {
+            "limite_presumido_isento": limite_presumido_isento,
+            "lucro_contabil_disponivel": lucro_contabil_disponivel,
+            "pode_distribuir_isento_contabil": pode_distribuir_isento,
+            "alerta_ir_dividendos_lei_15270": alerta_lei_15270,
+            "criterio_explicacao": criterio_dist,
+        },
+        "fechamento_contabil": serialize_period_close(close_rec, ano=ano, mes=mes),
     }
 
 

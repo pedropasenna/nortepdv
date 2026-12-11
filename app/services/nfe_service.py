@@ -105,6 +105,7 @@ def parse_nfe_xml(xml_bytes: bytes | str) -> dict[str, Any]:
     nome_emitente = _text(emit, "xNome") or _text(emit, "xFant")
     ender_emit = _find_child(emit, "enderEmit")
     contato_emitente = _text(ender_emit, "fone") or _text(ender_emit, "xMun")
+    uf_emitente = _text(ender_emit, "UF").upper()
     if not cnpj_emitente or not nome_emitente:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -134,12 +135,26 @@ def parse_nfe_xml(xml_bytes: bytes | str) -> dict[str, Any]:
 
         imposto_el = _find_child(det, "imposto")
         v_ipi = 0.0
+        v_icms_st = 0.0
+        v_icms = 0.0
+        cst_pis_fornecedor = ""
         if imposto_el is not None:
             ipi_val_el = _find_first_descendant(imposto_el, "vIPI")
             if ipi_val_el is not None and ipi_val_el.text:
                 v_ipi = float(ipi_val_el.text.strip().replace(",", "."))
+            st_val_el = _find_first_descendant(imposto_el, "vICMSST")
+            if st_val_el is not None and st_val_el.text:
+                v_icms_st = float(st_val_el.text.strip().replace(",", "."))
+            icms_val_el = _find_first_descendant(imposto_el, "vICMS")
+            if icms_val_el is not None and icms_val_el.text:
+                v_icms = float(icms_val_el.text.strip().replace(",", "."))
+            pis_el = _find_child(imposto_el, "PIS")
+            if pis_el is not None:
+                cst_el = _find_first_descendant(pis_el, "CST")
+                if cst_el is not None and cst_el.text:
+                    cst_pis_fornecedor = cst_el.text.strip()
 
-        custo_total_real = max(0.0, v_prod + v_ipi + v_frete + v_outro - v_desc)
+        custo_total_real = max(0.0, v_prod + v_ipi + v_icms_st + v_frete + v_outro - v_desc)
         custo_real_unit = round(custo_total_real / q_com, 4) if q_com > 0 else v_un_com
 
         rastros: list[dict[str, Any]] = []
@@ -161,6 +176,9 @@ def parse_nfe_xml(xml_bytes: bytes | str) -> dict[str, Any]:
                 "qCom": q_com,
                 "vUnCom": v_un_com,
                 "vIPI": round(v_ipi, 2),
+                "vICMSST": round(v_icms_st, 2),
+                "vICMS": round(v_icms, 2),
+                "cst_pis_fornecedor": cst_pis_fornecedor or None,
                 "vFrete": round(v_frete, 2),
                 "vDesc": round(v_desc, 2),
                 "vOutro": round(v_outro, 2),
@@ -203,6 +221,7 @@ def parse_nfe_xml(xml_bytes: bytes | str) -> dict[str, Any]:
         "cnpj_emitente": cnpj_emitente,
         "nome_emitente": nome_emitente,
         "contato_emitente": contato_emitente,
+        "uf_emitente": uf_emitente or None,
         "valor_total": round(valor_total, 2),
         "itens": itens,
         "duplicatas": duplicatas,
@@ -210,20 +229,55 @@ def parse_nfe_xml(xml_bytes: bytes | str) -> dict[str, Any]:
 
 
 def preview_nfe_xml(db: Session, xml_bytes: bytes) -> dict[str, Any]:
-    """Faz pré-visualização da NF-e SEM gravar: calcula custo real (IPI+frete-desc), margem sugerida e alerta de prejuízo."""
+    """Faz pré-visualização da NF-e SEM gravar: custo real (IPI+ST+frete-desc[-crédito ICMS no Normal]),
+    divergência NCM x CST do fornecedor, aviso por regime real e lista de produtos para vincular.
+    """
+    from sqlalchemy import or_
+    from app.services.tax_intelligence_service import (
+        check_supplier_cst_divergence,
+        find_matching_fiscal_group_for_ncm,
+        is_normal_regime,
+    )
+
     parsed = parse_nfe_xml(xml_bytes)
     chave = parsed["chave_acesso"]
     ja_importada = db.query(ImportedNFe).filter(ImportedNFe.chave_acesso == chave).first() is not None
     supplier = db.query(Supplier).filter(Supplier.cnpj == parsed["cnpj_emitente"]).first()
     st = get_or_create_store_settings(db)
     margem_padrao = max(0.0, float(st.margem_padrao_pct or 35.0))
+    normal = is_normal_regime(st.regime_tributario)
+
+    # Aviso condicionado ao regime real da loja (Corrige Erro #5 do Relatório 1)
+    uf_emit = (parsed.get("uf_emitente") or "").upper()
+    uf_loja = (st.uf or "SP").upper()
+    interestadual = bool(uf_emit and uf_emit != uf_loja)
+    if interestadual:
+        if normal:
+            aviso_regime = (
+                f"Compra interestadual ({uf_emit} → {uf_loja}) no {st.regime_tributario}: "
+                "verifique antecipação/ST estadual; crédito de ICMS destacado na nota descontado do custo real (sem ST)."
+            )
+        else:
+            aviso_regime = (
+                f"Compra interestadual ({uf_emit} → {uf_loja}) no {st.regime_tributario}: "
+                f"em {uf_loja}, empresas do Simples podem ter DIFAL / antecipação de ICMS na entrada."
+            )
+    else:
+        aviso_regime = f"Operação interna ({uf_loja}) · Regime da loja: {st.regime_tributario}."
 
     itens_preview: list[dict[str, Any]] = []
     alertas_prejuizo = 0
+    alertas_divergencia_fiscal = 0
     for item in parsed["itens"]:
         c_prod = item["cProd"]
         q_nova = float(item["qCom"])
-        custo_real = float(item["custo_real_unitario"])
+        # No Regime Normal, quando não há ST, o crédito de ICMS destacado reduz o custo efetivo do estoque
+        credito_icms_unit = (
+            round(float(item.get("vICMS", 0.0)) / q_nova, 4)
+            if (normal and float(item.get("vICMSST", 0.0)) <= 0 and q_nova > 0)
+            else 0.0
+        )
+        custo_real = round(max(0.0, float(item["custo_real_unitario"]) - credito_icms_unit), 4)
 
         mapping = (
             db.query(ProductSupplierMapping)
@@ -239,8 +293,22 @@ def preview_nfe_xml(db: Session, xml_bytes: bytes) -> dict[str, Any]:
         if product is None and item["cEAN"]:
             product = db.query(Product).filter(Product.ean == item["cEAN"]).first()
 
-        # Preço sugerido pela margem padrão sobre custo (markup: custo * (1 + margem/100))
+        # Análise fiscal por NCM independente do CST do fornecedor (Erros #3 e #4)
+        tax_check = check_supplier_cst_divergence(
+            item["NCM"],
+            item.get("cst_pis_fornecedor"),
+            regime=st.regime_tributario,
+            uf=st.uf,
+        )
+        if tax_check["divergencia_detectada"]:
+            alertas_divergencia_fiscal += 1
+        grp_sug = find_matching_fiscal_group_for_ncm(db, item["NCM"], st.regime_tributario, st.uf)
+
+        # Preço sugerido pela margem padrão sobre custo + preço mínimo cobrindo impostos básicos
         preco_sugerido = round(custo_real * (1.0 + margem_padrao / 100.0), 2)
+        carga_minima = 0.14 if normal else 0.06
+        preco_minimo_equilibrio = round(custo_real / max(0.5, 1.0 - carga_minima), 2)
+
         if product is not None:
             estoque_ant = max(0.0, float(product.estoque_atual))
             custo_medio_proj = (
@@ -250,7 +318,7 @@ def preview_nfe_xml(db: Session, xml_bytes: bytes) -> dict[str, Any]:
             )
             preco_atual = round(product.preco_venda, 2)
             preco_final_sug = preco_atual if preco_atual >= custo_real else preco_sugerido
-            alerta_prejuizo = preco_atual < custo_real
+            alerta_prejuizo = preco_atual < preco_minimo_equilibrio
         else:
             custo_medio_proj = custo_real
             preco_atual = None
@@ -271,19 +339,37 @@ def preview_nfe_xml(db: Session, xml_bytes: bytes) -> dict[str, Any]:
                 "qCom": q_nova,
                 "vUnCom": item["vUnCom"],
                 "vIPI": item["vIPI"],
+                "vICMSST": item.get("vICMSST", 0.0),
+                "vICMS": item.get("vICMS", 0.0),
+                "credito_icms_unitario": credito_icms_unit,
+                "cst_pis_fornecedor": item.get("cst_pis_fornecedor"),
                 "vFrete": item["vFrete"],
                 "vDesc": item["vDesc"],
                 "custo_real_unitario": custo_real,
                 "custo_medio_projetado": custo_medio_proj,
+                "preco_minimo_equilibrio": preco_minimo_equilibrio,
                 "produto_existente_id": product.id if product else None,
                 "produto_existente_nome": product.nome if product else None,
                 "preco_atual": preco_atual,
                 "preco_sugerido": preco_final_sug,
                 "margem_projetada_pct": margem_proj,
                 "alerta_prejuizo": alerta_prejuizo,
+                "divergencia_fiscal": tax_check["divergencia_detectada"],
+                "alertas_fiscais": tax_check["alertas_fiscais"],
+                "ncm_classificacao": tax_check["ncm_classificacao"],
+                "grupo_fiscal_sugerido_id": grp_sug.id if grp_sug else None,
+                "grupo_fiscal_sugerido_nome": grp_sug.nome if grp_sug else None,
                 "acao": "ATUALIZAR" if product else "NOVO_PRODUTO",
             }
         )
+
+    produtos_existentes = (
+        db.query(Product)
+        .filter(or_(Product.codigo_interno.is_(None), Product.codigo_interno != "__DIVERSO__"))
+        .order_by(Product.nome.asc())
+        .limit(300)
+        .all()
+    )
 
     return {
         "chave_acesso": chave,
@@ -292,6 +378,11 @@ def preview_nfe_xml(db: Session, xml_bytes: bytes) -> dict[str, Any]:
         "serie": parsed["serie"],
         "data_emissao": parsed["data_emissao"],
         "valor_total": parsed["valor_total"],
+        "regime_loja": st.regime_tributario,
+        "uf_loja": uf_loja,
+        "uf_emitente": uf_emit or None,
+        "interestadual": interestadual,
+        "aviso_regime": aviso_regime,
         "fornecedor": {
             "cnpj": parsed["cnpj_emitente"],
             "nome": parsed["nome_emitente"],
@@ -299,7 +390,12 @@ def preview_nfe_xml(db: Session, xml_bytes: bytes) -> dict[str, Any]:
         },
         "margem_padrao_loja_pct": margem_padrao,
         "alertas_prejuizo": alertas_prejuizo,
+        "alertas_divergencia_fiscal": alertas_divergencia_fiscal,
         "itens": itens_preview,
+        "produtos_para_vincular": [
+            {"id": p.id, "nome": p.nome, "ean": p.ean, "preco_venda": p.preco_venda}
+            for p in produtos_existentes
+        ],
         "duplicatas": [
             {"nDup": d["nDup"], "dVenc": d["dVenc"].isoformat(), "vDup": d["vDup"]}
             for d in parsed["duplicatas"]
@@ -314,9 +410,15 @@ def import_nfe_xml(
     overrides: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Importa XML da NF-e: bloqueia duplicata (409), cadastra fornecedor/produtos, calcula custo médio ponderado e gera contas a pagar."""
+    from app.services.payroll_service import assert_period_open
+    from app.services.tax_intelligence_service import find_matching_fiscal_group_for_ncm, is_normal_regime
+
+    assert_period_open(db, date.today(), "importação de NF-e")
     parsed = parse_nfe_xml(xml_bytes)
     chave = parsed["chave_acesso"]
     ov_map = overrides or {}
+    st = get_or_create_store_settings(db)
+    normal = is_normal_regime(st.regime_tributario)
 
     # 1. Bloqueio de chave duplicada (HTTP 409)
     if db.query(ImportedNFe).filter(ImportedNFe.chave_acesso == chave).first() is not None:
@@ -346,7 +448,12 @@ def import_nfe_xml(
     for item in parsed["itens"]:
         c_prod = item["cProd"]
         q_nova = float(item["qCom"])
-        custo_novo = float(item.get("custo_real_unitario", item["vUnCom"]))
+        credito_icms_unit = (
+            round(float(item.get("vICMS", 0.0)) / q_nova, 4)
+            if (normal and float(item.get("vICMSST", 0.0)) <= 0 and q_nova > 0)
+            else 0.0
+        )
+        custo_novo = round(max(0.0, float(item.get("custo_real_unitario", item["vUnCom"])) - credito_icms_unit), 4)
         item_ov = ov_map.get(c_prod, {})
 
         mapping = (
@@ -358,7 +465,22 @@ def import_nfe_xml(
             .first()
         )
         product: Product | None = None
-        if mapping is not None:
+        # Permite vincular manualmente a um produto já cadastrado (Relatório 2 #6) e salva de/para!
+        if item_ov.get("vincular_produto_id"):
+            linked_id = int(item_ov["vincular_produto_id"])
+            product = db.query(Product).filter(Product.id == linked_id).first()
+            if product is not None:
+                if mapping is not None:
+                    mapping.produto_id = product.id
+                else:
+                    db.add(
+                        ProductSupplierMapping(
+                            fornecedor_cnpj=parsed["cnpj_emitente"],
+                            codigo_fornecedor=c_prod,
+                            produto_id=product.id,
+                        )
+                    )
+        if product is None and mapping is not None:
             product = db.query(Product).filter(Product.id == mapping.produto_id).first()
 
         if product is None and item["cEAN"]:
@@ -374,12 +496,13 @@ def import_nfe_xml(
 
         criado_agora = False
         if product is None:
-            st = get_or_create_store_settings(db)
             default_price = round(custo_novo * (1.0 + max(0.0, st.margem_padrao_pct) / 100.0), 2)
             chosen_price = float(item_ov["preco_venda"]) if item_ov.get("preco_venda") is not None else default_price
             chosen_name = str(item_ov["nome"]).strip() if item_ov.get("nome") else item["xProd"]
             chosen_type = item_ov.get("tipo_produto") or ProductType.CONSUMO_IMEDIATO.value
             chosen_status = ProductStatus.ATIVO.value if item_ov else ProductStatus.PENDENTE_REVISAO.value
+            grp_sug = find_matching_fiscal_group_for_ncm(db, item["NCM"], st.regime_tributario, st.uf)
+            u_com_up = (item["uCom"] or "UN").upper()
             product = Product(
                 nome=chosen_name,
                 ean=item["cEAN"],
@@ -389,11 +512,13 @@ def import_nfe_xml(
                 fator_piso=0.7,
                 margem=calculate_margin(round(chosen_price, 2), custo_novo),
                 categoria=str(item_ov.get("categoria") or "Importado NF-e"),
-                unidade=item["uCom"],
+                unidade=u_com_up,
+                vendido_por_peso=u_com_up in ("KG", "G"),
                 estoque_minimo=0.0,
                 estoque_atual=0.0,
                 tipo_produto=chosen_type,
                 status=chosen_status,
+                fiscal_group_id=grp_sug.id if grp_sug else None,
             )
             db.add(product)
             db.flush()

@@ -295,6 +295,26 @@ def get_expiry_summary(
         .all()
     )
 
+    from sqlalchemy import func
+    from app.models.cash import Sale, SaleItem, SaleStatus
+
+    # Calcula venda média diária (últimos 30 dias) para cruzar giro x dias restantes (Relatórios 1 e 2)
+    dt_30d_ini = datetime.combine(hoje - timedelta(days=29), datetime.min.time())
+    dt_30d_fim = datetime.combine(hoje, datetime.max.time())
+    vel_rows = (
+        db.query(SaleItem.produto_id, func.coalesce(func.sum(SaleItem.quantidade), 0.0))
+        .join(Sale, SaleItem.sale_id == Sale.id)
+        .filter(
+            Sale.status == SaleStatus.CONCLUIDA.value,
+            SaleItem.cancelado.is_(False),
+            Sale.data >= dt_30d_ini,
+            Sale.data <= dt_30d_fim,
+        )
+        .group_by(SaleItem.produto_id)
+        .all()
+    )
+    daily_velocity: dict[int, float] = {int(pid): round(float(qty) / 30.0, 3) for pid, qty in vel_rows}
+
     ja_vencidos = 0
     dinheiro_em_risco = 0.0
     volta_com_promocao = 0.0
@@ -311,15 +331,24 @@ def get_expiry_summary(
         if vencido:
             ja_vencidos += 1
 
+        venda_media_dia = daily_velocity.get(prod.id, 0.0)
+        dias_uteis_venda = max(1, dias_rest + 1) if not vencido else 0
+        qtd_vendavel_est = round(min(b.quantidade, venda_media_dia * dias_uteis_venda), 3) if not vencido else 0.0
+        qtd_sobra_est = round(max(0.0, b.quantidade - qtd_vendavel_est), 3)
+        ultimo_dia = dias_rest == 0
+
         pode_promo = (not vencido) and (prod.tipo_produto == ProductType.CONSUMO_IMEDIATO.value) and (b.status != BatchStatus.DESCARTAR.value)
         if pode_promo:
             if b.preco_promocional is not None:
                 preco_sugerido = round(b.preco_promocional, 2)
             else:
-                # Sugestão progressiva: quanto mais perto do vencimento, mais perto do piso de custo
                 piso = calculate_promo_price(custo_unit, prod.fator_piso)
-                fator_prox = max(0.0, min(1.0, dias_rest / max(janela, 1)))
-                preco_sugerido = round(max(piso, piso + (prod.preco_venda - piso) * (fator_prox * 0.65)), 2)
+                if ultimo_dia and qtd_sobra_est > 0:
+                    # Último dia com sobra projetada: sugere queima agressiva abaixo do custo para recuperar caixa
+                    preco_sugerido = round(max(0.01, custo_unit * 0.5), 2)
+                else:
+                    fator_prox = max(0.0, min(1.0, dias_rest / max(janela, 1)))
+                    preco_sugerido = round(max(piso, piso + (prod.preco_venda - piso) * (fator_prox * 0.65)), 2)
             volta_lote = round(b.quantidade * preco_sugerido, 2)
             volta_com_promocao = round(volta_com_promocao + volta_lote, 2)
             acao = "PROMOCAO"
@@ -327,6 +356,19 @@ def get_expiry_summary(
             preco_sugerido = None
             volta_lote = 0.0
             acao = "DESCARTE"
+
+        if vencido:
+            alerta_giro = "Lote vencido — venda bloqueada no caixa; confirme o descarte."
+        elif venda_media_dia <= 0:
+            alerta_giro = f"Sem histórico de venda nos últimos 30d ({b.quantidade:g} {prod.unidade} em risco)."
+        elif qtd_sobra_est > 0:
+            alerta_giro = (
+                f"Vende ~{venda_media_dia:g} {prod.unidade}/dia · em {dias_uteis_venda}d vende ~{qtd_vendavel_est:g} "
+                f"· risco de sobrar {qtd_sobra_est:g} {prod.unidade}."
+                + (" Último dia: considere queima abaixo do custo." if ultimo_dia and pode_promo else "")
+            )
+        else:
+            alerta_giro = f"Giro saudável (~{venda_media_dia:g} {prod.unidade}/dia): tende a escoar antes do vencimento."
 
         rows.append(
             {
@@ -340,6 +382,7 @@ def get_expiry_summary(
                 "data_validade": b.data_validade.isoformat(),
                 "dias_restantes": dias_rest,
                 "vencido": vencido,
+                "ultimo_dia_abaixo_custo": ultimo_dia and pode_promo,
                 "status": b.status,
                 "custo_unitario": round(custo_unit, 2),
                 "valor_em_risco": valor_risco,
@@ -347,6 +390,10 @@ def get_expiry_summary(
                 "preco_promocional": round(b.preco_promocional, 2) if b.preco_promocional is not None else None,
                 "preco_sugerido": preco_sugerido,
                 "volta_estimada": volta_lote,
+                "venda_media_diaria": venda_media_dia,
+                "qtd_vendavel_estimada": qtd_vendavel_est,
+                "qtd_sobra_estimada": qtd_sobra_est,
+                "alerta_giro": alerta_giro,
                 "promocao_ativa": b.promocao_ativa,
                 "pode_promocao": pode_promo,
                 "acao_sugerida": acao,

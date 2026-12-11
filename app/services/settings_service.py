@@ -149,10 +149,13 @@ def get_or_create_store_settings(db: Session) -> StoreSettings:
 
 
 def seed_default_fiscal_groups(db: Session) -> None:
-    """Garante existência dos grupos fiscais iniciais para o varejo."""
+    """Garante existência dos grupos fiscais iniciais coerentes com o regime da loja."""
     if db.query(FiscalGroup).count() > 0:
         return
-    for grp in DEFAULT_FISCAL_GROUPS:
+    from app.services.tax_intelligence_service import build_regime_fiscal_groups_templates
+
+    st = get_or_create_store_settings(db)
+    for grp in build_regime_fiscal_groups_templates(st.regime_tributario, st.uf):
         db.add(FiscalGroup(**grp))
     db.commit()
 
@@ -318,8 +321,9 @@ def get_fiscal_health_checklist(db: Session) -> dict[str, Any]:
 
 
 def list_fiscal_groups_with_counts(db: Session) -> dict[str, Any]:
-    """Lista grupos fiscais com contagem de produtos vinculados e total sem grupo."""
+    """Lista grupos fiscais com contagem de produtos vinculados, campos tributários completos e status unificado."""
     seed_default_fiscal_groups(db)
+    st = get_or_create_store_settings(db)
     groups = db.query(FiscalGroup).order_by(FiscalGroup.padrao.desc(), FiscalGroup.id.asc()).all()
     counts = dict(
         db.query(Product.fiscal_group_id, func.count(Product.id))
@@ -331,6 +335,8 @@ def list_fiscal_groups_with_counts(db: Session) -> dict[str, Any]:
     grupo_padrao = next((g for g in groups if g.padrao), groups[0] if groups else None)
 
     return {
+        "regime_loja": st.regime_tributario,
+        "uf_loja": st.uf,
         "total_grupos": len(groups),
         "conferidos_contador": sum(1 for g in groups if g.conferido_contador),
         "grupo_padrao_nome": grupo_padrao.nome if grupo_padrao else "-",
@@ -346,7 +352,11 @@ def list_fiscal_groups_with_counts(db: Session) -> dict[str, Any]:
                 "pis_cofins_cst": g.pis_cofins_cst,
                 "st_recolhida": g.st_recolhida,
                 "monofasico": g.monofasico,
+                "aliquota_zero_pis_cofins": bool(g.aliquota_zero_pis_cofins or g.pis_cofins_cst == "06"),
                 "aliquota_icms": g.aliquota_icms,
+                "reducao_base_icms_pct": g.reducao_base_icms_pct,
+                "regime_alvo": g.regime_alvo,
+                "ibs_cbs_beneficio": g.ibs_cbs_beneficio,
                 "conferido_contador": g.conferido_contador,
                 "padrao": g.padrao,
                 "quantidade_produtos": int(counts.get(g.id, 0)),
@@ -357,7 +367,9 @@ def list_fiscal_groups_with_counts(db: Session) -> dict[str, Any]:
 
 
 def load_ramo_presets(db: Session, ramo: str) -> dict[str, Any]:
-    """Carrega grupos fiscais prontos para um ramo de atividade sem duplicar nomes."""
+    """Carrega grupos fiscais prontos para um ramo de atividade e alinha ao regime tributário da loja."""
+    from app.services.tax_intelligence_service import sync_fiscal_groups_to_regime
+
     key = ramo.strip().upper()
     presets = RAMO_PRESETS.get(key)
     if not presets:
@@ -365,6 +377,7 @@ def load_ramo_presets(db: Session, ramo: str) -> dict[str, Any]:
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Ramo '{ramo}' inválido. Use: {', '.join(RAMO_PRESETS.keys())}.",
         )
+    st = get_or_create_store_settings(db)
     criados = 0
     for item in presets:
         exists = db.query(FiscalGroup).filter(FiscalGroup.nome == item["nome"]).first()
@@ -374,6 +387,8 @@ def load_ramo_presets(db: Session, ramo: str) -> dict[str, Any]:
                 data["padrao"] = False
             db.add(FiscalGroup(**data))
             criados += 1
+    db.flush()
+    sync_fiscal_groups_to_regime(db, st.regime_tributario, st.uf)
     db.commit()
     return {"ramo": key, "criados": criados, "resultado": list_fiscal_groups_with_counts(db)}
 

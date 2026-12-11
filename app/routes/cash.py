@@ -31,7 +31,9 @@ from app.services.cash_service import (
     close_cash_session_blind,
     create_sale,
     get_daily_cash_report,
+    get_registers_panel,
     open_cash_session,
+    parse_scale_barcode,
     register_cash_movement,
     serialize_sale,
 )
@@ -327,7 +329,36 @@ def caixa_mais_vendidos(
                 "estoque_atual": p.estoque_atual,
                 "unidade": p.unidade,
                 "categoria": p.categoria,
+                "vendido_por_peso": bool(p.vendido_por_peso or (p.unidade or "").upper() in ("KG", "G")),
+                "codigo_balanca": p.codigo_balanca,
                 "qtd_vendida": round(qty_map.get(p.id, 0.0), 2),
             }
         )
     return result
+
+
+@router.get("/caixa/painel-caixas")
+@require_permission("ACESSAR_GESTAO")
+def get_painel_caixas(
+    data: date | None = Query(default=None, description="Data no formato AAAA-MM-DD (padrão: hoje)"),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Painel de caixas abertos/fechados e quebra de caixa por operador (Relatório 2 #5)."""
+    return get_registers_panel(db, target_date=data)
+
+
+@router.get("/caixa/ler-etiqueta")
+def ler_etiqueta_balanca(
+    codigo: str = Query(..., min_length=13, max_length=20, description="Código de barras EAN-13 da balança (inicia com 2)"),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Interpreta etiqueta de balança (peso em g ou preço em centavos) para lançamento imediato no Balcão."""
+    parsed = parse_scale_barcode(db, codigo)
+    if parsed is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Etiqueta de balança não reconhecida ou código PLU não vinculado a um produto por peso.",
+        )
+    return parsed

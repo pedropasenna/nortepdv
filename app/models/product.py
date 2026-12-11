@@ -64,6 +64,8 @@ class Product(Base):
     fiscal_group_id: Mapped[int | None] = mapped_column(
         Integer, ForeignKey("fiscal_groups.id"), nullable=True, index=True
     )
+    vendido_por_peso: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    codigo_balanca: Mapped[str | None] = mapped_column(String(10), nullable=True, index=True)
     criado_em: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=datetime.now)
     atualizado_em: Mapped[datetime] = mapped_column(
         DateTime, nullable=False, default=datetime.now, onupdate=datetime.now

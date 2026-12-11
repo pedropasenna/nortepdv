@@ -269,7 +269,7 @@
             <button type="button" class="btn btn-outline btn-sm" onclick="openPriceLookupModal()">Consultar preço</button>
           </div>
           <div class="scanner-hint">
-            <span>Não precisa clicar antes: basta bipar o EAN ou digitar e pressionar <strong>Enter</strong>.</span>
+            <span>Não precisa clicar antes: bipe EAN, etiqueta de balança (<code>2...</code>) ou digite e pressione <strong>Enter</strong>.</span>
             <span><span class="kbd">F2</span> buscar · <span class="kbd">F4</span> cobrar · <span class="kbd">Esc</span> limpar</span>
           </div>
           <div id="scannerDropdown" class="scanner-dropdown hidden"></div>
@@ -415,7 +415,11 @@
         <div class="nav-section-label">Operação</div>
         <button type="button" class="nav-item active" data-tab="painel">
           <span class="nav-icon">◫</span>
-          <span class="nav-texts"><span class="nav-title">Painel</span><span class="nav-sub">O movimento do período</span></span>
+          <span class="nav-texts"><span class="nav-title">Painel</span><span class="nav-sub">O movimento e projeção do mês</span></span>
+        </button>
+        <button type="button" class="nav-item" data-tab="caixas">
+          <span class="nav-icon">⊞</span>
+          <span class="nav-texts"><span class="nav-title">Caixas</span><span class="nav-sub">Operadores, turnos e quebra</span></span>
         </button>
         <button type="button" class="nav-item" data-tab="clientes">
           <span class="nav-icon">◎</span>
@@ -489,6 +493,10 @@
         </div>
 
         <div class="topbar-right">
+          <div class="view-mode-toggle" id="viewModeToggle" title="Alternar visão simplificada (Dono) ou técnica (Contador)">
+            <button type="button" class="view-mode-btn active" data-vmode="dono" onclick="setViewMode('dono')">Modo Dono</button>
+            <button type="button" class="view-mode-btn" data-vmode="contador" onclick="setViewMode('contador')">Modo Contador</button>
+          </div>
           <button type="button" class="cmdk-trigger" id="btnOpenCmdK" onclick="openCmdK()">
             <span>⌕ Ir para ou procurar...</span>
             <span class="kbd">Ctrl+K</span>
@@ -561,6 +569,7 @@
           </div>
 
           <div id="painelKpis" class="grid-4" style="margin-bottom:16px;"></div>
+          <div id="painelProjectionBox" style="margin-bottom:16px;"></div>
           <div id="painelAlertStrip" style="margin-bottom:16px;"></div>
 
           <div class="card">
@@ -592,6 +601,51 @@
                 </div>
               </div>
               <div id="painelHourChart"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 1B. PAINEL DE CAIXAS POR OPERADOR -->
+        <section id="tab-caixas" class="tab-panel">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:16px;">
+            <div>
+              <strong style="font-size:15px;">Acompanhamento de Caixas &amp; Quebra por Operador</strong>
+              <div class="muted">Veja quem está com caixa aberto agora, quanto cada operador vendeu, cancelou e se houve sobra ou falta no fechamento cego.</div>
+            </div>
+            <div class="btn-row">
+              <input id="caixasDateInput" type="date" style="width:160px;" onchange="loadPainelCaixas()" />
+              <button type="button" class="btn btn-primary btn-sm" onclick="loadPainelCaixas()">Atualizar</button>
+            </div>
+          </div>
+          <div id="caixasKpis" class="grid-4" style="margin-bottom:16px;"></div>
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <div class="card-title">Resumo por operador</div>
+                  <div class="card-subtitle">Vendas concluídas, cancelamentos e quebra acumulada no dia.</div>
+                </div>
+              </div>
+              <div class="table-wrap">
+                <table>
+                  <thead><tr><th>Operador</th><th>Sessões</th><th>Vendas</th><th>Total vendido</th><th>Cancelamentos</th><th>Quebra acum.</th></tr></thead>
+                  <tbody id="caixasOperadorBody"></tbody>
+                </table>
+              </div>
+            </div>
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <div class="card-title">Sessões de caixa (abertas e do dia)</div>
+                  <div class="card-subtitle">Conferência de abertura, sangrias, esperado × contado.</div>
+                </div>
+              </div>
+              <div class="table-wrap">
+                <table>
+                  <thead><tr><th>#</th><th>Operador</th><th>Status</th><th>Vendido</th><th>Esperado / Contado</th><th>Quebra</th></tr></thead>
+                  <tbody id="caixasSessoesBody"></tbody>
+                </table>
+              </div>
             </div>
           </div>
         </section>
@@ -711,7 +765,7 @@
             <div class="table-wrap">
               <table>
                 <thead>
-                  <tr><th>Produto / Lote</th><th>Tipo</th><th>Vencimento</th><th>No lote</th><th>Custo</th><th>Preço hoje</th><th>Promoção / Ação</th><th>Volta est.</th><th>Fazer</th></tr>
+                  <tr><th>Produto / Lote</th><th>Tipo</th><th>Vencimento</th><th>No lote</th><th>Giro / Sobra est.</th><th>Custo</th><th>Preço hoje</th><th>Promoção / Ação</th><th>Volta est.</th><th>Fazer</th></tr>
                 </thead>
                 <tbody id="validadeBody"></tbody>
               </table>
@@ -826,7 +880,8 @@
         <!-- 8. FINANCEIRO & DRE -->
         <section id="tab-financeiro" class="tab-panel">
           <div class="pill-tabs" id="finSubTabs" style="margin-bottom:14px;">
-            <button type="button" class="pill-tab active" data-fsub="dre" onclick="switchFinSub('dre')">DRE Mensal</button>
+            <button type="button" class="pill-tab active" data-fsub="dre" onclick="switchFinSub('dre')">DRE Único</button>
+            <button type="button" class="pill-tab" data-fsub="folha" onclick="switchFinSub('folha')">Funcionários &amp; Folha</button>
             <button type="button" class="pill-tab" data-fsub="contas" onclick="switchFinSub('contas')">Contas a Pagar</button>
             <button type="button" class="pill-tab" data-fsub="despesas" onclick="switchFinSub('despesas')">Despesas</button>
             <button type="button" class="pill-tab" data-fsub="fornecedores" onclick="switchFinSub('fornecedores')">Fornecedores</button>
@@ -836,8 +891,8 @@
             <div class="card">
               <div class="card-header">
                 <div>
-                  <div class="card-title">DRE — Demonstração do Resultado do Exercício</div>
-                  <div class="card-subtitle">Receita, CMV real pelos lotes vendidos, despesas, estimativa tributária e lucro líquido.</div>
+                  <div class="card-title">DRE Único — Demonstração do Resultado do Exercício</div>
+                  <div class="card-subtitle">Receita, CMV real, folha com encargos/provisões, perdas de validade, impostos por CST e lucro distribuível.</div>
                 </div>
                 <div class="btn-row">
                   <input id="dreYear" type="number" style="width:90px;" />
@@ -846,7 +901,33 @@
                 </div>
               </div>
               <div id="dreKpis" class="grid-4" style="margin-bottom:14px;"></div>
+              <div id="dreDetailsBox" style="margin-bottom:14px;"></div>
               <div id="dreCategories"></div>
+            </div>
+          </div>
+
+          <div id="fin-folha" class="hidden">
+            <div id="folhaAlertsBox" style="margin-bottom:12px;"></div>
+            <div id="folhaKpis" class="grid-4" style="margin-bottom:14px;"></div>
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <div class="card-title">Folha de Pagamento Individual (CLT &amp; Pró-Labore)</div>
+                  <div class="card-subtitle">Calcula automaticamente INSS patronal, RAT, Terceiros, FGTS, 13º (8,33%) e Férias+1/3 (11,11%) conforme o regime tributário da loja.</div>
+                </div>
+                <div class="btn-row">
+                  <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;cursor:pointer;">
+                    <input type="checkbox" id="chkFolhaInativos" onchange="loadFolha()" /> Mostrar inativos
+                  </label>
+                  <button type="button" class="btn btn-primary btn-sm" onclick="openNewEmployeeModal()">+ Novo funcionário / sócio</button>
+                </div>
+              </div>
+              <div class="table-wrap">
+                <table>
+                  <thead><tr><th>Nome / Cargo</th><th>Vínculo</th><th>Bruto</th><th>Encargos</th><th>Provisões (13º/Férias)</th><th>VT</th><th>Custo real/mês</th><th>Ações</th></tr></thead>
+                  <tbody id="folhaBody"></tbody>
+                </table>
+              </div>
             </div>
           </div>
 
@@ -917,17 +998,48 @@
                 <div class="card-subtitle">Define CSOSN/CST, ICMS-ST e PIS/COFINS monofásico para evitar pagamento duplicado de imposto no Simples Nacional.</div>
               </div>
               <div class="btn-row">
-                <select id="ramoPresetSelect" style="width:180px;">
+                <button type="button" class="btn btn-outline btn-sm" onclick="syncGroupsToRegime()">↻ Sincronizar ao regime</button>
+                <button type="button" class="btn btn-outline btn-sm" onclick="openNcmClassifierModal()">⌕ Consultar NCM</button>
+                <select id="ramoPresetSelect" style="width:170px;">
                   <option value="MERCADO">Modelo: Mercado</option>
                   <option value="PADARIA">Modelo: Padaria</option>
                   <option value="CONVENIENCIA">Modelo: Conveniência</option>
                   <option value="FARMACIA">Modelo: Farmácia</option>
                 </select>
-                <button type="button" class="btn btn-outline btn-sm" onclick="applyRamoPreset()">Carregar modelos por ramo</button>
+                <button type="button" class="btn btn-outline btn-sm" onclick="applyRamoPreset()">Carregar ramo</button>
                 <button type="button" class="btn btn-primary btn-sm" onclick="openNewFiscalGroupModal()">+ Novo grupo fiscal</button>
               </div>
             </div>
             <div id="fiscalGroupsList"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <div class="card-title">Apuração Mensal/Trimestral por CST &amp; Calendário de Guias</div>
+                <div class="card-subtitle">Separa vendas tributadas, monofásicas (CST 04), cesta básica alíquota zero (CST 06), ICMS-ST, Tema 69 STF, IBS/CBS 2026 e teto MEI/Simples.</div>
+              </div>
+              <div class="btn-row">
+                <input id="apurYear" type="number" style="width:86px;" />
+                <input id="apurMonth" type="number" min="1" max="12" style="width:66px;" />
+                <button type="button" class="btn btn-primary btn-sm" onclick="loadApuracaoMensal()">Apurar mês</button>
+              </div>
+            </div>
+            <div id="apuracaoBox"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <div class="card-title">Simulação: Imposto em uma venda de R$ 100 por produto</div>
+                <div class="card-subtitle">Veja exatamente quais tributos incidem (ICMS, PIS/COFINS, DAS, IBS/CBS 2026) conforme o NCM e grupo fiscal do item.</div>
+              </div>
+              <div class="btn-row">
+                <select id="simProd100Select" style="min-width:260px;"></select>
+                <button type="button" class="btn btn-primary btn-sm" onclick="runSimularProduto100()">Simular R$ 100</button>
+              </div>
+            </div>
+            <div id="simProd100Result"></div>
           </div>
 
           <div class="card">
@@ -985,6 +1097,29 @@
           </div>
 
           <div id="contInvResultCard" class="card hidden"></div>
+
+          <div class="grid-2" style="margin-bottom:16px;">
+            <div class="card" style="margin-bottom:0;">
+              <div class="card-header">
+                <div>
+                  <div class="card-title">Cruzamento Cartão + PIX × Notas Fiscais</div>
+                  <div class="card-subtitle">Antecipa a malha fina da SEFAZ/DIMP comparando recebimentos eletrônicos com NFC-e autorizadas.</div>
+                </div>
+                <button type="button" class="btn btn-outline btn-sm" onclick="loadCruzamentoFiscal()">Cruzar mês</button>
+              </div>
+              <div id="cruzamentoFiscalBox"></div>
+            </div>
+
+            <div class="card" style="margin-bottom:0;">
+              <div class="card-header">
+                <div>
+                  <div class="card-title">Fechamento Contábil Mensal (Trava de Período)</div>
+                  <div class="card-subtitle">Trava edições/vendas retroativas do mês fechado e registra ajuste/comentário oficial do contador na DRE.</div>
+                </div>
+              </div>
+              <div id="fechamentoMesBox"></div>
+            </div>
+          </div>
 
           <div class="card">
             <div class="card-header">

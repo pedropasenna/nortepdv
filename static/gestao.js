@@ -18,6 +18,7 @@ async function switchTab(tabId) {
 
   switch (tabId) {
     case "painel": return loadPainel();
+    case "caixas": return loadPainelCaixas();
     case "clientes": return loadClientes();
     case "produtos": return loadProdutosTab();
     case "estoque": return loadEstoque();
@@ -119,6 +120,44 @@ async function loadPainel(period = null) {
         <div class="kpi-desc">${k.fiado_clientes} cliente(s) devendo · <strong>${k.fiado_em_atraso} em atraso</strong></div>
       </div>
     `;
+
+    const projBox = document.getElementById("painelProjectionBox");
+    if (projBox && d.projecao_mes) {
+      const pr = d.projecao_mes;
+      const rbt = d.rbt12 || {};
+      const lim = rbt.teto_regime || 0;
+      const pctLim = lim > 0 ? Math.min(100, Number(((rbt.rbt12 / lim) * 100).toFixed(1))) : 0;
+      const fillCls = pctLim >= 90 ? "danger" : pctLim >= 75 ? "warn" : "";
+      projBox.innerHTML = `
+        <div class="info-strip-grid">
+          <div class="card" style="margin-bottom:0;padding:14px 16px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+              <span class="kpi-label">Projeção do mês atual</span>
+              <span class="badge ${pr.usou_media_historica ? "badge-amber" : "badge-blue"}">${pr.usou_media_historica ? "Média 3 meses (< 7d)" : `Dia ${pr.dia_atual}/${pr.dias_no_mes}`}</span>
+            </div>
+            <div style="font-size:22px;font-weight:800;margin-top:4px;" class="tabular">${fmtBRL(pr.faturamento_projetado)}</div>
+            <div class="muted" style="font-size:12px;margin-top:4px;">${escapeHtml(pr.nota || "")}</div>
+          </div>
+          <div class="card" style="margin-bottom:0;padding:14px 16px;cursor:pointer;" onclick="switchTab('financeiro');switchFinSub('dre');">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+              <span class="kpi-label">Lucro líquido real do mês (DRE único)</span>
+              <span class="badge badge-gray">Ver DRE →</span>
+            </div>
+            <div style="font-size:22px;font-weight:800;margin-top:4px;color:${pr.lucro_liquido_dre_atual >= 0 ? "var(--success)" : "var(--danger)"};" class="tabular">${fmtBRL(pr.lucro_liquido_dre_atual)}</div>
+            <div class="muted" style="font-size:12px;margin-top:4px;">Receita do mês: ${fmtBRL(pr.receita_mes_atual)} (já considera CMV, folha/provisões, perdas e impostos).</div>
+          </div>
+          ${lim > 0 ? `
+          <div class="card" style="margin-bottom:0;padding:14px 16px;cursor:pointer;" onclick="switchTab('tributacao');">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+              <span class="kpi-label">Faturamento 12m (RBT12) · ${escapeHtml(rbt.regime || "")}</span>
+              <span class="badge ${pctLim >= 90 ? "badge-red" : pctLim >= 75 ? "badge-amber" : "badge-green"}">${pctLim}% do teto</span>
+            </div>
+            <div style="font-size:20px;font-weight:800;margin-top:4px;" class="tabular">${fmtBRL(rbt.rbt12 || 0)} <span class="muted" style="font-size:12px;font-weight:500;">/ ${fmtBRL(lim)}</span></div>
+            <div class="progress-track"><div class="progress-fill ${fillCls}" style="width:${pctLim}%"></div></div>
+          </div>` : ""}
+        </div>
+      `;
+    }
 
     const al = d.alertas_rapidos;
     const alerts = [];
@@ -467,7 +506,12 @@ function openNewProductModal() {
       <div class="form-row">
         <div class="field"><label>Validade do lote inicial (opcional)</label><input id="npVal" type="date" /></div>
         <div class="field"><label>Código do lote inicial</label><input id="npLote" type="text" placeholder="Ex.: L-001" /></div>
+        <div class="field"><label>Código PLU Balança (opcional)</label><input id="npPlu" type="text" placeholder="Ex.: 00123" /></div>
       </div>
+      <label class="switch-row" style="margin-bottom:12px;">
+        <div><strong>Vendido por peso (KG / Balança)</strong><span>Abre o peso rápido no Balcão e lê etiquetas EAN-13 começando com 2.</span></div>
+        <input type="checkbox" id="npPeso" />
+      </label>
       <button type="submit" class="btn btn-primary btn-block">Salvar Produto</button>
     </form>`,
     true
@@ -476,6 +520,8 @@ function openNewProductModal() {
     e.preventDefault();
     try {
       const grp = document.getElementById("npGrupo").value;
+      const peso = Boolean(document.getElementById("npPeso").checked);
+      const un = document.getElementById("npUn").value.trim() || (peso ? "KG" : "UN");
       await api("/produtos", {
         method: "POST",
         body: JSON.stringify({
@@ -489,7 +535,9 @@ function openNewProductModal() {
           tipo_produto: document.getElementById("npTipo").value,
           fiscal_group_id: grp ? Number(grp) : null,
           categoria: document.getElementById("npCat").value.trim() || "Geral",
-          unidade: document.getElementById("npUn").value.trim() || "UN",
+          unidade: un,
+          vendido_por_peso: peso,
+          codigo_balanca: document.getElementById("npPlu").value.trim() || null,
           data_validade_inicial: document.getElementById("npVal").value || null,
           codigo_lote_inicial: document.getElementById("npLote").value.trim() || null,
         }),
@@ -635,7 +683,7 @@ async function loadValidade(win = undefined) {
 
     const body = document.getElementById("validadeBody");
     if (!r.lotes.length) {
-      body.innerHTML = `<tr><td colspan="9" class="muted" style="text-align:center;padding:24px;">Nenhum lote vencendo nos próximos ${r.janela_dias} dias. Tudo em dia!</td></tr>`;
+      body.innerHTML = `<tr><td colspan="10" class="muted" style="text-align:center;padding:24px;">Nenhum lote vencendo nos próximos ${r.janela_dias} dias. Tudo em dia!</td></tr>`;
       return;
     }
 
@@ -646,6 +694,14 @@ async function loadValidade(win = undefined) {
           : l.dias_restantes === 0
           ? `<span class="badge badge-amber">Vence HOJE</span>`
           : `<span class="badge badge-amber">Faltam ${l.dias_restantes}d</span>`;
+
+        const giroCell = l.vencido
+          ? `<span class="badge badge-red">Vencido</span>`
+          : `<div><strong>${Number(l.venda_media_diaria || 0).toFixed(1)}</strong> ${escapeHtml(l.unidade)}/dia</div>
+             <div style="font-size:11px;color:${l.qtd_sobra_estimada > 0 ? "var(--danger)" : "var(--success)"};">
+               ${l.qtd_sobra_estimada > 0 ? `Sobra est.: <strong>${l.qtd_sobra_estimada} ${escapeHtml(l.unidade)}</strong>` : "Tende a escoar"}
+             </div>
+             ${l.ultimo_dia_abaixo_custo ? '<span class="badge badge-red" style="margin-top:2px;">Último dia: queima</span>' : ""}`;
 
         const promoCell = l.pode_promocao
           ? `<div style="display:flex;gap:6px;align-items:center;">
@@ -661,11 +717,12 @@ async function loadValidade(win = undefined) {
              </div>`
           : `<button type="button" class="btn btn-danger btn-sm" onclick="discardBatchPrompt(${l.batch_id}, '${escapeHtml(l.produto_nome)}')">Descartar</button>`;
 
-        return `<tr>
+        return `<tr title="${escapeHtml(l.alerta_giro || "")}">
           <td><strong>${escapeHtml(l.produto_nome)}</strong><div class="muted" style="font-size:11px;">Lote ${escapeHtml(l.codigo_lote)}</div></td>
           <td><span class="badge ${l.tipo_produto === "PREPARO" ? "badge-red" : "badge-blue"}">${l.tipo_produto === "PREPARO" ? "Preparo" : "Consumo"}</span></td>
           <td>${vencText}<div class="muted" style="font-size:11px;">${fmtShortDate(l.data_validade)}</div></td>
           <td class="tabular">${l.quantidade} ${escapeHtml(l.unidade)}</td>
+          <td class="tabular">${giroCell}</td>
           <td class="tabular">${fmtBRL(l.custo_unitario)}</td>
           <td class="tabular">${fmtBRL(l.preco_venda)}</td>
           <td>${promoCell}</td>
@@ -960,11 +1017,14 @@ async function runNfePreviewFromText(xmlText) {
 function renderNfePreviewCard(prev) {
   const card = document.getElementById("nfePreviewCard");
   card.classList.remove("hidden");
+  const linkOpts = (prev.produtos_para_vincular || [])
+    .map((p) => `<option value="${p.id}">${escapeHtml(p.nome)} (${fmtBRL(p.preco_venda)})</option>`)
+    .join("");
   card.innerHTML = `
     <div class="card-header">
       <div>
         <div class="card-title">Conferência prévia — NF-e nº ${escapeHtml(prev.numero)} (Série ${escapeHtml(prev.serie)})</div>
-        <div class="card-subtitle">Fornecedor: <strong>${escapeHtml(prev.fornecedor.nome)}</strong> (${fmtCnpj(prev.fornecedor.cnpj)}) · Total da nota: <strong>${fmtBRL(prev.valor_total)}</strong></div>
+        <div class="card-subtitle">Fornecedor: <strong>${escapeHtml(prev.fornecedor.nome)}</strong> (${fmtCnpj(prev.fornecedor.cnpj)}) · UF: ${escapeHtml(prev.uf_emitente || "-")} → ${escapeHtml(prev.uf_loja || "-")} · Total: <strong>${fmtBRL(prev.valor_total)}</strong></div>
       </div>
       <div class="btn-row">
         <button type="button" class="btn btn-outline btn-sm" onclick="document.getElementById('nfePreviewCard').classList.add('hidden')">Cancelar</button>
@@ -972,23 +1032,38 @@ function renderNfePreviewCard(prev) {
       </div>
     </div>
     ${prev.ja_importada ? `<div class="alert-box alert-danger">Esta NF-e (chave ${escapeHtml(prev.chave_acesso)}) já foi importada antes e está bloqueada contra duplicidade.</div>` : ""}
+    ${prev.aviso_regime ? `<div class="alert-box alert-info">${escapeHtml(prev.aviso_regime)}</div>` : ""}
+    ${prev.alertas_divergencia_fiscal > 0 ? `<div class="alert-box alert-warn"><strong>Divergência NCM × CST do fornecedor (${prev.alertas_divergencia_fiscal}):</strong> confira os itens marcados abaixo para não pagar imposto indevido na revenda.</div>` : ""}
     ${prev.alertas_prejuizo > 0 ? `<div class="alert-box alert-warn"><strong>Atenção:</strong> ${prev.alertas_prejuizo} item(ns) estão com preço de venda abaixo do custo real! Ajuste o preço abaixo antes de confirmar.</div>` : ""}
     <div class="table-wrap">
       <table>
         <thead>
-          <tr><th>Item da Nota</th><th>Qtd</th><th>Custo Nota</th><th>IPI/Frete/Desc</th><th>Custo Real</th><th>Preço Venda (editável)</th><th>Situação</th></tr>
+          <tr><th>Item da Nota</th><th>Vínculo no Cadastro (De/Para)</th><th>Qtd</th><th>Custo Real</th><th>Preço Venda</th><th>Situação / Tributário</th></tr>
         </thead>
         <tbody>
           ${prev.itens
             .map(
-              (it) => `<tr style="${it.alerta_prejuizo ? "background:var(--danger-soft);" : ""}">
-              <td><strong>${escapeHtml(it.xProd)}</strong><div class="muted" style="font-size:11px;">Cód. ${escapeHtml(it.cProd)} · EAN ${escapeHtml(it.cEAN || "-")} · NCM ${escapeHtml(it.NCM || "-")}</div></td>
+              (it) => `<tr style="${it.alerta_prejuizo ? "background:var(--danger-soft);" : it.divergencia_fiscal ? "background:var(--warning-soft);" : ""}">
+              <td>
+                <strong>${escapeHtml(it.xProd)}</strong>
+                <div class="muted" style="font-size:11px;">Cód. ${escapeHtml(it.cProd)} · EAN ${escapeHtml(it.cEAN || "-")} · NCM ${escapeHtml(it.NCM || "-")}</div>
+                ${it.divergencia_fiscal ? `<div style="font-size:11px;color:var(--danger);margin-top:3px;">⚠ ${escapeHtml(it.divergencia_fiscal)}</div>` : ""}
+              </td>
+              <td>
+                ${it.acao === "ATUALIZAR"
+                  ? `<span class="badge badge-green">Vinculado: ${escapeHtml(it.produto_existente_nome || "Produto cadastrado")}</span>`
+                  : `<select class="js-nfe-link" data-cprod="${escapeHtml(it.cProd)}" style="max-width:200px;font-size:12px;">
+                       <option value="">+ Criar como produto novo</option>
+                       ${linkOpts}
+                     </select>`}
+              </td>
               <td class="tabular">${it.qCom} ${escapeHtml(it.uCom)}</td>
-              <td class="tabular">${fmtBRL(it.vUnCom)}</td>
-              <td class="tabular muted">+${fmtBRL(it.vIPI + it.vFrete)} / −${fmtBRL(it.vDesc)}</td>
-              <td class="tabular"><strong>${fmtBRL(it.custo_real_unitario)}</strong></td>
-              <td><input type="number" step="0.01" min="0.01" class="js-nfe-price" data-cprod="${escapeHtml(it.cProd)}" value="${Number(it.preco_sugerido).toFixed(2)}" style="width:104px;padding:6px;" /></td>
-              <td>${it.alerta_prejuizo ? '<span class="badge badge-red">PREJUÍZO</span>' : `<span class="badge ${it.acao === "NOVO_PRODUTO" ? "badge-amber" : "badge-green"}">${it.acao === "NOVO_PRODUTO" ? "Novo" : "Atualiza"} (${it.margem_projetada_pct}%)</span>`}</td>
+              <td class="tabular"><strong>${fmtBRL(it.custo_real_unitario)}</strong><div class="muted" style="font-size:10.5px;">Nota ${fmtBRL(it.vUnCom)}</div></td>
+              <td><input type="number" step="0.01" min="0.01" class="js-nfe-price" data-cprod="${escapeHtml(it.cProd)}" value="${Number(it.preco_sugerido).toFixed(2)}" style="width:96px;padding:6px;" /></td>
+              <td>
+                ${it.alerta_prejuizo ? '<span class="badge badge-red">PREJUÍZO</span>' : `<span class="badge ${it.acao === "NOVO_PRODUTO" ? "badge-amber" : "badge-green"}">${it.acao === "NOVO_PRODUTO" ? "Novo" : "Atualiza"} (${it.margem_projetada_pct}%)</span>`}
+                ${it.grupo_fiscal_sugerido_nome ? `<div class="muted" style="font-size:10.5px;margin-top:3px;">Grupo: ${escapeHtml(it.grupo_fiscal_sugerido_nome)}</div>` : ""}
+              </td>
             </tr>`
             )
             .join("")}
@@ -1003,7 +1078,13 @@ async function confirmReviewedNfe() {
   const overrides = {};
   document.querySelectorAll(".js-nfe-price").forEach((inp) => {
     const cprod = inp.getAttribute("data-cprod");
-    overrides[cprod] = { preco_venda: Number(inp.value) };
+    overrides[cprod] = { ...(overrides[cprod] || {}), preco_venda: Number(inp.value) };
+  });
+  document.querySelectorAll(".js-nfe-link").forEach((sel) => {
+    const cprod = sel.getAttribute("data-cprod");
+    if (sel.value) {
+      overrides[cprod] = { ...(overrides[cprod] || {}), vincular_produto_id: Number(sel.value) };
+    }
   });
   try {
     const res = await api("/nfe/confirmar", {
@@ -1050,10 +1131,12 @@ async function loadImportedNfes() {
 /* ======================== 8. FINANCEIRO & DRE ======================== */
 function switchFinSub(sub) {
   document.querySelectorAll("#finSubTabs .pill-tab").forEach((b) => b.classList.toggle("active", b.getAttribute("data-fsub") === sub));
-  ["dre", "contas", "despesas", "fornecedores"].forEach((k) => {
-    document.getElementById(`fin-${k}`).classList.toggle("hidden", k !== sub);
+  ["dre", "folha", "contas", "despesas", "fornecedores"].forEach((k) => {
+    const el = document.getElementById(`fin-${k}`);
+    if (el) el.classList.toggle("hidden", k !== sub);
   });
   if (sub === "dre") loadDre();
+  if (sub === "folha") loadFolha();
   if (sub === "contas") loadPayables();
   if (sub === "despesas") loadExpenses();
   if (sub === "fornecedores") loadSuppliers();
@@ -1073,12 +1156,34 @@ async function loadDre() {
   const mes = Number(document.getElementById("dreMonth").value || (new Date().getMonth() + 1));
   try {
     const r = await api(`/financeiro/dre?ano=${ano}&mes=${mes}`);
+    const fd = r.folha_detalhe || {};
+    const dist = r.distribuicao_lucros || {};
+    const fech = r.fechamento_contabil || {};
+
     document.getElementById("dreKpis").innerHTML = `
-      <div class="kpi"><div class="kpi-label">Receita Bruta</div><div class="kpi-val tabular">${fmtBRL(r.receita_total)}</div><div class="kpi-desc">${r.quantidade_vendas} venda(s) concluída(s)</div></div>
-      <div class="kpi"><div class="kpi-label">CMV (Custo)</div><div class="kpi-val tabular">${fmtBRL(r.cmv)}</div><div class="kpi-desc">Lucro bruto: ${fmtBRL(r.lucro_bruto)} (${r.margem_bruta_pct}%)</div></div>
-      <div class="kpi"><div class="kpi-label">Despesas + Impostos</div><div class="kpi-val tabular">${fmtBRL(r.despesas_total + r.impostos)}</div><div class="kpi-desc">Desp.: ${fmtBRL(r.despesas_total)} · Imp. est.: ${fmtBRL(r.impostos)}</div></div>
-      <div class="kpi"><div class="kpi-label">Lucro Líquido</div><div class="kpi-val tabular" style="color:${r.lucro_liquido >= 0 ? "var(--success)" : "var(--danger)"};">${fmtBRL(r.lucro_liquido)}</div><div class="kpi-desc">Margem líquida: ${r.margem_liquida_pct}%</div></div>
+      <div class="kpi"><div class="kpi-label">Receita Bruta</div><div class="kpi-val tabular">${fmtBRL(r.receita_total)}</div><div class="kpi-desc">${r.quantidade_vendas} venda(s) · Regime ${escapeHtml(r.regime || "")}</div></div>
+      <div class="kpi"><div class="kpi-label">CMV + Perdas Validade</div><div class="kpi-val tabular">${fmtBRL(r.cmv + (r.perdas_validade || 0))}</div><div class="kpi-desc">CMV: ${fmtBRL(r.cmv)} · Perdas: ${fmtBRL(r.perdas_validade || 0)} · Bruto: ${r.margem_bruta_pct}%</div></div>
+      <div class="kpi"><div class="kpi-label">Desp. + Folha + Impostos</div><div class="kpi-val tabular">${fmtBRL(r.despesas_total + (r.custo_folha_total || 0) + r.impostos)}</div><div class="kpi-desc">Desp.: ${fmtBRL(r.despesas_total)} · Folha: ${fmtBRL(r.custo_folha_total || 0)} · Imp.: ${fmtBRL(r.impostos)}</div></div>
+      <div class="kpi"><div class="kpi-label">Lucro Líquido ${fech.fechado ? "🔒" : ""}</div><div class="kpi-val tabular" style="color:${r.lucro_liquido >= 0 ? "var(--success)" : "var(--danger)"};">${fmtBRL(r.lucro_liquido)}</div><div class="kpi-desc">Margem líquida: ${r.margem_liquida_pct}% ${r.ajuste_contador ? `· Ajuste cont.: ${fmtBRL(r.ajuste_contador)}` : ""}</div></div>
     `;
+
+    const detBox = document.getElementById("dreDetailsBox");
+    if (detBox) {
+      detBox.innerHTML = `
+        <div class="info-strip-grid">
+          <div class="alert-box alert-info" style="margin-bottom:0;">
+            <strong>Folha &amp; Provisões no mês:</strong> ${fmtBRL(r.custo_folha_total || 0)}<br/>
+            <span class="muted">${fd.qtd_clt || 0} CLT (${fmtBRL(fd.salarios_clt || 0)}) · ${fd.qtd_socios || 0} sócio(s) (${fmtBRL(fd.pro_labore || 0)}) · Encargos ${fmtBRL(fd.encargos || 0)} · Provisão 13º/Férias ${fmtBRL(fd.provisoes_ferias_13 || 0)}</span>
+          </div>
+          <div class="alert-box ${dist.alerta_ir_dividendos_lei_15270 ? "alert-warn" : "alert-success"}" style="margin-bottom:0;">
+            <strong>Distribuição de Lucros:</strong> ${fmtBRL(dist.pode_distribuir_isento_contabil || 0)} (contábil) · Presumido: ${fmtBRL(dist.limite_presumido_isento || 0)}<br/>
+            <span class="muted">${escapeHtml(dist.criterio_explicacao || "")}${dist.alerta_ir_dividendos_lei_15270 ? " <strong>Atenção Lei 15.270/2025: acima de R$ 50 mil/mês por pessoa física há retenção de IR 10% sobre dividendos.</strong>" : ""}</span>
+          </div>
+        </div>
+        ${fech.fechado ? `<div class="alert-box alert-warn" style="margin-top:10px;margin-bottom:0;">🔒 <strong>Competência ${String(mes).padStart(2,"0")}/${ano} FECHADA</strong> por ${escapeHtml(fech.fechado_por || "contador")}.${fech.comentario_contador ? ` Comentário: "${escapeHtml(fech.comentario_contador)}"` : ""}</div>` : ""}
+      `;
+    }
+
     const cats = Object.entries(r.despesas_por_categoria || {});
     document.getElementById("dreCategories").innerHTML = cats.length
       ? `<table><thead><tr><th>Categoria de Despesa</th><th class="text-right">Total no Mês</th></tr></thead><tbody>${cats.map(([c, v]) => `<tr><td>${escapeHtml(c)}</td><td class="tabular text-right">${fmtBRL(v)}</td></tr>`).join("")}</tbody></table>`
@@ -1105,7 +1210,7 @@ async function loadPayables() {
 
 async function payPayable(id, valor) {
   try {
-    await api(`/financeiro/contas-pagar/${id}/pagar`, { method: "POST", body: JSON.stringify({ valor_pago: valor }) });
+    await api(`/financeiro/contas-pagar/${id}/baixar`, { method: "POST", body: JSON.stringify({ valor_pago: valor }) });
     toast("Conta baixada (registrada no Livro Caixa)!", "ok");
     await loadPayables();
   } catch (err) { toast(err.message, "error"); }
@@ -1253,6 +1358,9 @@ async function loadTributacaoTab() {
             <span class="badge badge-gray">PIS/COFINS ${escapeHtml(g.pis_cofins_cst)}</span>
             ${g.st_recolhida ? '<span class="badge badge-green">ST recolhida</span>' : ""}
             ${g.monofasico ? '<span class="badge badge-amber">Monofásico</span>' : ""}
+            ${g.aliquota_zero_pis_cofins ? '<span class="badge badge-green">Alíq. Zero PIS/COFINS</span>' : ""}
+            ${g.reducao_base_icms_pct > 0 ? `<span class="badge badge-blue">Red. BC ICMS ${g.reducao_base_icms_pct}%</span>` : ""}
+            ${g.ibs_cbs_beneficio && g.ibs_cbs_beneficio !== "PADRAO" ? `<span class="badge badge-gray">IBS/CBS: ${escapeHtml(g.ibs_cbs_beneficio)}</span>` : ""}
           </div>
           <div class="muted" style="margin-top:4px;">${escapeHtml(g.descricao || "")}</div>
         </div>
@@ -1264,6 +1372,13 @@ async function loadTributacaoTab() {
       </div>`
       )
       .join("");
+
+    const now = new Date();
+    const ay = document.getElementById("apurYear");
+    const am = document.getElementById("apurMonth");
+    if (ay && !ay.value) ay.value = String(now.getFullYear());
+    if (am && !am.value) am.value = String(now.getMonth() + 1);
+    await Promise.all([loadApuracaoMensal(), populateSimProduto100Select()]);
   } catch (err) { toast(err.message, "error"); }
 }
 
@@ -1364,7 +1479,7 @@ async function loadContadorTab() {
   if (!document.getElementById("contInvDate").value) document.getElementById("contInvDate").value = todayIso;
   if (!document.getElementById("lcInicio").value) document.getElementById("lcInicio").value = `${y}-${m}-01`;
   if (!document.getElementById("lcFim").value) document.getElementById("lcFim").value = todayIso;
-  await loadLivroCaixa();
+  await Promise.all([loadLivroCaixa(), loadCruzamentoFiscal(), loadFechamentoMesCard()]);
 }
 
 function downloadAccountantZip() {
@@ -1585,5 +1700,324 @@ async function loadAuditoria() {
     document.getElementById("auditBody").innerHTML = logs.length
       ? logs.slice(0, 60).map((a) => `<tr><td>${fmtDate(a.data)}</td><td><span class="badge badge-blue">${escapeHtml(a.acao)}</span></td><td>${escapeHtml(a.username || "-")}</td><td>${escapeHtml(a.autorizado_por || "-")}</td><td class="muted" style="font-size:11.5px;max-width:360px;word-break:break-word;">${escapeHtml(a.detalhes)}</td></tr>`).join("")
       : `<tr><td colspan="5" class="muted">Sem registros ou permissão restrita a GERENTE/ADMIN.</td></tr>`;
+  } catch (err) { toast(err.message, "error"); }
+}
+
+
+/* ======================== 1B. PAINEL DE CAIXAS POR OPERADOR (V3) ======================== */
+async function loadPainelCaixas() {
+  const dateEl = document.getElementById("caixasDateInput");
+  if (dateEl && !dateEl.value) {
+    dateEl.value = new Date().toISOString().slice(0, 10);
+  }
+  const dia = dateEl?.value || "";
+  try {
+    const r = await api(`/caixa/painel-caixas${dia ? `?data=${encodeURIComponent(dia)}` : ""}`);
+    const res = r.resumo || {};
+    document.getElementById("caixasKpis").innerHTML = `
+      <div class="kpi"><div class="kpi-label">Caixas abertos agora</div><div class="kpi-val tabular" style="color:var(--success);">${res.caixas_abertos || 0}</div><div class="kpi-desc">Sessões em andamento no balcão.</div></div>
+      <div class="kpi"><div class="kpi-label">Caixas fechados no dia</div><div class="kpi-val tabular">${res.caixas_fechados || 0}</div><div class="kpi-desc">Turnos encerrados com fechamento cego.</div></div>
+      <div class="kpi"><div class="kpi-label">Total vendido</div><div class="kpi-val tabular">${fmtBRL(res.total_vendido || 0)}</div><div class="kpi-desc">Cancelado: ${fmtBRL(res.total_cancelado || 0)}</div></div>
+      <div class="kpi"><div class="kpi-label">Quebra líquida do dia</div><div class="kpi-val tabular" style="color:${(res.quebra_liquida_dia || 0) < 0 ? "var(--danger)" : (res.quebra_liquida_dia || 0) > 0 ? "var(--warning)" : "var(--success)"};">${fmtBRL(res.quebra_liquida_dia || 0)}</div><div class="kpi-desc">Negativo = falta no caixa; zero = caixa batido.</div></div>
+    `;
+
+    const opBody = document.getElementById("caixasOperadorBody");
+    opBody.innerHTML = (r.por_operador || []).length
+      ? r.por_operador.map((op) => `<tr>
+          <td><strong>${escapeHtml(op.operador)}</strong></td>
+          <td class="tabular">${op.sessoes}</td>
+          <td class="tabular">${op.vendas_qtd}</td>
+          <td class="tabular"><strong>${fmtBRL(op.vendas_total)}</strong></td>
+          <td class="tabular">${op.cancelamentos_qtd > 0 ? `<span class="badge badge-red">${op.cancelamentos_qtd}</span>` : "0"}</td>
+          <td class="tabular" style="color:${op.quebra_acumulada < 0 ? "var(--danger)" : "var(--success)"};"><strong>${fmtBRL(op.quebra_acumulada)}</strong></td>
+        </tr>`).join("")
+      : `<tr><td colspan="6" class="muted" style="text-align:center;padding:18px;">Nenhuma movimentação de caixa nesta data.</td></tr>`;
+
+    const sesBody = document.getElementById("caixasSessoesBody");
+    sesBody.innerHTML = (r.caixas || []).length
+      ? r.caixas.map((c) => `<tr>
+          <td><strong>#${c.sessao_id}</strong></td>
+          <td>${escapeHtml(c.operador)}<div class="muted" style="font-size:11px;">${fmtDateTime(c.abertura)}</div></td>
+          <td><span class="badge ${c.status === "ABERTO" ? "badge-green" : "badge-gray"}">${escapeHtml(c.status)}</span></td>
+          <td class="tabular"><strong>${fmtBRL(c.vendas_total)}</strong><div class="muted" style="font-size:11px;">${c.vendas_qtd} venda(s) · Sangria ${fmtBRL(c.sangrias)}</div></td>
+          <td class="tabular">${c.valor_esperado !== null ? `${fmtBRL(c.valor_esperado)} / ${fmtBRL(c.valor_contado)}` : `<span class="muted">Aberto (fundo ${fmtBRL(c.valor_inicial)})</span>`}</td>
+          <td class="tabular">${c.quebra_caixa !== null ? `<strong style="color:${c.quebra_caixa < 0 ? "var(--danger)" : "var(--success)"};">${fmtBRL(c.quebra_caixa)}</strong>` : "-"}</td>
+        </tr>`).join("")
+      : `<tr><td colspan="6" class="muted" style="text-align:center;padding:18px;">Nenhuma sessão de caixa aberta ou aberta nesta data.</td></tr>`;
+  } catch (err) { toast(err.message, "error"); }
+}
+
+/* ======================== 8B. FOLHA DE PAGAMENTO INDIVIDUAL (V3) ======================== */
+async function loadFolha() {
+  const incInativos = Boolean(document.getElementById("chkFolhaInativos")?.checked);
+  try {
+    const r = await api(`/financeiro/funcionarios?incluir_inativos=${incInativos}`);
+    const alBox = document.getElementById("folhaAlertsBox");
+    if (alBox) {
+      alBox.innerHTML = (r.alertas || [])
+        .map((a) => `<div class="alert-box ${a.nivel === "CRITICO" ? "alert-danger" : "alert-warn"}" style="margin-bottom:8px;"><strong>${escapeHtml(a.titulo)}:</strong> ${escapeHtml(a.mensagem)}</div>`)
+        .join("");
+    }
+    document.getElementById("folhaKpis").innerHTML = `
+      <div class="kpi"><div class="kpi-label">Equipe ativa</div><div class="kpi-val tabular">${r.qtd_clt_ativos} CLT · ${r.qtd_socios_ativos} Sócio(s)</div><div class="kpi-desc">Regime ${escapeHtml(r.regime)} (Anexo ${escapeHtml(r.anexo)})</div></div>
+      <div class="kpi"><div class="kpi-label">Salários + Pró-Labore</div><div class="kpi-val tabular">${fmtBRL(r.total_salarios_clt + r.total_pro_labore)}</div><div class="kpi-desc">CLT: ${fmtBRL(r.total_salarios_clt)} · Pró-Labore: ${fmtBRL(r.total_pro_labore)}</div></div>
+      <div class="kpi"><div class="kpi-label">Encargos + Provisões</div><div class="kpi-val tabular">${fmtBRL(r.total_encargos + r.total_provisoes_ferias_13)}</div><div class="kpi-desc">Encargos: ${fmtBRL(r.total_encargos)} · 13º/Férias: ${fmtBRL(r.total_provisoes_ferias_13)}</div></div>
+      <div class="kpi"><div class="kpi-label">Custo Real Mensal (entra no DRE)</div><div class="kpi-val tabular" style="color:var(--danger);">${fmtBRL(r.custo_total_folha)}</div><div class="kpi-desc">Inclui VT empresa: ${fmtBRL(r.total_vale_transporte)}</div></div>
+    `;
+    const body = document.getElementById("folhaBody");
+    body.innerHTML = (r.funcionarios || []).length
+      ? r.funcionarios.map((f) => `<tr style="${!f.ativo ? "opacity:0.55;" : ""}">
+          <td><strong>${escapeHtml(f.nome)}</strong><div class="muted" style="font-size:11px;">${escapeHtml(f.cargo)} · Admissão ${fmtShortDate(f.data_admissao)}</div></td>
+          <td><span class="badge ${f.tipo === "PRO_LABORE" ? "badge-blue" : "badge-green"}">${f.tipo === "PRO_LABORE" ? "Pró-Labore" : "CLT"}</span> ${!f.ativo ? '<span class="badge badge-gray">Inativo</span>' : ""}</td>
+          <td class="tabular">${fmtBRL(f.salario_bruto)}</td>
+          <td class="tabular">${fmtBRL(f.total_encargos)}<div class="muted" style="font-size:10.5px;">FGTS ${fmtBRL(f.fgts)} · INSS pat. ${fmtBRL(f.inss_patronal)}</div></td>
+          <td class="tabular">${fmtBRL(f.total_provisoes)}<div class="muted" style="font-size:10.5px;">13º ${fmtBRL(f.provisao_13)} · Fér. ${fmtBRL(f.provisao_ferias_terco)}</div></td>
+          <td class="tabular">${fmtBRL(f.vale_transporte_empresa)}</td>
+          <td class="tabular"><strong>${fmtBRL(f.custo_real_mensal)}</strong></td>
+          <td><button type="button" class="btn btn-outline btn-sm" onclick="toggleEmployeeActive(${f.id}, ${!f.ativo})">${f.ativo ? "Desativar" : "Reativar"}</button></td>
+        </tr>`).join("")
+      : `<tr><td colspan="8" class="muted" style="text-align:center;padding:18px;">Nenhum funcionário ou sócio cadastrado ainda. Cadastre para que o DRE calcule o custo real da folha e provisões.</td></tr>`;
+  } catch (err) { toast(err.message, "error"); }
+}
+
+function openNewEmployeeModal() {
+  openModal(
+    "Cadastrar Funcionário CLT ou Sócio (Pró-Labore)",
+    `<form id="newEmpForm">
+      <div class="form-row">
+        <div class="field"><label>Nome completo</label><input id="empNome" type="text" required placeholder="Ex.: Maria Oliveira" /></div>
+        <div class="field"><label>Cargo / Função</label><input id="empCargo" type="text" value="Operador de Caixa" required /></div>
+      </div>
+      <div class="form-row">
+        <div class="field"><label>Tipo de Vínculo</label><select id="empTipo"><option value="CLT">Empregado CLT (FGTS + 13º + Férias+1/3)</option><option value="PRO_LABORE">Sócio Administrador (Pró-Labore)</option></select></div>
+        <div class="field"><label>Salário Bruto / Pró-Labore (R$)</label><input id="empSal" type="number" step="0.01" min="0" value="1800" required /></div>
+      </div>
+      <div class="form-row">
+        <div class="field"><label>Vale-Transporte total/mês (R$)</label><input id="empVt" type="number" step="0.01" min="0" value="0" /></div>
+        <div class="field"><label>Data de admissão</label><input id="empAdm" type="date" value="${new Date().toISOString().slice(0, 10)}" /></div>
+      </div>
+      <p class="muted" style="margin-bottom:12px;">O desconto legal de 6% do VT e os encargos patronais (INSS 20%, RAT, Terceiros no Regime Normal ou isenção no Simples Anexo I) são calculados automaticamente.</p>
+      <button type="submit" class="btn btn-primary btn-block">Salvar na Folha</button>
+    </form>`
+  );
+  document.getElementById("newEmpForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      await api("/financeiro/funcionarios", {
+        method: "POST",
+        body: JSON.stringify({
+          nome: document.getElementById("empNome").value.trim(),
+          cargo: document.getElementById("empCargo").value.trim(),
+          tipo: document.getElementById("empTipo").value,
+          salario_bruto: Number(document.getElementById("empSal").value || 0),
+          vale_transporte: Number(document.getElementById("empVt").value || 0),
+          data_admissao: document.getElementById("empAdm").value || null,
+        }),
+      });
+      closeModal();
+      await loadFolha();
+      toast("Cadastro incluído na folha de pagamento!", "ok");
+    } catch (err) { toast(err.message, "error"); }
+  });
+}
+
+async function toggleEmployeeActive(empId, ativo) {
+  try {
+    await api(`/financeiro/funcionarios/${empId}`, { method: "PUT", body: JSON.stringify({ ativo }) });
+    await loadFolha();
+    toast(ativo ? "Cadastro reativado na folha." : "Cadastro desativado.", "ok");
+  } catch (err) { toast(err.message, "error"); }
+}
+
+/* ======================== 9B. TRIBUTAÇÃO V3: SYNC REGIME, NCM, APURAÇÃO & SIMULAÇÃO R$ 100 ======================== */
+async function syncGroupsToRegime() {
+  try {
+    const r = await api("/tributacao/sincronizar-regime?reclassificar_produtos_ncm=true", { method: "POST" });
+    toast(`Grupos sincronizados para ${r.regime} (${r.grupos_atualizados} grupo(s), ${r.produtos_reclassificados_ncm} produto(s) reclassificado(s) por NCM).`, "ok");
+    await loadTributacaoTab();
+  } catch (err) { toast(err.message, "error"); }
+}
+
+function openNcmClassifierModal() {
+  openModal(
+    "Classificador Automático por NCM (Cesta Básica / Monofásico / IBS-CBS 2026)",
+    `<div class="btn-row" style="margin-bottom:12px;">
+      <input id="ncmLookupInp" type="text" placeholder="Digite o NCM (ex.: 10063021 arroz, 22021000 refrigerante, 33072010 desodorante)..." style="flex:1;" />
+      <button type="button" class="btn btn-primary" onclick="runNcmLookup()">Classificar</button>
+    </div>
+    <div id="ncmLookupResult" class="muted">Informe um NCM de 4 a 8 dígitos para ver CSOSN/CST, PIS/COFINS e Reforma 2026 conforme o regime atual da loja.</div>`
+  );
+  const inp = document.getElementById("ncmLookupInp");
+  inp.focus();
+  inp.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); runNcmLookup(); } });
+}
+
+async function runNcmLookup() {
+  const ncm = document.getElementById("ncmLookupInp").value.trim();
+  if (!ncm) return;
+  try {
+    const r = await api(`/tributacao/classificar-ncm?ncm=${encodeURIComponent(ncm)}`);
+    document.getElementById("ncmLookupResult").innerHTML = `
+      <div class="alert-box alert-info">
+        <strong>${escapeHtml(r.classificacao_nome)}</strong> (NCM ${escapeHtml(r.ncm_limpo || ncm)} · Regime ${escapeHtml(r.regime)})<br/>
+        <span>CSOSN/CST ICMS: <strong>${escapeHtml(r.csosn_cst)}</strong> · CFOP: <strong>${escapeHtml(r.cfop_padrao)}</strong> · PIS/COFINS CST: <strong>${escapeHtml(r.pis_cofins_cst)}</strong></span><br/>
+        <span>ST: <strong>${r.st_recolhida ? "Sim" : "Não"}</strong> · Monofásico: <strong>${r.monofasico ? "Sim" : "Não"}</strong> · Alíquota Zero PIS/COFINS: <strong>${r.aliquota_zero_pis_cofins ? "Sim (Lei 10.925)" : "Não"}</strong> · IBS/CBS 2026: <strong>${escapeHtml(r.ibs_cbs_beneficio)}</strong></span>
+        <div class="muted" style="margin-top:6px;">${escapeHtml(r.base_legal || "")}</div>
+      </div>
+    `;
+  } catch (err) { toast(err.message, "error"); }
+}
+
+async function loadApuracaoMensal() {
+  const ano = Number(document.getElementById("apurYear")?.value || new Date().getFullYear());
+  const mes = Number(document.getElementById("apurMonth")?.value || (new Date().getMonth() + 1));
+  const box = document.getElementById("apuracaoBox");
+  if (!box) return;
+  try {
+    const r = await api(`/tributacao/apuracao-mensal?ano=${ano}&mes=${mes}`);
+    const seg = r.segregacao_cst || {};
+    const ref26 = r.reforma_tributaria_2026 || {};
+    const tri = r.trimestre_irpj_csll;
+    const rbt = r.rbt12 || {};
+    const guias = r.guias || [];
+
+    const alertasHtml = (rbt.alertas || [])
+      .map((a) => `<div class="alert-box ${a.nivel === "CRITICO" ? "alert-danger" : "alert-warn"}" style="margin-bottom:8px;"><strong>${escapeHtml(a.titulo)}:</strong> ${escapeHtml(a.mensagem)}</div>`)
+      .join("");
+
+    box.innerHTML = `
+      ${alertasHtml}
+      ${r.sem_notas_entrada ? `<div class="alert-box alert-warn" style="margin-bottom:10px;">Sem NF-e de entrada importada no mês: no Lucro Real/Presumido os créditos de ICMS/PIS/COFINS sobre compras ficam subestimados até importar os XMLs dos fornecedores.</div>` : ""}
+      <div class="grid-4" style="margin-bottom:12px;">
+        <div class="kpi"><div class="kpi-label">Receita apurada (${String(mes).padStart(2,"0")}/${ano})</div><div class="kpi-val tabular">${fmtBRL(r.receita_bruta)}</div><div class="kpi-desc">Regime ${escapeHtml(r.regime)} · UF ${escapeHtml(r.uf)}</div></div>
+        <div class="kpi"><div class="kpi-label">Tributado normal (CST 01)</div><div class="kpi-val tabular">${fmtBRL(seg.vendas_tributadas_cst01 || 0)}</div><div class="kpi-desc">ICMS-ST segregado: ${fmtBRL(seg.vendas_icms_st || 0)}</div></div>
+        <div class="kpi"><div class="kpi-label">Monofásico + Cesta Básica</div><div class="kpi-val tabular" style="color:var(--success);">${fmtBRL((seg.vendas_monofasicas_cst04 || 0) + (seg.vendas_aliquota_zero_cst06 || 0))}</div><div class="kpi-desc">CST 04: ${fmtBRL(seg.vendas_monofasicas_cst04 || 0)} · CST 06: ${fmtBRL(seg.vendas_aliquota_zero_cst06 || 0)}</div></div>
+        <div class="kpi"><div class="kpi-label">Total imposto estimado</div><div class="kpi-val tabular" style="color:var(--danger);">${fmtBRL(r.total_imposto_mes_estimado || 0)}</div><div class="kpi-desc">CBS 0,9%: ${fmtBRL(ref26.cbs_0_9_pct_informativo || 0)} · IBS 0,1%: ${fmtBRL(ref26.ibs_0_1_pct_informativo || 0)}</div></div>
+      </div>
+      ${tri ? `<div class="alert-box alert-info" style="margin-bottom:12px;"><strong>Apuração Trimestral IRPJ/CSLL (${escapeHtml(tri.trimestre)} — ${escapeHtml(tri.meses)}):</strong> Receita acumulada ${fmtBRL(tri.receita_acumulada_trimestre)} · Base IRPJ 8% = ${fmtBRL(tri.base_irpj_8pct)} (excedente > R$ 60k: ${fmtBRL(tri.excedente_60k_trimestre)}) → IRPJ ${fmtBRL(tri.irpj_trimestre)} + CSLL ${fmtBRL(tri.csll_trimestre)} · Venc.: <strong>${fmtShortDate(tri.vencimento_trimestral)}</strong> ${tri.permite_quotas_3x ? "(permite 3 quotas)" : "(quota única)"}.</div>` : ""}
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Guia / Tributo</th><th>Vencimento (Dia Útil)</th><th class="text-right">Valor Estimado</th><th>Memória de Cálculo</th></tr></thead>
+          <tbody>
+            ${guias.length ? guias.map((g) => `<tr><td><strong>${escapeHtml(g.guia)}</strong></td><td class="tabular">${fmtShortDate(g.vencimento)}</td><td class="tabular text-right"><strong>${fmtBRL(g.valor)}</strong></td><td class="muted" style="font-size:11.5px;">${escapeHtml(g.como_calculado)}</td></tr>`).join("") : '<tr><td colspan="4" class="muted">Sem guias calculadas para o período.</td></tr>'}
+          </tbody>
+        </table>
+      </div>
+      <div class="muted contador-tech-only" style="margin-top:8px;">${escapeHtml(ref26.observacao || "")}</div>
+    `;
+  } catch (err) {
+    box.innerHTML = `<div class="muted">${escapeHtml(err.message)}</div>`;
+  }
+}
+
+async function populateSimProduto100Select() {
+  const sel = document.getElementById("simProd100Select");
+  if (!sel) return;
+  try {
+    const prods = state.products && state.products.length ? state.products : await api("/produtos");
+    state.products = prods;
+    sel.innerHTML = prods.length
+      ? prods.slice(0, 150).map((p) => `<option value="${p.id}">${escapeHtml(p.nome)} (NCM ${escapeHtml(p.ncm || "s/ NCM")})</option>`).join("")
+      : `<option value="">Cadastre um produto primeiro</option>`;
+  } catch { /* ignore */ }
+}
+
+async function runSimularProduto100() {
+  const pid = Number(document.getElementById("simProd100Select")?.value || 0);
+  if (!pid) return toast("Selecione um produto para simular.", "error");
+  try {
+    const r = await api(`/tributacao/simular-produto/${pid}`);
+    document.getElementById("simProd100Result").innerHTML = `
+      <div class="alert-box alert-info" style="margin-top:10px;margin-bottom:0;">
+        <strong>${escapeHtml(r.produto_nome)}</strong> (NCM ${escapeHtml(r.ncm || "-")} · Grupo: ${escapeHtml(r.grupo_fiscal)} · Regime: ${escapeHtml(r.regime)})<br/>
+        Em uma venda de <strong>R$ 100,00</strong>: imposto estimado = <strong>${fmtBRL(r.total_imposto_em_100)} (${r.carga_efetiva_pct}%)</strong> ·
+        ICMS ${fmtBRL(r.detalhamento.icms || 0)} · PIS/COFINS ${fmtBRL((r.detalhamento.pis || 0) + (r.detalhamento.cofins || 0))} ·
+        DAS/Federais ${fmtBRL(r.detalhamento.das_ou_irpj_csll || 0)} · Informativo 2026 (CBS+IBS): ${fmtBRL((r.detalhamento.cbs_2026_info || 0) + (r.detalhamento.ibs_2026_info || 0))}.
+        <div class="muted" style="margin-top:4px;">${escapeHtml(r.explicacao || "")}</div>
+      </div>
+    `;
+  } catch (err) { toast(err.message, "error"); }
+}
+
+/* ======================== 10B. CONTADOR V3: CRUZAMENTO CARTÃO/PIX × NOTAS & FECHAMENTO MENSAL ======================== */
+async function loadCruzamentoFiscal() {
+  const ano = Number(document.getElementById("contZipYear")?.value || new Date().getFullYear());
+  const mes = Number(document.getElementById("contZipMonth")?.value || (new Date().getMonth() + 1));
+  const box = document.getElementById("cruzamentoFiscalBox");
+  if (!box) return;
+  try {
+    const r = await api(`/contador/cruzamento-fiscal?ano=${ano}&mes=${mes}`);
+    const cls = r.status === "OK" ? "alert-success" : r.status === "CRITICO" ? "alert-danger" : "alert-warn";
+    box.innerHTML = `
+      <div class="alert-box ${cls}" style="margin-bottom:10px;">
+        <strong>Status ${escapeHtml(r.status)} (${String(mes).padStart(2,"0")}/${ano}):</strong> Cobertura fiscal de <strong>${r.cobertura_pct}%</strong>.<br/>
+        Eletrônico total (PIX ${fmtBRL(r.total_pix)} + Déb. ${fmtBRL(r.total_debito)} + Créd. ${fmtBRL(r.total_credito)}): <strong>${fmtBRL(r.total_eletronico)}</strong> ·
+        Sem nota: <strong>${fmtBRL(r.eletronico_sem_nota)}</strong> (${r.qtd_vendas_sem_nota} venda(s)).
+      </div>
+      ${r.vendas_sem_nota.length ? `
+        <div class="table-wrap" style="max-height:190px;overflow-y:auto;">
+          <table>
+            <thead><tr><th>Venda</th><th>Data</th><th>Formas</th><th class="text-right">Eletrônico s/ Nota</th></tr></thead>
+            <tbody>
+              ${r.vendas_sem_nota.map((v) => `<tr><td>#${v.sale_id}</td><td>${fmtDateTime(v.data)}</td><td>${escapeHtml(v.formas)}</td><td class="tabular text-right"><strong>${fmtBRL(v.valor_eletronico)}</strong></td></tr>`).join("")}
+            </tbody>
+          </table>
+        </div>` : `<div class="muted">Todas as vendas em Cartão e PIX deste mês possuem NFC-e/NF-e autorizada!</div>`}
+    `;
+  } catch (err) {
+    box.innerHTML = `<div class="muted">${escapeHtml(err.message)}</div>`;
+  }
+}
+
+async function loadFechamentoMesCard() {
+  const box = document.getElementById("fechamentoMesBox");
+  if (!box) return;
+  const ano = Number(document.getElementById("contZipYear")?.value || new Date().getFullYear());
+  const mes = Number(document.getElementById("contZipMonth")?.value || (new Date().getMonth() + 1));
+  try {
+    const list = await api("/contador/fechamentos");
+    const current = list.find((f) => f.ano === ano && f.mes === mes);
+    const isClosed = Boolean(current && current.fechado);
+    box.innerHTML = `
+      <div class="alert-box ${isClosed ? "alert-warn" : "alert-info"}" style="margin-bottom:10px;">
+        Competência <strong>${String(mes).padStart(2,"0")}/${ano}</strong>:
+        <strong>${isClosed ? `🔒 FECHADA por ${escapeHtml(current.fechado_por || "contador")}` : "🔓 ABERTA para lançamentos"}</strong>
+      </div>
+      <div class="form-row">
+        <div class="field"><label>Ajuste DRE do contador (R$, + ou −)</label><input id="fechAjusteVal" type="number" step="0.01" value="${current ? Number(current.ajuste_dre_valor || 0) : 0}" /></div>
+        <div class="field"><label>Descrição do ajuste</label><input id="fechAjusteDesc" type="text" value="${escapeHtml(current?.ajuste_dre_descricao || "")}" placeholder="Ex.: Rateio depreciação / estorno" /></div>
+      </div>
+      <div class="field" style="margin-bottom:10px;">
+        <label>Comentário do contador na DRE</label>
+        <input id="fechComentario" type="text" value="${escapeHtml(current?.comentario_contador || "")}" placeholder="Ex.: Conferido com extratos bancários e PGDAS-D." />
+      </div>
+      <div class="btn-row" style="margin-bottom:10px;">
+        <button type="button" class="btn btn-primary btn-sm" onclick="submitFechamentoMes(true)">🔒 Fechar e travar mês</button>
+        ${isClosed ? `<button type="button" class="btn btn-outline btn-sm" onclick="submitFechamentoMes(false)">🔓 Reabrir mês</button>` : ""}
+      </div>
+      ${list.length ? `<div class="muted" style="font-size:11.5px;">Histórico: ${list.slice(0, 6).map((f) => `${String(f.mes).padStart(2,"0")}/${f.ano} (${f.fechado ? "🔒" : "🔓"})`).join(" · ")}</div>` : ""}
+    `;
+  } catch (err) {
+    box.innerHTML = `<div class="muted">${escapeHtml(err.message)}</div>`;
+  }
+}
+
+async function submitFechamentoMes(fechado) {
+  const ano = Number(document.getElementById("contZipYear")?.value || new Date().getFullYear());
+  const mes = Number(document.getElementById("contZipMonth")?.value || (new Date().getMonth() + 1));
+  try {
+    await api("/contador/fechamento-mes", {
+      method: "POST",
+      body: JSON.stringify({
+        ano,
+        mes,
+        fechado,
+        ajuste_dre_valor: Number(document.getElementById("fechAjusteVal")?.value || 0),
+        ajuste_dre_descricao: document.getElementById("fechAjusteDesc")?.value.trim() || null,
+        comentario_contador: document.getElementById("fechComentario")?.value.trim() || null,
+      }),
+    });
+    toast(fechado ? `Competência ${String(mes).padStart(2,"0")}/${ano} fechada e travada!` : `Competência ${String(mes).padStart(2,"0")}/${ano} reaberta.`, "ok");
+    await loadFechamentoMesCard();
   } catch (err) { toast(err.message, "error"); }
 }

@@ -81,6 +81,39 @@ def build_monthly_accountant_zip(db: Session, *, ano: int, mes: int) -> tuple[by
             ])
         zf.writestr(f"resumo_vendas_{ano}_{mes:02d}.csv", sales_csv.getvalue().encode("utf-8-sig"))
 
+        # 3b. Cruzamento Cartão/PIX x Notas + Lançamentos Contábeis (compatível Domínio/Questor/Alterdata)
+        from app.services.finance_service import get_dre
+        from app.services.tax_intelligence_service import get_card_pix_fiscal_reconciliation
+
+        cruz = get_card_pix_fiscal_reconciliation(db, ano=ano, mes=mes)
+        cruz_csv = io.StringIO()
+        cw = csv.writer(cruz_csv, delimiter=";")
+        cw.writerow(["Competencia", "Total_PIX", "Total_Debito", "Total_Credito", "Total_Eletronico", "Com_Nota", "Sem_Nota", "Cobertura_Pct"])
+        cw.writerow([
+            f"{mes:02d}/{ano}",
+            f"{cruz['total_pix']:.2f}", f"{cruz['total_debito']:.2f}", f"{cruz['total_credito']:.2f}",
+            f"{cruz['total_eletronico']:.2f}", f"{cruz['eletronico_com_nota']:.2f}",
+            f"{cruz['eletronico_sem_nota']:.2f}", f"{cruz['cobertura_pct']:.1f}",
+        ])
+        zf.writestr(f"cruzamento_cartao_pix_notas_{ano}_{mes:02d}.csv", cruz_csv.getvalue().encode("utf-8-sig"))
+
+        dre = get_dre(db, ano=ano, mes=mes)
+        contab_csv = io.StringIO()
+        kw = csv.writer(contab_csv, delimiter=";")
+        kw.writerow(["Data", "Conta_Debito", "Conta_Credito", "Historico", "Valor", "Documento"])
+        ref_dt = f"{ano}-{mes:02d}-{ultimo_dia:02d}"
+        if dre["receita_total"] > 0:
+            kw.writerow([ref_dt, "1.1.01 Caixa/Bancos", "3.1.01 Receita Bruta Vendas", f"Vendas {mes:02d}/{ano}", f"{dre['receita_total']:.2f}", f"VND-{ano}{mes:02d}"])
+        if dre["cmv"] > 0:
+            kw.writerow([ref_dt, "4.1.01 CMV", "1.1.04 Estoque Mercadorias", f"CMV {mes:02d}/{ano}", f"{dre['cmv']:.2f}", f"CMV-{ano}{mes:02d}"])
+        if dre["perdas_validade"] > 0:
+            kw.writerow([ref_dt, "4.2.09 Perdas Estoque Validade", "1.1.04 Estoque Mercadorias", f"Perdas descarte validade {mes:02d}/{ano}", f"{dre['perdas_validade']:.2f}", f"PRD-{ano}{mes:02d}"])
+        if dre["custo_folha_total"] > 0:
+            kw.writerow([ref_dt, "4.2.01 Folha Encargos Provisoes", "2.1.02 Obrigacoes Trabalhistas", f"Folha + encargos + provisoes {mes:02d}/{ano}", f"{dre['custo_folha_total']:.2f}", f"FLH-{ano}{mes:02d}"])
+        if dre["impostos"] > 0:
+            kw.writerow([ref_dt, "3.2.01 Impostos sobre Vendas", "2.1.03 Impostos a Recolher", f"Apuracao {dre['regime']} {mes:02d}/{ano}", f"{dre['impostos']:.2f}", f"IMP-{ano}{mes:02d}"])
+        zf.writestr(f"exportacao_contabil_padrao_{ano}_{mes:02d}.csv", contab_csv.getvalue().encode("utf-8-sig"))
+
         # 4. README explicativo para o escritório contábil
         st = get_or_create_store_settings(db)
         readme = (

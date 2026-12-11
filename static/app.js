@@ -9,16 +9,17 @@ const THEMES = {
 };
 
 const TAB_META = {
-  painel: { title: "Painel", sub: "O movimento do período" },
+  painel: { title: "Painel", sub: "O movimento, projeção e lucro do período" },
+  caixas: { title: "Caixas", sub: "Operadores, turnos abertos e quebra de caixa" },
   clientes: { title: "Clientes", sub: "Cadastro e fiado" },
-  produtos: { title: "Produtos", sub: "Preço, custo e cadastro" },
+  produtos: { title: "Produtos", sub: "Preço, custo, balança e cadastro" },
   estoque: { title: "Estoque", sub: "O que entrou e o que saiu" },
-  validade: { title: "Validade", sub: "Lotes perto de vencer" },
+  validade: { title: "Validade", sub: "Lotes perto de vencer e giro de vendas" },
   notas: { title: "Notas fiscais", sub: "Emitidas, canceladas e recusadas" },
-  entrada: { title: "Entrada de NF-e", sub: "Importar XML do fornecedor ou planilha CSV" },
-  financeiro: { title: "Financeiro & DRE", sub: "Contas a pagar, despesas e lucro real" },
-  tributacao: { title: "Tributação", sub: "Grupos fiscais e motor de impostos" },
-  contador: { title: "Contador", sub: "ZIP mensal de XMLs, inventário e livro caixa" },
+  entrada: { title: "Entrada de NF-e", sub: "Importar XML com vínculo de produto ou planilha CSV" },
+  financeiro: { title: "Financeiro, Folha & DRE", sub: "DRE único, funcionários CLT/pró-labore, contas e despesas" },
+  tributacao: { title: "Tributação & Apuração", sub: "Grupos fiscais por regime, CST real, NCM e guias" },
+  contador: { title: "Contador", sub: "ZIP mensal, cruzamento Cartão/PIX × notas, fechamento e inventário" },
   empresa: { title: "Empresa e fiscal", sub: "CNPJ, regime, saúde fiscal e SEFAZ" },
   loja: { title: "A loja", sub: "Regras operacionais, usuários e backup SQLite" },
   auditoria: { title: "Auditoria & 25 Pontos", sub: "Trilha imutável e matriz de rastreabilidade" },
@@ -29,6 +30,7 @@ const state = {
   user: null,
   module: "login", // login | hub | balcao | gestao
   activeTab: "painel",
+  viewMode: localStorage.getItem("nortepdv_view_mode") || "dono", // dono | contador
   storeSettings: null,
   cashSession: null,
   products: [],
@@ -806,15 +808,33 @@ function setupScannerInput() {
     dd.classList.remove("hidden");
   });
 
-  inp.addEventListener("keydown", (e) => {
+  inp.addEventListener("keydown", async (e) => {
     if (e.key !== "Enter") return;
     e.preventDefault();
     const q = inp.value.trim();
     if (!q) return;
+    const digitsOnly = q.replace(/\D/g, "");
+    // 0. Etiqueta de balança EAN-13 começando com '2'
+    if (digitsOnly.length === 13 && digitsOnly.startsWith("2")) {
+      try {
+        const parsed = await api(`/caixa/ler-etiqueta?codigo=${encodeURIComponent(digitsOnly)}`);
+        addProductIdToCart(parsed.produto_id, parsed.quantidade_kg);
+        toast(`Etiqueta balança: ${parsed.nome} (${parsed.quantidade_kg.toFixed(3)} kg · ${fmtBRL(parsed.valor_calculado)})`, "ok");
+        inp.value = "";
+        hideScannerDropdown();
+        inp.focus();
+        return;
+      } catch {
+        // segue busca normal se não for etiqueta cadastrada
+      }
+    }
     const ql = q.toLowerCase();
-    // 1. Match exato por EAN ou código interno (leitor de código de barras!)
+    // 1. Match exato por EAN, código interno ou código de balança (leitor de código de barras!)
     let exact = state.products.find(
-      (p) => (p.ean && p.ean.toLowerCase() === ql) || (p.codigo_interno && p.codigo_interno.toLowerCase() === ql)
+      (p) =>
+        (p.ean && p.ean.toLowerCase() === ql) ||
+        (p.codigo_interno && p.codigo_interno.toLowerCase() === ql) ||
+        (p.codigo_balanca && p.codigo_balanca.toLowerCase() === ql)
     );
     if (!exact) {
       const list = state.products.filter(
@@ -837,13 +857,69 @@ function selectFromScanner(prodId) {
   hideScannerDropdown();
 }
 
-function addProductIdToCart(prodId) {
+function openWeightPromptModal(prod) {
+  openModal(
+    `Informar Peso — ${prod.nome}`,
+    `<form id="weightPromptForm">
+      <div class="alert-box alert-info" style="margin-bottom:12px;">
+        Preço por ${escapeHtml(prod.unidade || "KG")}: <strong>${fmtBRL(prod.preco_efetivo)}</strong>
+        ${prod.codigo_balanca ? ` · PLU Balança: <code>${escapeHtml(prod.codigo_balanca)}</code>` : ""}
+      </div>
+      <div class="field" style="margin-bottom:10px;">
+        <label>Peso na balança (${escapeHtml(prod.unidade || "KG")})</label>
+        <input id="wpWeightInput" type="number" step="0.001" min="0.001" value="0.500" required />
+      </div>
+      <div class="quick-bills-row" style="margin-bottom:12px;">
+        <span class="muted" style="font-size:11.5px;">Atalhos:</span>
+        <button type="button" class="quick-bill-btn" onclick="setQuickWeight(0.250)">250 g</button>
+        <button type="button" class="quick-bill-btn" onclick="setQuickWeight(0.500)">500 g</button>
+        <button type="button" class="quick-bill-btn" onclick="setQuickWeight(0.750)">750 g</button>
+        <button type="button" class="quick-bill-btn" onclick="setQuickWeight(1.000)">1,000 kg</button>
+        <button type="button" class="quick-bill-btn" onclick="setQuickWeight(2.000)">2,000 kg</button>
+      </div>
+      <div id="wpCalcPreview" class="muted tabular" style="margin-bottom:12px;font-size:14px;">Total estimado: <strong>${fmtBRL(prod.preco_efetivo * 0.5)}</strong></div>
+      <button type="submit" class="btn btn-primary btn-block">Adicionar ao carrinho (Enter)</button>
+    </form>`
+  );
+  const inp = document.getElementById("wpWeightInput");
+  const updatePrev = () => {
+    const kg = Number(inp.value || 0);
+    const el = document.getElementById("wpCalcPreview");
+    if (el) el.innerHTML = `Total estimado (${kg.toFixed(3)} ${escapeHtml(prod.unidade || "KG")}): <strong>${fmtBRL(kg * prod.preco_efetivo)}</strong>`;
+  };
+  window.setQuickWeight = (val) => {
+    inp.value = val.toFixed(3);
+    updatePrev();
+    inp.focus();
+  };
+  inp.addEventListener("input", updatePrev);
+  setTimeout(() => { inp.focus(); inp.select(); }, 40);
+  document.getElementById("weightPromptForm").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const kg = Number(inp.value || 0);
+    if (kg <= 0) {
+      toast("Informe um peso válido maior que zero.", "error");
+      return;
+    }
+    closeModal();
+    addProductIdToCart(prod.id, kg);
+    document.getElementById("balcaoScannerInput")?.focus();
+  });
+}
+
+function addProductIdToCart(prodId, customQty = null) {
   const prod = state.products.find((p) => p.id === prodId);
   if (!prod) return;
+  const isWeighted = Boolean(prod.vendido_por_peso || ["KG", "G"].includes(String(prod.unidade || "").toUpperCase()));
+  if (isWeighted && customQty === null) {
+    openWeightPromptModal(prod);
+    return;
+  }
+  const addQty = customQty !== null ? Number(Number(customQty).toFixed(3)) : 1;
   const key = `prod-${prod.id}`;
   const existing = state.cart.find((c) => c.key === key);
   if (existing) {
-    existing.quantidade = Number((existing.quantidade + 1).toFixed(3));
+    existing.quantidade = Number((existing.quantidade + addQty).toFixed(3));
   } else {
     state.cart.push({
       key,
@@ -854,13 +930,14 @@ function addProductIdToCart(prodId) {
       preco_unitario: prod.preco_efetivo,
       preco_venda: prod.preco_venda,
       promocao_ativa: Boolean(prod.preco_promocional && prod.preco_efetivo < prod.preco_venda),
-      quantidade: 1,
+      quantidade: addQty,
       desconto_item: 0,
       estoque_atual: prod.estoque_atual,
       unidade: prod.unidade,
       ncm: prod.ncm || "Sem NCM",
       tipo_produto: prod.tipo_produto,
       is_diverso: false,
+      vendido_por_peso: isWeighted,
     });
   }
   state.selectedCartKey = key;
@@ -1095,7 +1172,9 @@ function openCheckoutModal() {
           <button type="button" class="btn btn-outline btn-sm" onclick="addCheckoutPaymentRow()">+ Dividir pagamento</button>
         </div>
         <div id="ckPaymentsList"></div>
-        <div class="muted tabular" id="ckPayStatusLine" style="margin-top:6px;"></div>
+        <div id="ckQuickBillsRow" class="quick-bills-row"></div>
+        <div class="muted tabular" id="ckPayStatusLine" style="margin-top:8px;"></div>
+        <div id="ckChangeBreakdown" class="change-breakdown hidden"></div>
       </div>
 
       <label class="switch-row" style="margin-bottom:14px;">
@@ -1142,9 +1221,62 @@ function addCheckoutPaymentRow() {
   renderCheckoutPayments();
 }
 
+function computeChangeBreakdown(changeAmount) {
+  let cents = Math.round(Number(changeAmount || 0) * 100);
+  if (cents <= 0) return [];
+  const denoms = [
+    { label: "R$ 200", c: 20000 },
+    { label: "R$ 100", c: 10000 },
+    { label: "R$ 50", c: 5000 },
+    { label: "R$ 20", c: 2000 },
+    { label: "R$ 10", c: 1000 },
+    { label: "R$ 5", c: 500 },
+    { label: "R$ 2", c: 200 },
+    { label: "R$ 1", c: 100 },
+    { label: "R$ 0,50", c: 50 },
+    { label: "R$ 0,25", c: 25 },
+    { label: "R$ 0,10", c: 10 },
+    { label: "R$ 0,05", c: 5 },
+    { label: "R$ 0,01", c: 1 },
+  ];
+  const out = [];
+  for (const d of denoms) {
+    const qty = Math.floor(cents / d.c);
+    if (qty > 0) {
+      out.push({ label: d.label, qty });
+      cents -= qty * d.c;
+    }
+  }
+  return out;
+}
+
+function applyQuickCashBill(mode, amount) {
+  const total = getCheckoutTotal();
+  let cashIdx = state.checkoutPayments.findIndex((p) => p.forma === "DINHEIRO");
+  if (cashIdx === -1) {
+    if (state.checkoutPayments.length === 1) {
+      state.checkoutPayments[0].forma = "DINHEIRO";
+      cashIdx = 0;
+    } else {
+      state.checkoutPayments.push({ forma: "DINHEIRO", valor: 0, parcelas: 1 });
+      cashIdx = state.checkoutPayments.length - 1;
+    }
+  }
+  const otherPaid = state.checkoutPayments.reduce((acc, p, idx) => (idx === cashIdx ? acc : acc + Number(p.valor || 0)), 0);
+  const rest = Math.max(0, Number((total - otherPaid).toFixed(2)));
+  if (mode === "exact") {
+    state.checkoutPayments[cashIdx].valor = rest;
+  } else if (mode === "set") {
+    state.checkoutPayments[cashIdx].valor = Number(amount);
+  } else if (mode === "add") {
+    state.checkoutPayments[cashIdx].valor = Number(((Number(state.checkoutPayments[cashIdx].valor) || 0) + Number(amount)).toFixed(2));
+  }
+  renderCheckoutPayments();
+}
+
 function renderCheckoutPayments() {
   const box = document.getElementById("ckPaymentsList");
-  const statusEl = document.getElementById("ckPayStatusLine");
+  const billsEl = document.getElementById("ckQuickBillsRow");
   if (!box) return;
   box.innerHTML = state.checkoutPayments
     .map(
@@ -1155,25 +1287,55 @@ function renderCheckoutPayments() {
           .map((f) => `<option value="${f}" ${p.forma === f ? "selected" : ""}>${f}</option>`)
           .join("")}
       </select>
-      <input type="number" step="0.01" min="0.01" value="${p.valor}" onchange="state.checkoutPayments[${i}].valor=Number(this.value)||0;updateCheckoutPayStatus();" />
+      <input type="number" step="0.01" min="0.01" value="${p.valor}" oninput="state.checkoutPayments[${i}].valor=Number(this.value)||0;updateCheckoutPayStatus();" />
       <input type="number" min="1" max="12" value="${p.parcelas}" ${p.forma !== "CREDITO" ? "disabled" : ""} onchange="state.checkoutPayments[${i}].parcelas=Math.max(1,Number(this.value)||1);" title="Parcelas" />
       <button type="button" class="btn btn-outline btn-sm" ${state.checkoutPayments.length === 1 ? "disabled" : ""} onclick="state.checkoutPayments.splice(${i},1);renderCheckoutPayments();">✕</button>
     </div>`
     )
     .join("");
+
+  if (billsEl) {
+    billsEl.innerHTML = `
+      <span class="muted" style="font-size:11.5px;font-weight:700;">Dinheiro rápido:</span>
+      <button type="button" class="quick-bill-btn" onclick="applyQuickCashBill('exact', 0)">Valor exato</button>
+      <button type="button" class="quick-bill-btn" onclick="applyQuickCashBill('set', 10)">R$ 10</button>
+      <button type="button" class="quick-bill-btn" onclick="applyQuickCashBill('set', 20)">R$ 20</button>
+      <button type="button" class="quick-bill-btn" onclick="applyQuickCashBill('set', 50)">R$ 50</button>
+      <button type="button" class="quick-bill-btn" onclick="applyQuickCashBill('set', 100)">R$ 100</button>
+      <button type="button" class="quick-bill-btn" onclick="applyQuickCashBill('set', 200)">R$ 200</button>
+      <button type="button" class="quick-bill-btn" onclick="applyQuickCashBill('add', 5)">+R$ 5</button>
+      <button type="button" class="quick-bill-btn" onclick="applyQuickCashBill('add', 10)">+R$ 10</button>
+    `;
+  }
   updateCheckoutPayStatus();
 }
 
 function updateCheckoutPayStatus() {
   const statusEl = document.getElementById("ckPayStatusLine");
+  const breakdownEl = document.getElementById("ckChangeBreakdown");
   if (!statusEl) return;
   const total = getCheckoutTotal();
   const paid = Number(state.checkoutPayments.reduce((a, p) => a + Number(p.valor || 0), 0).toFixed(2));
   const diff = Number((paid - total).toFixed(2));
   if (diff >= 0) {
-    statusEl.innerHTML = `Recebido: <strong>${fmtBRL(paid)}</strong> · Troco: <strong style="color:var(--success);">${fmtBRL(diff)}</strong>`;
+    statusEl.innerHTML = `Recebido: <strong>${fmtBRL(paid)}</strong> · Troco: <strong style="color:var(--success);font-size:15px;">${fmtBRL(diff)}</strong>`;
+    if (breakdownEl) {
+      if (diff > 0) {
+        const parts = computeChangeBreakdown(diff);
+        breakdownEl.classList.remove("hidden");
+        breakdownEl.innerHTML = `
+          <strong>Sugestão de troco (${fmtBRL(diff)}):</strong>
+          <div class="change-chips">
+            ${parts.map((pt) => `<span class="change-chip">${pt.qty}× ${pt.label}</span>`).join("")}
+          </div>
+        `;
+      } else {
+        breakdownEl.classList.add("hidden");
+      }
+    }
   } else {
     statusEl.innerHTML = `Recebido: <strong>${fmtBRL(paid)}</strong> · Falta: <strong style="color:var(--danger);">${fmtBRL(Math.abs(diff))}</strong>`;
+    if (breakdownEl) breakdownEl.classList.add("hidden");
   }
 }
 
@@ -1550,8 +1712,27 @@ document.querySelectorAll("#gestaoNav .nav-item").forEach((btn) => {
   btn.addEventListener("click", () => switchTab(btn.getAttribute("data-tab")));
 });
 
+function setViewMode(mode, silent = false) {
+  const safe = mode === "contador" ? "contador" : "dono";
+  state.viewMode = safe;
+  localStorage.setItem("nortepdv_view_mode", safe);
+  document.documentElement.setAttribute("data-view-mode", safe);
+  document.querySelectorAll("#viewModeToggle .view-mode-btn").forEach((b) => {
+    b.classList.toggle("active", b.getAttribute("data-vmode") === safe);
+  });
+  if (!silent) {
+    toast(
+      safe === "contador"
+        ? "Modo Contador ativado: detalhes fiscais (CST, NCM, Tema 69, fechamento e cruzamento) em destaque."
+        : "Modo Dono ativado: visão direta focada em vendas, lucro real, giro e caixa.",
+      "info"
+    );
+  }
+}
+
 async function initApp() {
   document.getElementById("loginGreeting").textContent = `${greetingText()}. Vamos abrir o caixa?`;
+  setViewMode(state.viewMode, true);
   initThemeSwitchers();
   initLoginPhotoGallery();
   initLoginMascot();

@@ -251,6 +251,9 @@ def serialize_sale(db: Session, sale: Sale) -> dict[str, Any]:
 
 def create_sale(db: Session, payload: SaleCreateRequest, user: User) -> dict[str, Any]:
     """Registra venda no balcão com pagamento dividido, controle de desconto e baixa FEFO."""
+    from app.services.payroll_service import assert_period_open
+
+    assert_period_open(db, date.today(), "registro de venda")
     session = get_open_session(db, sessao_id=payload.sessao_id)
 
     # 1. Pré-valida itens e calcula subtotal
@@ -708,3 +711,168 @@ def get_daily_cash_report(db: Session, target_date: date | None = None) -> dict[
             for s in sessions
         ],
     }
+
+
+def get_registers_panel(db: Session, target_date: date | None = None) -> dict[str, Any]:
+    """Painel consolidado de Caixas e Operadores (Relatório 2 #5 — controle para loja pequena e grande)."""
+    dia = target_date or date.today()
+    inicio = datetime.combine(dia, time.min)
+    fim = datetime.combine(dia, time.max)
+
+    sessions = (
+        db.query(CashSession)
+        .filter(
+            (CashSession.status == CashSessionStatus.ABERTO.value)
+            | ((CashSession.abertura >= inicio) & (CashSession.abertura <= fim))
+        )
+        .order_by(CashSession.status.asc(), CashSession.abertura.desc())
+        .all()
+    )
+
+    caixas: list[dict[str, Any]] = []
+    por_operador: dict[str, dict[str, Any]] = {}
+    total_vendido_dia = 0.0
+    total_cancelado_dia = 0.0
+    total_quebra_dia = 0.0
+    abertos = 0
+    fechados = 0
+
+    for s in sessions:
+        sales = db.query(Sale).filter(Sale.sessao_id == s.id).all()
+        concluded = [v for v in sales if v.status == SaleStatus.CONCLUIDA.value]
+        canceled = [v for v in sales if v.status == SaleStatus.CANCELADA.value]
+        movs = db.query(CashMovement).filter(CashMovement.sessao_id == s.id).all()
+
+        v_vendido = round(sum(v.total for v in concluded), 2)
+        v_cancelado = round(sum(v.total for v in canceled), 2)
+        v_sangrias = round(sum(m.valor for m in movs if m.tipo == CashMovementType.SANGRIA.value), 2)
+        v_suprimentos = round(sum(m.valor for m in movs if m.tipo == CashMovementType.SUPRIMENTO.value), 2)
+        v_quebra = round(float(s.diferenca or 0.0), 2)
+
+        if s.status == CashSessionStatus.ABERTO.value:
+            abertos += 1
+        else:
+            fechados += 1
+            total_quebra_dia = round(total_quebra_dia + v_quebra, 2)
+
+        total_vendido_dia = round(total_vendido_dia + v_vendido, 2)
+        total_cancelado_dia = round(total_cancelado_dia + v_cancelado, 2)
+
+        caixas.append({
+            "sessao_id": s.id,
+            "operador": s.operador,
+            "status": s.status,
+            "abertura": s.abertura.isoformat(),
+            "fechamento": s.fechamento.isoformat() if s.fechamento else None,
+            "valor_inicial": round(s.valor_inicial, 2),
+            "vendas_qtd": len(concluded),
+            "vendas_total": v_vendido,
+            "cancelamentos_qtd": len(canceled),
+            "cancelamentos_total": v_cancelado,
+            "sangrias": v_sangrias,
+            "suprimentos": v_suprimentos,
+            "valor_esperado": round(s.valor_esperado, 2) if s.valor_esperado is not None else None,
+            "valor_contado": round(s.valor_contado, 2) if s.valor_contado is not None else None,
+            "quebra_caixa": v_quebra if s.status == CashSessionStatus.FECHADO.value else None,
+        })
+
+        op = por_operador.setdefault(
+            s.operador,
+            {
+                "operador": s.operador,
+                "sessoes": 0,
+                "vendas_qtd": 0,
+                "vendas_total": 0.0,
+                "cancelamentos_qtd": 0,
+                "quebra_acumulada": 0.0,
+            },
+        )
+        op["sessoes"] += 1
+        op["vendas_qtd"] += len(concluded)
+        op["vendas_total"] = round(op["vendas_total"] + v_vendido, 2)
+        op["cancelamentos_qtd"] += len(canceled)
+        if s.status == CashSessionStatus.FECHADO.value:
+            op["quebra_acumulada"] = round(op["quebra_acumulada"] + v_quebra, 2)
+
+    return {
+        "data": dia.isoformat(),
+        "resumo": {
+            "caixas_abertos": abertos,
+            "caixas_fechados": fechados,
+            "total_vendido": total_vendido_dia,
+            "total_cancelado": total_cancelado_dia,
+            "quebra_liquida_dia": total_quebra_dia,
+        },
+        "caixas": caixas,
+        "por_operador": sorted(por_operador.values(), key=lambda x: -x["vendas_total"]),
+    }
+
+
+def parse_scale_barcode(db: Session, codigo: str) -> dict[str, Any] | None:
+    """Interpreta etiqueta de balança padrão brasileiro (EAN-13 começando com '2').
+
+    Formatos suportados (13 dígitos):
+    - 2 + CCCCC (5 dígitos código balança) + PPPPP (5 dígitos peso em gramas ou preço em centavos) + D
+    - 2 + CCCC (4 dígitos código) + 0 + PPPPP (5 dígitos peso em gramas) + D
+    - 2 + CCCCCC (6 dígitos código) + PPPPP (5 dígitos) + D
+    Prefixo '21' opcionalmente indica valor em reais (centavos); demais prefixos '20'/'2' indicam peso em gramas (g -> kg).
+    """
+    digits = "".join(ch for ch in (codigo or "") if ch.isdigit())
+    if len(digits) != 13 or not digits.startswith("2"):
+        return None
+
+    # Tenta localizar o produto por codigo_balanca ou codigo_interno usando fatias comuns de 6, 5 ou 4 dígitos
+    candidates: list[tuple[str, str]] = [
+        (digits[1:7], digits[7:12]),  # 1 + 6 + 5 + 1
+        (digits[1:6], digits[7:12]),  # 1 + 5 + 1 + 5 + 1 (padrão Toledo/Filizola)
+        (digits[1:5], digits[7:12]),  # 1 + 4 + 2 + 5 + 1
+        (digits[1:6], digits[6:11]),  # 1 + 5 + 5 + 2
+        (digits[1:5], digits[6:11]),  # 1 + 4 + 1 + 5 + 2
+    ]
+
+    products = (
+        db.query(Product)
+        .filter((Product.codigo_balanca.is_not(None)) | (Product.vendido_por_peso.is_(True)) | (Product.unidade == "KG"))
+        .all()
+    )
+    by_code: dict[str, Product] = {}
+    for p in products:
+        for raw_c in (p.codigo_balanca, p.codigo_interno):
+            if raw_c:
+                c_digits = "".join(ch for ch in str(raw_c) if ch.isdigit())
+                if c_digits:
+                    by_code[c_digits] = p
+                    by_code[c_digits.lstrip("0") or "0"] = p
+
+    for code_slice, val_slice in candidates:
+        prod = by_code.get(code_slice) or by_code.get(code_slice.lstrip("0") or "0")
+        if prod is None:
+            continue
+        preco_efetivo, promo_ativa = get_effective_price(prod)
+        raw_val = int(val_slice)
+        if raw_val <= 0:
+            continue
+        # Prefixo 21 = etiqueta por preço total (centavos); caso contrário peso em gramas (kg = g / 1000)
+        if digits.startswith("21") and preco_efetivo > 0:
+            valor_etiqueta = round(raw_val / 100.0, 2)
+            peso_kg = round(valor_etiqueta / preco_efetivo, 3)
+            modo = "PRECO"
+        else:
+            peso_kg = round(raw_val / 1000.0, 3)
+            valor_etiqueta = round(peso_kg * preco_efetivo, 2)
+            modo = "PESO"
+        return {
+            "etiqueta_balanca": True,
+            "codigo_lido": digits,
+            "modo": modo,
+            "produto_id": prod.id,
+            "nome": prod.nome,
+            "unidade": prod.unidade,
+            "preco_venda": prod.preco_venda,
+            "preco_efetivo": preco_efetivo,
+            "promocao_ativa": promo_ativa,
+            "quantidade_kg": peso_kg,
+            "valor_calculado": valor_etiqueta,
+            "estoque_atual": prod.estoque_atual,
+        }
+    return None
