@@ -1696,10 +1696,26 @@ document.getElementById("cmdkInput").addEventListener("input", (e) => {
 });
 
 /* ======================== SIDEBAR & BOOT ======================== */
-document.getElementById("btnToggleSidebar").addEventListener("click", () => {
+function setSidebarCollapsed(collapsed) {
   const sb = document.getElementById("gestaoSidebar");
-  sb.classList.toggle("collapsed");
-  document.getElementById("btnToggleSidebar").textContent = sb.classList.contains("collapsed") ? "›" : "‹";
+  const logoBtn = document.getElementById("btnSidebarLogoToggle");
+  if (!sb) return;
+  sb.classList.toggle("collapsed", collapsed);
+  if (logoBtn) {
+    logoBtn.setAttribute("aria-expanded", String(!collapsed));
+    logoBtn.title = collapsed ? "Expandir menu" : "NortePDV";
+  }
+}
+
+document.getElementById("btnToggleSidebar").addEventListener("click", () => {
+  setSidebarCollapsed(true);
+});
+
+document.getElementById("btnSidebarLogoToggle").addEventListener("click", () => {
+  const sb = document.getElementById("gestaoSidebar");
+  if (sb && sb.classList.contains("collapsed")) {
+    setSidebarCollapsed(false);
+  }
 });
 
 document.querySelectorAll("#gestaoNav .nav-item").forEach((btn) => {

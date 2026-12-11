@@ -836,9 +836,32 @@ body {
 .sidebar.collapsed .brand-text-wrap,
 .sidebar.collapsed .nav-texts,
 .sidebar.collapsed .nav-section-label,
-.sidebar.collapsed .sidebar-foot-text { display: none; }
+.sidebar.collapsed .sidebar-foot-text,
+.sidebar.collapsed .collapse-btn { display: none; }
 .sidebar.collapsed .nav-item { justify-content: center; padding: 11px 0; }
-.sidebar.collapsed .sidebar-brand { justify-content: center; padding: 16px 10px; }
+.sidebar.collapsed .sidebar-brand { justify-content: center; padding: 16px 10px; gap: 0; }
+.sidebar.collapsed .brand-left { justify-content: center; gap: 0; }
+.sidebar.collapsed .sidebar-footer .btn { padding: 8px 0; justify-content: center; }
+
+.brand-mark-toggle {
+  border: none;
+  padding: 0;
+  font: inherit;
+  cursor: default;
+  position: relative;
+  transition: transform 0.16s ease, box-shadow 0.16s ease, filter 0.16s ease;
+}
+.sidebar.collapsed .brand-mark-toggle {
+  cursor: pointer;
+}
+.sidebar.collapsed .brand-mark-toggle:hover {
+  transform: scale(1.08);
+  box-shadow: 0 0 0 3px var(--sidebar-hover);
+}
+.sidebar.collapsed .brand-mark-toggle:focus-visible {
+  outline: 2px solid var(--sidebar-active-bg);
+  outline-offset: 2px;
+}
 
 .sidebar-brand {
   padding: 16px 18px;
