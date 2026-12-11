@@ -21,6 +21,7 @@ class UserOut(BaseModel):
     nome: str
     role: str
     ativo: bool
+    manager_card_hint: str | None = None
     criado_em: datetime
 
 
@@ -36,8 +37,32 @@ class UserCreate(BaseModel):
     nome: str = Field(..., min_length=1, max_length=120)
     password: str = Field(..., min_length=4, max_length=120)
     role: Literal["OPERADOR", "GERENTE", "CONTADOR", "ADMIN"] = "OPERADOR"
+    manager_card_code: str | None = Field(default=None, max_length=80)
+
+
+class ManagerCardUpdateRequest(BaseModel):
+    card_code: str | None = Field(default=None, max_length=80)
+    gerar_automatico: bool = False
+
+
+class ManagerAuthorizeRequest(BaseModel):
+    permission: str = Field(default="DESCONTO_ACIMA_LIMITE", min_length=2, max_length=60)
+    manager_username: str | None = None
+    manager_password: str | None = None
+    manager_card_code: str | None = None
+
+
+class ManagerAuthorizeResponse(BaseModel):
+    auth_token: str
+    manager_username: str
+    manager_nome: str
+    metodo: Literal["SENHA", "CARTAO"]
+    uso_unico: bool = True
+    expira_em: datetime
 
 
 class ManagerAuthFields(BaseModel):
     manager_username: str | None = None
     manager_password: str | None = None
+    manager_card_code: str | None = None
+    manager_auth_tokens: list[str] = Field(default_factory=list)

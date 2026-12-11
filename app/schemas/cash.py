@@ -112,6 +112,23 @@ class CancelReasonRequest(ManagerAuthFields):
     motivo: str = Field(..., min_length=3, max_length=255)
 
 
+class CartCancelItemIn(BaseModel):
+    produto_id: int | None = None
+    produto_nome: str = Field(..., min_length=1, max_length=200)
+    quantidade: float = Field(default=1.0, gt=0)
+    valor: float = Field(default=0.0, ge=0)
+
+
+class CartCancelAuditRequest(BaseModel):
+    tipo: str = Field(default="ITEM", pattern="^(ITEM|CARRINHO)$")
+    motivo: str = Field(..., min_length=3, max_length=255)
+    produto_id: int | None = None
+    produto_nome: str | None = Field(default=None, max_length=200)
+    quantidade: float | None = Field(default=None, gt=0)
+    valor: float | None = Field(default=None, ge=0)
+    itens: list[CartCancelItemIn] = Field(default_factory=list)
+
+
 class CashMovementRequest(ManagerAuthFields):
     valor: float = Field(..., gt=0)
     motivo: str = Field(..., min_length=3, max_length=255)

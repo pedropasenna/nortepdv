@@ -18,6 +18,7 @@ from app.models.user import User
 ACTION_LABELS: dict[str, str] = {
     "LOGIN": "Login",
     "CRIAR_USUARIO": "Novo usuário",
+    "ATUALIZAR_CARTAO_GERENTE": "Cartão de gerente",
     "CRIAR_CLIENTE": "Novo cliente",
     "CADASTRAR_FUNCIONARIO": "Funcionário cadastrado",
     "ATUALIZAR_FUNCIONARIO": "Funcionário atualizado",
@@ -27,6 +28,8 @@ ACTION_LABELS: dict[str, str] = {
     "SUPRIMENTO": "Suprimento de caixa",
     "CANCELAR_VENDA": "Venda cancelada",
     "CANCELAR_ITEM": "Item cancelado",
+    "CANCELAR_ITEM_CARRINHO": "Item cancelado no caixa",
+    "CANCELAR_CARRINHO": "Venda cancelada no caixa",
     "DESCONTO_ACIMA_LIMITE": "Desconto especial",
     "AJUSTE_ESTOQUE": "Ajuste de estoque",
     "DESCARTE_LOTE": "Descarte de lote",
@@ -250,6 +253,51 @@ def format_audit_details(
         motivo_txt = f" — Motivo: {motivo}" if motivo else ""
         return f"Item {nome_prod}{parenteses} cancelado{venda_txt}{motivo_txt}."
 
+    if code == "CANCELAR_ITEM_CARRINHO":
+        pid = data.get("produto_id")
+        nome_prod = data.get("produto_nome") or (products_map.get(int(pid)) if pid is not None else None) or "Item"
+        qty = data.get("quantidade")
+        valor = data.get("valor_item")
+        motivo = data.get("motivo") or ""
+        detalhes_item = []
+        if qty is not None and abs(float(qty) - 1.0) > 1e-6:
+            detalhes_item.append(f"{_fmt_qty(qty)}x")
+        if valor is not None:
+            detalhes_item.append(_fmt_brl(valor))
+        parenteses = f" ({' · '.join(detalhes_item)})" if detalhes_item else ""
+        motivo_txt = f" — Motivo: {motivo}" if motivo else ""
+        return f"Item {nome_prod}{parenteses} cancelado no caixa antes de finalizar{motivo_txt}."
+
+    if code == "CANCELAR_CARRINHO":
+        total = _fmt_brl(data.get("total", 0))
+        qtd_itens = int(data.get("qtd_itens", 0) or 0)
+        motivo = data.get("motivo") or ""
+        itens = data.get("itens") or []
+        itens_txt = ""
+        if isinstance(itens, list) and itens:
+            partes = []
+            for it in itens[:4]:
+                nm = it.get("produto_nome") or "Item"
+                q = it.get("quantidade")
+                v = it.get("valor")
+                q_part = f"{_fmt_qty(q)}x " if q is not None and abs(float(q) - 1.0) > 1e-6 else ""
+                v_part = f" ({_fmt_brl(v)})" if v is not None else ""
+                partes.append(f"{q_part}{nm}{v_part}")
+            if len(itens) > 4:
+                partes.append(f"+{len(itens) - 4} item(ns)")
+            itens_txt = f" — Itens: {', '.join(partes)}"
+        motivo_txt = f" — Motivo: {motivo}" if motivo else ""
+        return f"Venda no caixa cancelada ({qtd_itens} item(ns) · {total}){itens_txt}{motivo_txt}."
+
+    if code == "ATUALIZAR_CARTAO_GERENTE":
+        alvo = data.get("target_nome") or data.get("target_username") or "gerente"
+        op = str(data.get("operacao") or "").upper()
+        hint = data.get("card_hint")
+        if op == "REMOVIDO":
+            return f"Cartão de autorização de {alvo} removido."
+        hint_txt = f" ({hint})" if hint else ""
+        return f"Cartão de autorização de {alvo} cadastrado/atualizado{hint_txt}."
+
     if code == "CANCELAR_VENDA":
         sale_id = data.get("sale_id")
         total = _fmt_brl(data.get("total", 0))
@@ -307,7 +355,17 @@ def format_audit_details(
             partes.append(f"Desconto de {_fmt_pct(max_item_pct or desc_geral_pct)} ({_fmt_brl(max(subtotal - total, 0))})")
 
         venda_txt = f" na venda #{sale_id}" if sale_id else ""
-        return f"{'; '.join(partes)}{venda_txt} (de {_fmt_brl(subtotal)} para {_fmt_brl(total)})."
+        metodos = data.get("metodos_autorizacao") or []
+        metodo_txt = ""
+        if isinstance(metodos, list) and metodos:
+            labels = []
+            if "CARTAO" in metodos:
+                labels.append("cartão do gerente")
+            if "SENHA" in metodos:
+                labels.append("login e senha")
+            if labels:
+                metodo_txt = f" · via {' e '.join(labels)}"
+        return f"{'; '.join(partes)}{venda_txt} (de {_fmt_brl(subtotal)} para {_fmt_brl(total)}){metodo_txt}."
 
     if code == "AJUSTE_ESTOQUE":
         pid = data.get("produto_id")

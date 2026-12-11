@@ -494,7 +494,7 @@ function openNewProductModal() {
         <div class="field"><label>Código PLU Balança (opcional)</label><input id="npPlu" type="text" placeholder="Ex.: 00123" /></div>
       </div>
       <label class="switch-row" style="margin-bottom:12px;">
-        <div><strong>Vendido por peso (KG / Balança)</strong><span>Abre o peso rápido no Balcão e lê etiquetas EAN-13 começando com 2.</span></div>
+        <div><strong>Vendido por peso (KG / Balança)</strong><span>Abre o peso rápido no Caixa e lê etiquetas EAN-13 começando com 2.</span></div>
         <input type="checkbox" id="npPeso" />
       </label>
       <button type="submit" class="btn btn-primary btn-block">Salvar Produto</button>
@@ -1612,10 +1612,28 @@ async function loadLojaTab() {
       try {
         const users = await api("/auth/usuarios");
         document.getElementById("usersBody").innerHTML = users
-          .map((u) => `<tr><td><strong>${escapeHtml(u.username)}</strong></td><td>${escapeHtml(u.nome)}</td><td><span class="badge badge-blue">${escapeHtml(u.role)}</span></td><td><span class="badge ${u.ativo ? "badge-green" : "badge-red"}">${u.ativo ? "Ativo" : "Inativo"}</span></td></tr>`)
+          .map((u) => {
+            const canCard = u.role === "GERENTE" || u.role === "ADMIN";
+            const cardBadge = canCard
+              ? (u.manager_card_hint
+                  ? `<span class="badge badge-green">💳 ${escapeHtml(u.manager_card_hint)}</span>`
+                  : `<span class="muted">Sem cartão</span>`)
+              : `<span class="muted">—</span>`;
+            const actionBtn = canCard
+              ? `<button type="button" class="btn btn-outline btn-sm" onclick="openManagerCardModal(${u.id}, '${escapeHtml(u.username)}', '${escapeHtml(u.nome)}', '${escapeHtml(u.manager_card_hint || "")}')">💳 Cartão</button>`
+              : `<span class="muted">—</span>`;
+            return `<tr>
+              <td><strong>${escapeHtml(u.username)}</strong></td>
+              <td>${escapeHtml(u.nome)}</td>
+              <td><span class="badge badge-blue">${escapeHtml(u.role)}</span></td>
+              <td>${cardBadge}</td>
+              <td><span class="badge ${u.ativo ? "badge-green" : "badge-red"}">${u.ativo ? "Ativo" : "Inativo"}</span></td>
+              <td>${actionBtn}</td>
+            </tr>`;
+          })
           .join("");
       } catch {
-        document.getElementById("usersBody").innerHTML = `<tr><td colspan="4" class="muted">Erro ao carregar usuários.</td></tr>`;
+        document.getElementById("usersBody").innerHTML = `<tr><td colspan="6" class="muted">Erro ao carregar usuários.</td></tr>`;
       }
     }
   } catch (err) { toast(err.message, "error"); }
@@ -1638,6 +1656,120 @@ document.getElementById("lojaRulesForm").addEventListener("submit", async (e) =>
   } catch (err) { toast(err.message, "error"); }
 });
 
+function renderCode39Svg(text) {
+  const CODE39 = {
+    "0": "nnnwwnwnn", "1": "wnnwnnnnw", "2": "nnwwnnnnw", "3": "wnwwnnnnn",
+    "4": "nnnwwnnnw", "5": "wnnwwnnnn", "6": "nnwwwnnnn", "7": "nnnwnnwnw",
+    "8": "wnnwnnwnn", "9": "nnwwnnwnn", A: "wnnnnwnnw", B: "nnwnnwnnw",
+    C: "wnwnnwnnn", D: "nnnnwwnnw", E: "wnnnwwnnn", F: "nnwnwwnnn",
+    G: "nnnnnwwnw", H: "wnnnnwwnn", I: "nnwnnwwnn", J: "nnnnwwwnn",
+    K: "wnnnnnnww", L: "nnwnnnnww", M: "wnwnnnnwn", N: "nnnnwnnww",
+    O: "wnnnwnnwn", P: "nnwnwnnwn", Q: "nnnnnnwww", R: "wnnnnnwwn",
+    S: "nnwnnnwwn", T: "nnnnwnwwn", U: "wwnnnnnnw", V: "nwwnnnnnw",
+    W: "wwwnnnnnn", X: "nwnnwnnnw", Y: "wwnnwnnnn", Z: "nwwnwnnnn",
+    "-": "nwnnnnwnw", ".": "wwnnnnwnn", " ": "nwwnnnwnn", "*": "nwnnwnwnn",
+  };
+  const clean = `*${String(text || "").toUpperCase().replace(/[^0-9A-Z\-. ]/g, "")}*`;
+  const narrow = 2;
+  const wide = 5;
+  let x = 10;
+  const rects = [];
+  for (const ch of clean) {
+    const pat = CODE39[ch];
+    if (!pat) continue;
+    for (let i = 0; i < pat.length; i++) {
+      const w = pat[i] === "w" ? wide : narrow;
+      if (i % 2 === 0) {
+        rects.push(`<rect x="${x}" y="6" width="${w}" height="56" fill="#111827" />`);
+      }
+      x += w;
+    }
+    x += narrow;
+  }
+  const totalW = x + 10;
+  return `<svg viewBox="0 0 ${totalW} 68" style="width:100%;max-width:340px;height:68px;" aria-label="Código de barras ${escapeHtml(text)}">${rects.join("")}</svg>`;
+}
+
+function openManagerCardModal(userId, username, nome, currentHint) {
+  openModal(
+    `Cartão de Autorização — ${nome}`,
+    `<div class="alert-box alert-info" style="margin-bottom:12px;">
+       <strong>${escapeHtml(nome)}</strong> (<code>@${escapeHtml(username)}</code>)
+       <div style="font-size:12px;margin-top:3px;">
+         ${currentHint ? `Cartão atual: <strong>${escapeHtml(currentHint)}</strong>` : "Nenhum cartão vinculado no momento."}
+         · O cartão libera <strong>1 único desconto por leitura</strong> no mesmo leitor dos produtos, sem trocar a conta do operador.
+       </div>
+     </div>
+     <form id="mgrCardForm">
+       <div class="field" style="margin-bottom:10px;">
+         <label>Bipar ou digitar código de um cartão/crachá físico</label>
+         <input id="mcCodeInput" type="text" minlength="4" maxlength="80" placeholder="Passe o leitor no cartão ou digite o código..." autocomplete="off" />
+       </div>
+       <div class="btn-row" style="margin-bottom:12px;">
+         <button type="submit" class="btn btn-primary">Salvar código informado</button>
+         <button type="button" class="btn btn-success" onclick="generateAutoManagerCard(${userId}, '${escapeHtml(nome)}')">⚡ Gerar cartão automático (código de barras)</button>
+         ${currentHint ? `<button type="button" class="btn btn-danger btn-sm" onclick="removeManagerCard(${userId})">Remover cartão</button>` : ""}
+       </div>
+     </form>
+     <div id="mcGeneratedResult"></div>`
+  );
+
+  const showGeneratedCard = (code, labelNome) => {
+    const box = document.getElementById("mcGeneratedResult");
+    if (!box || !code) return;
+    box.innerHTML = `
+      <div class="mgr-barcode-card">
+        <div style="font-size:11.5px;font-weight:700;color:#475569;text-transform:uppercase;letter-spacing:0.06em;">NortePDV · Cartão Gerente</div>
+        <div style="font-size:14px;font-weight:800;margin:2px 0 8px;">${escapeHtml(labelNome)}</div>
+        ${renderCode39Svg(code)}
+        <div><code>${escapeHtml(code)}</code></div>
+        <div style="font-size:11px;color:#64748b;margin-top:6px;">Anote ou imprima este código agora — por segurança, o banco salva apenas o hash criptografado.</div>
+      </div>`;
+  };
+
+  window.generateAutoManagerCard = async (uid, labelNome) => {
+    try {
+      const r = await api(`/auth/usuarios/${uid}/cartao-gerente`, {
+        method: "PUT",
+        body: JSON.stringify({ gerar_automatico: true }),
+      });
+      showGeneratedCard(r.codigo_gerado, labelNome);
+      await loadLojaTab();
+      toast("Cartão de autorização gerado e vinculado!", "ok");
+    } catch (err) { toast(err.message, "error"); }
+  };
+
+  window.removeManagerCard = async (uid) => {
+    try {
+      await api(`/auth/usuarios/${uid}/cartao-gerente`, {
+        method: "PUT",
+        body: JSON.stringify({ card_code: null, gerar_automatico: false }),
+      });
+      closeModal();
+      await loadLojaTab();
+      toast("Cartão de autorização removido.", "ok");
+    } catch (err) { toast(err.message, "error"); }
+  };
+
+  document.getElementById("mgrCardForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const code = document.getElementById("mcCodeInput").value.trim();
+    if (code.length < 4) {
+      toast("Informe um código com ao menos 4 caracteres ou use 'Gerar cartão automático'.", "error");
+      return;
+    }
+    try {
+      const r = await api(`/auth/usuarios/${userId}/cartao-gerente`, {
+        method: "PUT",
+        body: JSON.stringify({ card_code: code, gerar_automatico: false }),
+      });
+      showGeneratedCard(r.codigo_gerado, nome);
+      await loadLojaTab();
+      toast("Cartão de autorização salvo!", "ok");
+    } catch (err) { toast(err.message, "error"); }
+  });
+}
+
 function openNewUserModal() {
   openModal(
     "Cadastrar Novo Usuário",
@@ -1648,13 +1780,19 @@ function openNewUserModal() {
       </div>
       <div class="form-row">
         <div class="field"><label>Senha</label><input id="nuPass" type="password" minlength="4" required /></div>
-        <div class="field"><label>Perfil</label><select id="nuRole"><option value="OPERADOR">OPERADOR (Balcão)</option><option value="GERENTE">GERENTE (Operação + Compras/Notas)</option><option value="CONTADOR">CONTADOR (Fiscal, Compras e Empresa)</option><option value="ADMIN">ADMIN (Acesso total)</option></select></div>
+        <div class="field"><label>Perfil</label><select id="nuRole" onchange="document.getElementById('nuCardWrap').classList.toggle('hidden', !['GERENTE','ADMIN'].includes(this.value))"><option value="OPERADOR">OPERADOR (Caixa)</option><option value="GERENTE">GERENTE (Operação + Compras/Notas)</option><option value="CONTADOR">CONTADOR (Fiscal, Compras e Empresa)</option><option value="ADMIN">ADMIN (Acesso total)</option></select></div>
+      </div>
+      <div id="nuCardWrap" class="field hidden" style="margin-bottom:10px;">
+        <label>Cartão de autorização do gerente (opcional · bipe ou digite)</label>
+        <input id="nuCardCode" type="text" maxlength="80" placeholder="Ex.: MGR-LOJA-001 (pode configurar depois)" autocomplete="off" />
       </div>
       <button type="submit" class="btn btn-primary btn-block">Criar Usuário</button>
     </form>`
   );
   document.getElementById("newUsrForm").addEventListener("submit", async (e) => {
     e.preventDefault();
+    const role = document.getElementById("nuRole").value;
+    const cardCode = ["GERENTE", "ADMIN"].includes(role) ? (document.getElementById("nuCardCode")?.value.trim() || null) : null;
     try {
       await api("/auth/usuarios", {
         method: "POST",
@@ -1662,7 +1800,8 @@ function openNewUserModal() {
           username: document.getElementById("nuUser").value.trim(),
           nome: document.getElementById("nuNome").value.trim(),
           password: document.getElementById("nuPass").value,
-          role: document.getElementById("nuRole").value,
+          role,
+          manager_card_code: cardCode,
         }),
       });
       closeModal();
@@ -1754,7 +1893,7 @@ async function loadPainelCaixas() {
     const r = await api(`/caixa/painel-caixas${dia ? `?data=${encodeURIComponent(dia)}` : ""}`);
     const res = r.resumo || {};
     document.getElementById("caixasKpis").innerHTML = `
-      <div class="kpi"><div class="kpi-label">Caixas abertos agora</div><div class="kpi-val tabular" style="color:var(--success);">${res.caixas_abertos || 0}</div><div class="kpi-desc">Sessões em andamento no balcão.</div></div>
+      <div class="kpi"><div class="kpi-label">Caixas abertos agora</div><div class="kpi-val tabular" style="color:var(--success);">${res.caixas_abertos || 0}</div><div class="kpi-desc">Sessões em andamento no caixa.</div></div>
       <div class="kpi"><div class="kpi-label">Caixas fechados no dia</div><div class="kpi-val tabular">${res.caixas_fechados || 0}</div><div class="kpi-desc">Turnos encerrados com fechamento cego.</div></div>
       <div class="kpi"><div class="kpi-label">Total vendido</div><div class="kpi-val tabular">${fmtBRL(res.total_vendido || 0)}</div><div class="kpi-desc">Cancelado: ${fmtBRL(res.total_cancelado || 0)}</div></div>
       <div class="kpi"><div class="kpi-label">Quebra líquida do dia</div><div class="kpi-val tabular" style="color:${(res.quebra_liquida_dia || 0) < 0 ? "var(--danger)" : (res.quebra_liquida_dia || 0) > 0 ? "var(--warning)" : "var(--success)"};">${fmtBRL(res.quebra_liquida_dia || 0)}</div><div class="kpi-desc">Negativo = falta no caixa; zero = caixa batido.</div></div>

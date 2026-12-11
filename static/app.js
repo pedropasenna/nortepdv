@@ -36,9 +36,11 @@ const state = {
   bestsellers: [],
   customers: [],
   fiscalGroups: [],
-  cart: [], // { key, produto_id, descricao_avulsa, nome, ean, preco_unitario, preco_venda, promocao_ativa, quantidade, desconto_item, estoque_atual, unidade, ncm, is_diverso }
+  cart: [], // { key, produto_id, descricao_avulsa, nome, ean, preco_unitario, preco_venda, promocao_ativa, quantidade, desconto_item, discount_auth_token, discount_authorized_by, discount_auth_method, estoque_atual, unidade, ncm, is_diverso }
   selectedCartKey: null,
   checkoutPayments: [],
+  checkoutGeneralDiscountPct: 0,
+  checkoutGeneralDiscountAuth: null, // { auth_token, manager_nome, manager_username, metodo }
   deferredPwaPrompt: null,
   painelPeriod: "30d",
   clientesFilter: "ativos",
@@ -917,16 +919,42 @@ function setupScannerInput() {
         (p.codigo_interno && p.codigo_interno.toLowerCase() === ql) ||
         (p.codigo_balanca && p.codigo_balanca.toLowerCase() === ql)
     );
-    if (!exact) {
-      const list = state.products.filter(
-        (p) => p.nome.toLowerCase().includes(ql) || (p.ean || "").toLowerCase().includes(ql)
-      );
-      if (list.length >= 1) exact = list[0];
-    }
     if (exact) {
       selectFromScanner(exact.id);
+      return;
+    }
+
+    // 2. Cartão do gerente escaneado diretamente no mesmo leitor dos produtos
+    const nameMatches = state.products.filter(
+      (p) => p.nome.toLowerCase().includes(ql) || (p.ean || "").toLowerCase().includes(ql)
+    );
+    if (q.length >= 4 && (!nameMatches.length || q.toUpperCase().startsWith("MGR-"))) {
+      try {
+        const grant = await api("/auth/autorizar-gerente", {
+          method: "POST",
+          body: JSON.stringify({
+            permission: "DESCONTO_ACIMA_LIMITE",
+            manager_card_code: q,
+          }),
+        });
+        inp.value = "";
+        hideScannerDropdown();
+        if (!state.cart.length) {
+          toast(`Cartão de ${grant.manager_nome} reconhecido! Adicione um produto ao carrinho antes de aplicar desconto.`, "warn");
+          inp.focus();
+          return;
+        }
+        openManagerCardQuickDiscountModal(grant);
+        return;
+      } catch {
+        // Não é um cartão de gerente válido; segue fluxo normal de produto
+      }
+    }
+
+    if (nameMatches.length >= 1) {
+      selectFromScanner(nameMatches[0].id);
     } else {
-      toast(`Produto "${q}" não encontrado.`, "error");
+      toast(`Produto ou cartão "${q}" não encontrado.`, "error");
     }
   });
 }
@@ -1013,6 +1041,9 @@ function addProductIdToCart(prodId, customQty = null) {
       promocao_ativa: Boolean(prod.preco_promocional && prod.preco_efetivo < prod.preco_venda),
       quantidade: addQty,
       desconto_item: 0,
+      discount_auth_token: null,
+      discount_authorized_by: null,
+      discount_auth_method: null,
       estoque_atual: prod.estoque_atual,
       unidade: prod.unidade,
       ncm: prod.ncm || "Sem NCM",
@@ -1059,6 +1090,9 @@ function openDiverseItemModal(prefillName = "") {
       promocao_ativa: false,
       quantidade: qtd,
       desconto_item: 0,
+      discount_auth_token: null,
+      discount_authorized_by: null,
+      discount_auth_method: null,
       estoque_atual: null,
       unidade: "UN",
       ncm: "Avulso",
@@ -1072,35 +1106,427 @@ function openDiverseItemModal(prefillName = "") {
   });
 }
 
+function userCanDiscountWithoutManager() {
+  return Boolean(state.user && ["GERENTE", "ADMIN"].includes(state.user.role));
+}
+
 function updateCartItemQty(idx, deltaOrVal, isAbsolute = false) {
   const it = state.cart[idx];
   if (!it) return;
   const next = isAbsolute ? Number(deltaOrVal) : Number((it.quantidade + deltaOrVal).toFixed(3));
   if (next <= 0) {
-    state.cart.splice(idx, 1);
-  } else {
-    it.quantidade = next;
+    requestRemoveCartItem(idx);
+    return;
   }
-  renderBalcaoCart();
-}
-
-function updateCartItemDiscount(idx, val) {
-  const it = state.cart[idx];
-  if (!it) return;
-  it.desconto_item = Math.max(0, Number(val) || 0);
-  renderBalcaoCart();
-}
-
-function removeCartItem(idx) {
-  state.cart.splice(idx, 1);
+  it.quantidade = next;
+  // Se a quantidade mudou e o desconto superou o valor bruto, ajusta com segurança
+  const maxBruto = Number((it.preco_unitario * it.quantidade).toFixed(2));
+  if (it.desconto_item > maxBruto) {
+    it.desconto_item = 0;
+    it.discount_auth_token = null;
+    it.discount_authorized_by = null;
+    it.discount_auth_method = null;
+  }
   renderBalcaoCart();
 }
 
 function clearBalcaoCart() {
   state.cart = [];
   state.selectedCartKey = null;
+  state.checkoutGeneralDiscountPct = 0;
+  state.checkoutGeneralDiscountAuth = null;
   renderBalcaoCart();
   document.getElementById("balcaoScannerInput")?.focus();
+}
+
+const CANCEL_REASON_PRESETS = [
+  "Desistência do cliente",
+  "Bipado em duplicidade",
+  "Produto errado",
+  "Embalagem avariada",
+  "Preço divergente",
+];
+
+function requestRemoveCartItem(idx) {
+  const it = state.cart[idx];
+  if (!it) return;
+  const lineTotal = Math.max(0, it.preco_unitario * it.quantidade - it.desconto_item);
+  openModal(
+    `Cancelar item — ${it.nome}`,
+    `<form id="cancelCartItemForm">
+      <div class="alert-box alert-warn" style="margin-bottom:10px;">
+        <strong>${escapeHtml(it.nome)}</strong> · ${it.quantidade} ${escapeHtml(it.unidade || "UN")} · <strong>${fmtBRL(lineTotal)}</strong>
+        <div style="font-size:12px;margin-top:3px;">Não precisa de autorização do gerente — informe apenas o motivo para registro na Auditoria.</div>
+      </div>
+      <div class="field">
+        <label>Motivo do cancelamento (obrigatório)</label>
+        <input id="cciMotivo" type="text" minlength="3" maxlength="255" required placeholder="Ex.: Cliente desistiu do item" />
+      </div>
+      <div class="reason-chips">
+        ${CANCEL_REASON_PRESETS.map(
+          (r) => `<button type="button" class="reason-chip" onclick="document.getElementById('cciMotivo').value='${escapeHtml(r)}';document.getElementById('cciMotivo').focus();">${escapeHtml(r)}</button>`
+        ).join("")}
+      </div>
+      <div class="btn-row" style="justify-content:flex-end;">
+        <button type="button" class="btn btn-outline" onclick="closeModal()">Voltar</button>
+        <button type="submit" class="btn btn-danger">Confirmar cancelamento do item</button>
+      </div>
+    </form>`
+  );
+  setTimeout(() => document.getElementById("cciMotivo")?.focus(), 40);
+  document.getElementById("cancelCartItemForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const motivo = document.getElementById("cciMotivo").value.trim();
+    if (motivo.length < 3) {
+      toast("Informe um motivo com ao menos 3 caracteres.", "error");
+      return;
+    }
+    try {
+      await api("/caixa/auditar-cancelamento-carrinho", {
+        method: "POST",
+        body: JSON.stringify({
+          tipo: "ITEM",
+          motivo,
+          produto_id: it.produto_id,
+          produto_nome: it.nome,
+          quantidade: it.quantidade,
+          valor: Number(lineTotal.toFixed(2)),
+        }),
+      });
+    } catch {
+      // Mesmo se offline temporariamente, não trava a operação do caixa
+    }
+    state.cart.splice(idx, 1);
+    closeModal();
+    renderBalcaoCart();
+    toast(`Item "${it.nome}" cancelado (${motivo}).`, "ok");
+    document.getElementById("balcaoScannerInput")?.focus();
+  });
+}
+
+function requestClearBalcaoCart() {
+  if (!state.cart.length) {
+    toast("O carrinho já está vazio.", "warn");
+    return;
+  }
+  const subtotal = getCartSubtotal();
+  const qtd = state.cart.length;
+  openModal(
+    "Cancelar venda em andamento",
+    `<form id="cancelCartAllForm">
+      <div class="alert-box alert-warn" style="margin-bottom:10px;">
+        <strong>${qtd} ${qtd === 1 ? "item" : "itens"}</strong> no carrinho · Total: <strong>${fmtBRL(subtotal)}</strong>
+        <div style="font-size:12px;margin-top:3px;">Não precisa de autorização do gerente — o motivo fica salvo na Auditoria.</div>
+      </div>
+      <div class="field">
+        <label>Motivo do cancelamento da venda (obrigatório)</label>
+        <input id="ccaMotivo" type="text" minlength="3" maxlength="255" required placeholder="Ex.: Cliente esqueceu a carteira / desistiu da compra" />
+      </div>
+      <div class="reason-chips">
+        ${CANCEL_REASON_PRESETS.map(
+          (r) => `<button type="button" class="reason-chip" onclick="document.getElementById('ccaMotivo').value='${escapeHtml(r)}';document.getElementById('ccaMotivo').focus();">${escapeHtml(r)}</button>`
+        ).join("")}
+      </div>
+      <div class="btn-row" style="justify-content:flex-end;">
+        <button type="button" class="btn btn-outline" onclick="closeModal()">Voltar</button>
+        <button type="submit" class="btn btn-danger">Confirmar cancelamento da venda</button>
+      </div>
+    </form>`
+  );
+  setTimeout(() => document.getElementById("ccaMotivo")?.focus(), 40);
+  document.getElementById("cancelCartAllForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const motivo = document.getElementById("ccaMotivo").value.trim();
+    if (motivo.length < 3) {
+      toast("Informe um motivo com ao menos 3 caracteres.", "error");
+      return;
+    }
+    const itensPayload = state.cart.map((it) => ({
+      produto_id: it.produto_id,
+      produto_nome: it.nome,
+      quantidade: it.quantidade,
+      valor: Number(Math.max(0, it.preco_unitario * it.quantidade - it.desconto_item).toFixed(2)),
+    }));
+    try {
+      await api("/caixa/auditar-cancelamento-carrinho", {
+        method: "POST",
+        body: JSON.stringify({
+          tipo: "CARRINHO",
+          motivo,
+          valor: subtotal,
+          itens: itensPayload,
+        }),
+      });
+    } catch {
+      // Não trava o caixa
+    }
+    closeModal();
+    clearBalcaoCart();
+    toast(`Venda cancelada no caixa (${motivo}).`, "ok");
+  });
+}
+
+function openItemDiscountModal(idx) {
+  const it = state.cart[idx];
+  if (!it) return;
+  const bruto = Number((it.preco_unitario * it.quantidade).toFixed(2));
+  const needsMgr = !userCanDiscountWithoutManager();
+
+  openModal(
+    `Desconto no item — ${it.nome}`,
+    `<form id="itemDiscountForm">
+      <div class="alert-box alert-info" style="margin-bottom:10px;">
+        <strong>${escapeHtml(it.nome)}</strong> · ${it.quantidade} ${escapeHtml(it.unidade || "UN")} × ${fmtBRL(it.preco_unitario)} = <strong>${fmtBRL(bruto)}</strong>
+        ${it.desconto_item > 0 ? `<div style="margin-top:3px;">Desconto atual: <strong>${fmtBRL(it.desconto_item)}</strong>${it.discount_authorized_by ? ` (autorizado por ${escapeHtml(it.discount_authorized_by)})` : ""}</div>` : ""}
+      </div>
+
+      <div class="form-row">
+        <div class="field">
+          <label>Tipo do desconto</label>
+          <select id="dmType" onchange="updateItemDiscountPreview()">
+            <option value="BRL">Valor em Reais (R$)</option>
+            <option value="PCT">Percentual (%)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>Valor do desconto</label>
+          <input id="dmValue" type="number" step="0.01" min="0" value="${it.desconto_item > 0 ? it.desconto_item.toFixed(2) : ""}" placeholder="Ex.: 2.00" oninput="updateItemDiscountPreview()" required />
+        </div>
+      </div>
+
+      <div id="dmPreview" class="muted tabular" style="margin-bottom:10px;font-size:13.5px;">Informe o valor do desconto acima.</div>
+
+      ${needsMgr ? `
+      <div class="mgr-auth-box">
+        <div style="font-weight:800;font-size:13px;margin-bottom:4px;">Autorização pontual do Gerente (uso único)</div>
+        <div class="muted" style="font-size:12px;margin-bottom:10px;">
+          A conta do operador <strong>${escapeHtml(state.user?.nome || state.user?.username || "")}</strong> permanece conectada. Para outro desconto será pedida nova autorização.
+        </div>
+        <div class="mgr-auth-tabs">
+          <button type="button" class="mgr-auth-tab active" id="dmTabCard" onclick="switchDiscountAuthMode('card')">💳 Cartão do Gerente (Leitor)</button>
+          <button type="button" class="mgr-auth-tab" id="dmTabPass" onclick="switchDiscountAuthMode('pass')">🔑 Login e Senha</button>
+        </div>
+        <div id="dmPaneCard" class="mgr-card-scan-zone">
+          <div class="field" style="margin:0;">
+            <label>Passe o cartão do gerente no mesmo leitor de produtos</label>
+            <input id="dmCardCode" type="password" autocomplete="off" placeholder="Bipe o código do cartão do gerente e pressione Enter..." />
+          </div>
+        </div>
+        <div id="dmPanePass" class="form-row hidden" style="margin:0;">
+          <div class="field"><label>Login do Gerente</label><input id="dmMgrUser" type="text" autocomplete="off" placeholder="gerente" /></div>
+          <div class="field"><label>Senha do Gerente</label><input id="dmMgrPass" type="password" autocomplete="off" placeholder="••••••" /></div>
+        </div>
+      </div>` : ""}
+
+      <div class="btn-row" style="justify-content:space-between;margin-top:12px;">
+        ${it.desconto_item > 0 ? `<button type="button" class="btn btn-outline btn-sm" onclick="removeItemDiscount(${idx})">Remover desconto</button>` : `<span></span>`}
+        <div class="btn-row">
+          <button type="button" class="btn btn-outline" onclick="closeModal()">Cancelar</button>
+          <button type="submit" class="btn btn-primary">${needsMgr ? "Autorizar e aplicar desconto" : "Aplicar desconto"}</button>
+        </div>
+      </div>
+    </form>`
+  );
+
+  let authMode = "card";
+  window.switchDiscountAuthMode = (mode) => {
+    authMode = mode;
+    document.getElementById("dmTabCard")?.classList.toggle("active", mode === "card");
+    document.getElementById("dmTabPass")?.classList.toggle("active", mode === "pass");
+    document.getElementById("dmPaneCard")?.classList.toggle("hidden", mode !== "card");
+    document.getElementById("dmPanePass")?.classList.toggle("hidden", mode !== "pass");
+    if (mode === "card") document.getElementById("dmCardCode")?.focus();
+    else document.getElementById("dmMgrUser")?.focus();
+  };
+
+  window.updateItemDiscountPreview = () => {
+    const t = document.getElementById("dmType")?.value || "BRL";
+    const raw = Math.max(0, Number(document.getElementById("dmValue")?.value || 0));
+    const descBrl = t === "PCT" ? Number(((bruto * Math.min(100, raw)) / 100).toFixed(2)) : Number(Math.min(bruto, raw).toFixed(2));
+    const pct = bruto > 0 ? Number(((descBrl / bruto) * 100).toFixed(1)) : 0;
+    const novo = Number(Math.max(0, bruto - descBrl).toFixed(2));
+    const el = document.getElementById("dmPreview");
+    if (el) {
+      el.innerHTML = `Desconto de <strong>${fmtBRL(descBrl)} (${pct}%)</strong> · De ${fmtBRL(bruto)} para <strong style="color:var(--success);">${fmtBRL(novo)}</strong>`;
+    }
+  };
+
+  window.removeItemDiscount = (i) => {
+    const item = state.cart[i];
+    if (!item) return;
+    item.desconto_item = 0;
+    item.discount_auth_token = null;
+    item.discount_authorized_by = null;
+    item.discount_auth_method = null;
+    closeModal();
+    renderBalcaoCart();
+    toast("Desconto do item removido.", "ok");
+    document.getElementById("balcaoScannerInput")?.focus();
+  };
+
+  updateItemDiscountPreview();
+  setTimeout(() => document.getElementById("dmValue")?.focus(), 40);
+
+  document.getElementById("itemDiscountForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const t = document.getElementById("dmType").value;
+    const raw = Math.max(0, Number(document.getElementById("dmValue").value || 0));
+    const descBrl = t === "PCT" ? Number(((bruto * Math.min(100, raw)) / 100).toFixed(2)) : Number(raw.toFixed(2));
+    if (descBrl > bruto + 0.001) {
+      toast(`O desconto não pode ultrapassar o valor do item (${fmtBRL(bruto)}).`, "error");
+      return;
+    }
+    if (descBrl <= 0) {
+      window.removeItemDiscount(idx);
+      return;
+    }
+
+    if (needsMgr) {
+      const cardCode = document.getElementById("dmCardCode")?.value.trim() || "";
+      const mgrUser = document.getElementById("dmMgrUser")?.value.trim() || "";
+      const mgrPass = document.getElementById("dmMgrPass")?.value || "";
+      const payload = { permission: "DESCONTO_ACIMA_LIMITE" };
+      if (authMode === "card" && cardCode) {
+        payload.manager_card_code = cardCode;
+      } else if (mgrUser && mgrPass) {
+        payload.manager_username = mgrUser;
+        payload.manager_password = mgrPass;
+      } else if (cardCode) {
+        payload.manager_card_code = cardCode;
+      } else {
+        toast("Passe o cartão do gerente ou informe login e senha do gerente.", "error");
+        return;
+      }
+      try {
+        const res = await api("/auth/autorizar-gerente", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+        it.desconto_item = descBrl;
+        it.discount_auth_token = res.auth_token;
+        it.discount_authorized_by = res.manager_nome;
+        it.discount_auth_method = res.metodo;
+        closeModal();
+        renderBalcaoCart();
+        toast(`Desconto de ${fmtBRL(descBrl)} autorizado por ${res.manager_nome} (${res.metodo === "CARTAO" ? "cartão" : "senha"} · uso único).`, "ok");
+        document.getElementById("balcaoScannerInput")?.focus();
+      } catch (err) {
+        toast(err.message, "error");
+        if (authMode === "card") {
+          const c = document.getElementById("dmCardCode");
+          if (c) { c.value = ""; c.focus(); }
+        }
+      }
+      return;
+    }
+
+    it.desconto_item = descBrl;
+    it.discount_auth_token = null;
+    it.discount_authorized_by = state.user?.nome || state.user?.username || null;
+    it.discount_auth_method = "DIRETO";
+    closeModal();
+    renderBalcaoCart();
+    toast(`Desconto de ${fmtBRL(descBrl)} aplicado em ${it.nome}.`, "ok");
+    document.getElementById("balcaoScannerInput")?.focus();
+  });
+}
+
+function openManagerCardQuickDiscountModal(grant) {
+  const itemOptions = state.cart
+    .map((it, idx) => {
+      const bruto = Number((it.preco_unitario * it.quantidade).toFixed(2));
+      const sel = it.key === state.selectedCartKey ? "selected" : "";
+      return `<option value="item:${idx}" ${sel}>Item: ${escapeHtml(it.nome)} (${fmtBRL(bruto)})</option>`;
+    })
+    .join("");
+
+  openModal(
+    "Cartão do Gerente Reconhecido — Aplicar 1 Desconto",
+    `<form id="cardQuickDiscountForm">
+      <div class="alert-box alert-success" style="margin-bottom:12px;">
+        <strong>💳 Cartão autorizado: ${escapeHtml(grant.manager_nome)}</strong> (uso único)
+        <div style="font-size:12px;margin-top:3px;">Sessão mantida no operador <strong>${escapeHtml(state.user?.nome || state.user?.username || "")}</strong>. Após aplicar este desconto, outro desconto exigirá nova leitura.</div>
+      </div>
+      <div class="field" style="margin-bottom:10px;">
+        <label>Onde aplicar este desconto?</label>
+        <select id="cqdTarget" onchange="updateCardQuickDiscountMode()">
+          ${itemOptions}
+          <option value="geral">Desconto geral da venda (%)</option>
+        </select>
+      </div>
+      <div class="form-row">
+        <div class="field" id="cqdTypeWrap">
+          <label>Tipo</label>
+          <select id="cqdType">
+            <option value="BRL">Valor em R$</option>
+            <option value="PCT">Percentual (%)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label id="cqdValueLabel">Valor do desconto</label>
+          <input id="cqdValue" type="number" step="0.01" min="0.01" required placeholder="Ex.: 5.00" />
+        </div>
+      </div>
+      <div class="btn-row" style="justify-content:flex-end;margin-top:12px;">
+        <button type="button" class="btn btn-outline" onclick="closeModal();document.getElementById('balcaoScannerInput')?.focus();">Cancelar</button>
+        <button type="submit" class="btn btn-success">Aplicar desconto autorizado</button>
+      </div>
+    </form>`
+  );
+
+  window.updateCardQuickDiscountMode = () => {
+    const target = document.getElementById("cqdTarget")?.value || "";
+    const isGeral = target === "geral";
+    const typeWrap = document.getElementById("cqdTypeWrap");
+    const lbl = document.getElementById("cqdValueLabel");
+    if (typeWrap) typeWrap.classList.toggle("hidden", isGeral);
+    if (lbl) lbl.textContent = isGeral ? "Desconto geral (%)" : "Valor do desconto";
+  };
+  updateCardQuickDiscountMode();
+  setTimeout(() => document.getElementById("cqdValue")?.focus(), 40);
+
+  document.getElementById("cardQuickDiscountForm").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const target = document.getElementById("cqdTarget").value;
+    const raw = Number(document.getElementById("cqdValue").value || 0);
+    if (raw <= 0) {
+      toast("Informe um desconto maior que zero.", "error");
+      return;
+    }
+    if (target === "geral") {
+      const pct = Math.min(100, raw);
+      state.checkoutGeneralDiscountPct = pct;
+      state.checkoutGeneralDiscountAuth = {
+        auth_token: grant.auth_token,
+        manager_nome: grant.manager_nome,
+        manager_username: grant.manager_username,
+        metodo: grant.metodo,
+      };
+      closeModal();
+      renderBalcaoCart();
+      toast(`Desconto geral de ${pct}% pré-autorizado por ${grant.manager_nome} (via cartão · uso único).`, "ok");
+      document.getElementById("balcaoScannerInput")?.focus();
+      return;
+    }
+    const idx = Number(target.split(":")[1]);
+    const it = state.cart[idx];
+    if (!it) return;
+    const bruto = Number((it.preco_unitario * it.quantidade).toFixed(2));
+    const t = document.getElementById("cqdType").value;
+    const descBrl = t === "PCT" ? Number(((bruto * Math.min(100, raw)) / 100).toFixed(2)) : Number(raw.toFixed(2));
+    if (descBrl > bruto + 0.001) {
+      toast(`O desconto não pode ultrapassar ${fmtBRL(bruto)}.`, "error");
+      return;
+    }
+    it.desconto_item = descBrl;
+    it.discount_auth_token = grant.auth_token;
+    it.discount_authorized_by = grant.manager_nome;
+    it.discount_auth_method = grant.metodo;
+    closeModal();
+    renderBalcaoCart();
+    toast(`Desconto de ${fmtBRL(descBrl)} em ${it.nome} autorizado por ${grant.manager_nome} (cartão · uso único).`, "ok");
+    document.getElementById("balcaoScannerInput")?.focus();
+  });
 }
 
 function getCartSubtotal() {
@@ -1154,13 +1580,19 @@ function renderBalcaoCart() {
   const btnCheckout = document.getElementById("btnOpenCheckoutModal");
 
   const subtotal = getCartSubtotal();
+  const geralPct = Number(state.checkoutGeneralDiscountPct || 0);
+  const totalWithGeral = Number((subtotal * (1 - geralPct / 100)).toFixed(2));
   const totalUnidades = state.cart.reduce((a, b) => a + b.quantidade, 0);
 
   if (badge) badge.textContent = `${state.cart.length} ${state.cart.length === 1 ? "item" : "itens"}`;
   if (mItens) mItens.textContent = String(state.cart.length);
   if (mUn) mUn.textContent = Number(totalUnidades.toFixed(2)).toString();
-  if (tVal) tVal.textContent = fmtBRL(subtotal);
-  if (tSub) tSub.textContent = state.cart.length ? `Subtotal pronto para cobrança (F4)` : "Nenhum item adicionado";
+  if (tVal) tVal.textContent = fmtBRL(totalWithGeral);
+  if (tSub) {
+    if (!state.cart.length) tSub.textContent = "Nenhum item adicionado";
+    else if (geralPct > 0) tSub.textContent = `Subtotal ${fmtBRL(subtotal)} · Desc. geral ${geralPct}% autorizado`;
+    else tSub.textContent = `Subtotal pronto para cobrança (F4)`;
+  }
   if (btnCheckout) btnCheckout.disabled = state.cart.length === 0;
 
   if (!body) return;
@@ -1171,12 +1603,18 @@ function renderBalcaoCart() {
       .map((it, idx) => {
         const tot = Math.max(0, it.preco_unitario * it.quantidade - it.desconto_item);
         const sel = it.key === state.selectedCartKey ? 'style="background:var(--primary-soft);"' : "";
+        const discCell = it.desconto_item > 0
+          ? `<div style="display:flex;flex-direction:column;gap:2px;align-items:flex-start;">
+               <span class="badge badge-amber">−${fmtBRL(it.desconto_item)}</span>
+               <button type="button" class="btn btn-outline btn-sm" style="padding:2px 7px;font-size:11px;" onclick="event.stopPropagation();openItemDiscountModal(${idx})">Alterar</button>
+             </div>`
+          : `<button type="button" class="btn btn-outline btn-sm" onclick="event.stopPropagation();openItemDiscountModal(${idx})">% Desconto</button>`;
         return `<tr ${sel} onclick="state.selectedCartKey='${escapeHtml(it.key)}';renderBalcaoItemDetail();">
           <td>
             <strong>${escapeHtml(it.nome)}</strong>
             ${it.promocao_ativa ? '<span class="badge badge-amber">PROMO</span>' : ""}
             ${it.is_diverso ? '<span class="badge badge-blue">DIVERSO</span>' : ""}
-            <div class="muted" style="font-size:11px;">${escapeHtml(it.ean)}</div>
+            <div class="muted" style="font-size:11px;">${escapeHtml(it.ean)}${it.discount_authorized_by ? ` · Desc. aut. ${escapeHtml(it.discount_authorized_by)}` : ""}</div>
           </td>
           <td>
             <div style="display:flex;align-items:center;gap:4px;">
@@ -1186,9 +1624,9 @@ function renderBalcaoCart() {
             </div>
           </td>
           <td class="tabular">${fmtBRL(it.preco_unitario)}</td>
-          <td><input type="number" step="0.1" min="0" value="${it.desconto_item}" style="width:76px;padding:5px;" onclick="event.stopPropagation()" onchange="updateCartItemDiscount(${idx},this.value)" /></td>
+          <td>${discCell}</td>
           <td class="tabular text-right"><strong>${fmtBRL(tot)}</strong></td>
-          <td><button type="button" class="btn btn-danger btn-sm" onclick="event.stopPropagation();removeCartItem(${idx})">✕</button></td>
+          <td><button type="button" class="btn btn-danger btn-sm" title="Cancelar item (pede motivo)" onclick="event.stopPropagation();requestRemoveCartItem(${idx})">✕</button></td>
         </tr>`;
       })
       .join("");
@@ -1203,26 +1641,43 @@ function openCheckoutModal() {
     return;
   }
   if (!state.cashSession) {
-    toast("O caixa está fechado. Abra o caixa no menu ≡ Caixa primeiro.", "error");
+    toast("O caixa está fechado. Abra o caixa no menu ≡ Operações primeiro.", "error");
     openCashModal();
     return;
   }
   const subtotal = getCartSubtotal();
-  state.checkoutPayments = [{ forma: "PIX", valor: subtotal, parcelas: 1 }];
+  const initialPct = Number(state.checkoutGeneralDiscountPct || 0);
+  const initialTotal = Number((subtotal * (1 - initialPct / 100)).toFixed(2));
+  const needsMgr = !userCanDiscountWithoutManager();
+  state.checkoutPayments = [{ forma: "PIX", valor: initialTotal, parcelas: 1 }];
   const emitirPadrao = Boolean(state.storeSettings && state.storeSettings.emitir_nfce_ao_cobrar);
 
   const custOpts = state.customers
     .map((c) => `<option value="${c.id}">${escapeHtml(c.nome)} ${c.cpf_cnpj ? `(${escapeHtml(c.cpf_cnpj)})` : ""}</option>`)
     .join("");
 
+  const discountControlHtml = needsMgr
+    ? `<div class="field">
+         <label>Desconto Geral (%) · requer gerente</label>
+         <div style="display:flex;gap:6px;align-items:center;">
+           <input id="ckDiscountPct" type="number" step="0.5" min="0" max="100" value="${initialPct}" readonly style="width:90px;background:var(--surface-alt);" />
+           <button type="button" class="btn btn-outline btn-sm" id="btnToggleCkMgrDiscount" onclick="toggleCkGeneralDiscountAuthBox()">${initialPct > 0 ? "Novo desconto" : "Autorizar desconto"}</button>
+           ${initialPct > 0 ? `<button type="button" class="btn btn-outline btn-sm" onclick="clearCheckoutGeneralDiscount()">✕</button>` : ""}
+         </div>
+         <div id="ckGeneralDiscountStatus" class="muted" style="font-size:11.5px;margin-top:4px;">
+           ${state.checkoutGeneralDiscountAuth ? `<span class="badge badge-green">Aut. ${escapeHtml(state.checkoutGeneralDiscountAuth.manager_nome)} (${state.checkoutGeneralDiscountAuth.metodo === "CARTAO" ? "cartão" : "senha"} · uso único)</span>` : "Qualquer desconto exige autorização pontual do gerente."}
+         </div>
+       </div>`
+    : `<div class="field">
+         <label>Desconto Geral (%)</label>
+         <input id="ckDiscountPct" type="number" step="0.5" min="0" max="100" value="${initialPct}" oninput="state.checkoutGeneralDiscountPct=Number(this.value||0);recalcCheckoutModal()" />
+       </div>`;
+
   openModal(
     "Finalizar Venda & Pagamento (F4)",
     `<form id="checkoutForm">
       <div class="form-row">
-        <div class="field">
-          <label>Desconto Geral (%)</label>
-          <input id="ckDiscountPct" type="number" step="0.5" min="0" max="100" value="0" oninput="recalcCheckoutModal()" />
-        </div>
+        ${discountControlHtml}
         <div class="field">
           <label>Cliente (opcional · CPF/CNPJ na nota)</label>
           <select id="ckCustomerId">
@@ -1232,10 +1687,34 @@ function openCheckoutModal() {
         </div>
       </div>
 
-      <div id="ckManagerBox" class="form-row hidden" style="background:var(--warning-soft);padding:10px;border-radius:9px;">
-        <div class="field"><label>Gerente (desconto &gt; 10%)</label><input id="ckMgrUser" type="text" placeholder="gerente" /></div>
-        <div class="field"><label>Senha do Gerente</label><input id="ckMgrPass" type="password" placeholder="••••••" /></div>
-      </div>
+      ${needsMgr ? `
+      <div id="ckManagerBox" class="mgr-auth-box hidden">
+        <div style="font-weight:800;font-size:13px;margin-bottom:4px;">Autorizar Desconto Geral (uso único · sem trocar conta)</div>
+        <div class="form-row" style="margin-bottom:8px;">
+          <div class="field"><label>Percentual de desconto (%)</label><input id="ckAuthPct" type="number" step="0.5" min="0.1" max="100" placeholder="Ex.: 5" /></div>
+          <div class="field">
+            <label>Forma de autorização</label>
+            <div class="mgr-auth-tabs" style="margin:0;">
+              <button type="button" class="mgr-auth-tab active" id="ckAuthTabCard" onclick="switchCkAuthMode('card')">💳 Cartão</button>
+              <button type="button" class="mgr-auth-tab" id="ckAuthTabPass" onclick="switchCkAuthMode('pass')">🔑 Senha</button>
+            </div>
+          </div>
+        </div>
+        <div id="ckAuthPaneCard" class="mgr-card-scan-zone" style="margin-bottom:8px;">
+          <div class="field" style="margin:0;">
+            <label>Passe o cartão do gerente no leitor de produtos</label>
+            <input id="ckMgrCard" type="password" autocomplete="off" placeholder="Bipe o cartão do gerente aqui..." onkeydown="if(event.key==='Enter'){event.preventDefault();authorizeCheckoutGeneralDiscount();}" />
+          </div>
+        </div>
+        <div id="ckAuthPanePass" class="form-row hidden" style="margin-bottom:8px;">
+          <div class="field"><label>Login do Gerente</label><input id="ckMgrUser" type="text" autocomplete="off" placeholder="gerente" /></div>
+          <div class="field"><label>Senha do Gerente</label><input id="ckMgrPass" type="password" autocomplete="off" placeholder="••••••" /></div>
+        </div>
+        <div class="btn-row" style="justify-content:flex-end;">
+          <button type="button" class="btn btn-outline btn-sm" onclick="toggleCkGeneralDiscountAuthBox(false)">Cancelar</button>
+          <button type="button" class="btn btn-primary btn-sm" onclick="authorizeCheckoutGeneralDiscount()">Confirmar autorização deste desconto</button>
+        </div>
+      </div>` : ""}
 
       <div class="balcao-total-card" style="padding:14px 16px;margin-bottom:14px;">
         <div style="display:flex;justify-content:space-between;align-items:center;">
@@ -1243,7 +1722,7 @@ function openCheckoutModal() {
             <div style="font-size:11.5px;color:var(--banner-muted);">TOTAL A COBRAR</div>
             <div class="muted" id="ckSubtotalLabel" style="color:var(--banner-muted);">Subtotal: ${fmtBRL(subtotal)}</div>
           </div>
-          <div class="tabular" id="ckTotalLabel" style="font-size:28px;font-weight:800;color:var(--banner-val);">${fmtBRL(subtotal)}</div>
+          <div class="tabular" id="ckTotalLabel" style="font-size:28px;font-weight:800;color:var(--banner-val);">${fmtBRL(initialTotal)}</div>
         </div>
       </div>
 
@@ -1281,13 +1760,101 @@ function getCheckoutTotal() {
   return Number((sub * (1 - pct / 100)).toFixed(2));
 }
 
+let ckAuthMode = "card";
+
+function toggleCkGeneralDiscountAuthBox(forceShow = null) {
+  const box = document.getElementById("ckManagerBox");
+  if (!box) return;
+  const show = forceShow !== null ? forceShow : box.classList.contains("hidden");
+  box.classList.toggle("hidden", !show);
+  if (show) {
+    const pctInp = document.getElementById("ckAuthPct");
+    if (pctInp) { pctInp.value = state.checkoutGeneralDiscountPct > 0 ? state.checkoutGeneralDiscountPct : ""; pctInp.focus(); }
+  }
+}
+
+function switchCkAuthMode(mode) {
+  ckAuthMode = mode;
+  document.getElementById("ckAuthTabCard")?.classList.toggle("active", mode === "card");
+  document.getElementById("ckAuthTabPass")?.classList.toggle("active", mode === "pass");
+  document.getElementById("ckAuthPaneCard")?.classList.toggle("hidden", mode !== "card");
+  document.getElementById("ckAuthPanePass")?.classList.toggle("hidden", mode !== "pass");
+  if (mode === "card") document.getElementById("ckMgrCard")?.focus();
+  else document.getElementById("ckMgrUser")?.focus();
+}
+
+function clearCheckoutGeneralDiscount() {
+  state.checkoutGeneralDiscountPct = 0;
+  state.checkoutGeneralDiscountAuth = null;
+  const inp = document.getElementById("ckDiscountPct");
+  if (inp) inp.value = 0;
+  const st = document.getElementById("ckGeneralDiscountStatus");
+  if (st) st.textContent = "Qualquer desconto exige autorização pontual do gerente.";
+  recalcCheckoutModal();
+  renderBalcaoCart();
+}
+
+async function authorizeCheckoutGeneralDiscount() {
+  const pct = Number(document.getElementById("ckAuthPct")?.value || 0);
+  if (pct <= 0 || pct > 100) {
+    toast("Informe um percentual de desconto válido (entre 0,1% e 100%).", "error");
+    return;
+  }
+  const cardCode = document.getElementById("ckMgrCard")?.value.trim() || "";
+  const mgrUser = document.getElementById("ckMgrUser")?.value.trim() || "";
+  const mgrPass = document.getElementById("ckMgrPass")?.value || "";
+  const payload = { permission: "DESCONTO_ACIMA_LIMITE" };
+  if (ckAuthMode === "card" && cardCode) {
+    payload.manager_card_code = cardCode;
+  } else if (mgrUser && mgrPass) {
+    payload.manager_username = mgrUser;
+    payload.manager_password = mgrPass;
+  } else if (cardCode) {
+    payload.manager_card_code = cardCode;
+  } else {
+    toast("Passe o cartão do gerente ou informe login e senha do gerente.", "error");
+    return;
+  }
+
+  try {
+    const res = await api("/auth/autorizar-gerente", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    state.checkoutGeneralDiscountPct = pct;
+    state.checkoutGeneralDiscountAuth = {
+      auth_token: res.auth_token,
+      manager_nome: res.manager_nome,
+      manager_username: res.manager_username,
+      metodo: res.metodo,
+    };
+    const inp = document.getElementById("ckDiscountPct");
+    if (inp) inp.value = pct;
+    const st = document.getElementById("ckGeneralDiscountStatus");
+    if (st) {
+      st.innerHTML = `<span class="badge badge-green">Aut. ${escapeHtml(res.manager_nome)} (${res.metodo === "CARTAO" ? "cartão" : "senha"} · uso único)</span>`;
+    }
+    const cInp = document.getElementById("ckMgrCard");
+    if (cInp) cInp.value = "";
+    const pInp = document.getElementById("ckMgrPass");
+    if (pInp) pInp.value = "";
+    toggleCkGeneralDiscountAuthBox(false);
+    recalcCheckoutModal();
+    renderBalcaoCart();
+    toast(`Desconto geral de ${pct}% autorizado por ${res.manager_nome} (uso único).`, "ok");
+  } catch (err) {
+    toast(err.message, "error");
+    if (ckAuthMode === "card") {
+      const cInp = document.getElementById("ckMgrCard");
+      if (cInp) { cInp.value = ""; cInp.focus(); }
+    }
+  }
+}
+
 function recalcCheckoutModal() {
   const total = getCheckoutTotal();
-  const pct = Number(document.getElementById("ckDiscountPct")?.value || 0);
   const tEl = document.getElementById("ckTotalLabel");
   if (tEl) tEl.textContent = fmtBRL(total);
-  const mgr = document.getElementById("ckManagerBox");
-  if (mgr) mgr.classList.toggle("hidden", pct <= 10);
   if (state.checkoutPayments.length === 1) {
     state.checkoutPayments[0].valor = total;
   }
@@ -1426,8 +1993,16 @@ async function submitCheckoutSale(e) {
   const custVal = document.getElementById("ckCustomerId").value;
   const customer_id = custVal ? Number(custVal) : null;
   const emitirNfce = Boolean(document.getElementById("ckEmitNfce").checked);
-  const manager_username = document.getElementById("ckMgrUser")?.value.trim() || null;
-  const manager_password = document.getElementById("ckMgrPass")?.value || null;
+
+  const manager_auth_tokens = [];
+  for (const it of state.cart) {
+    if (it.desconto_item > 0 && it.discount_auth_token) {
+      manager_auth_tokens.push(it.discount_auth_token);
+    }
+  }
+  if (desconto_geral_pct > 0 && state.checkoutGeneralDiscountAuth?.auth_token) {
+    manager_auth_tokens.push(state.checkoutGeneralDiscountAuth.auth_token);
+  }
 
   try {
     const sale = await api("/venda", {
@@ -1435,8 +2010,7 @@ async function submitCheckoutSale(e) {
       body: JSON.stringify({
         customer_id,
         desconto_geral_pct,
-        manager_username,
-        manager_password,
+        manager_auth_tokens,
         itens: state.cart.map((it) => ({
           produto_id: it.produto_id,
           descricao_avulsa: it.descricao_avulsa,
@@ -1643,18 +2217,76 @@ async function showDailyReportModal() {
   } catch (err) { toast(err.message, "error"); }
 }
 
-function openCancelSaleModal(saleId) {
+async function openCancelSaleModal(saleId) {
+  let sale = null;
+  try {
+    sale = await api(`/venda/${saleId}`);
+  } catch (err) {
+    toast(err.message, "error");
+    return;
+  }
+  const activeItems = (sale.itens || []).filter((it) => !it.cancelado);
+  const itemsRows = activeItems
+    .map((it) => {
+      const val = Number((it.preco_unitario * it.quantidade - (it.desconto_item || 0)).toFixed(2));
+      return `<tr>
+        <td><strong>${escapeHtml(it.produto_nome || `Produto #${it.produto_id}`)}</strong></td>
+        <td class="tabular">${it.quantidade}</td>
+        <td class="tabular">${fmtBRL(val)}</td>
+        <td class="text-right"><button type="button" class="btn btn-outline btn-sm" onclick="submitCancelSingleSaleItem(${saleId}, ${it.id})">Cancelar item</button></td>
+      </tr>`;
+    })
+    .join("");
+
   openModal(
-    `Cancelar Venda #${saleId}`,
+    `Cancelar Venda #${saleId} (${fmtBRL(sale.total)})`,
     `<form id="cancelSaleForm">
-      <div class="field" style="margin-bottom:10px;"><label>Motivo obrigatório</label><input id="csMotivo" type="text" minlength="3" required /></div>
-      <div class="form-row">
-        <div class="field"><label>Gerente (se operador)</label><input id="csMgrU" type="text" placeholder="opcional" /></div>
-        <div class="field"><label>Senha Gerente</label><input id="csMgrP" type="password" /></div>
+      <div class="alert-box alert-info" style="margin-bottom:10px;">
+        Não precisa de autorização do gerente — informe apenas o motivo obrigatório. O estoque FEFO é estornado automaticamente e tudo fica registrado na Auditoria.
       </div>
-      <button type="submit" class="btn btn-danger btn-block">Confirmar Cancelamento + Estorno FEFO</button>
-    </form>`
+      <div class="field">
+        <label>Motivo obrigatório</label>
+        <input id="csMotivo" type="text" minlength="3" required placeholder="Ex.: Cliente desistiu / produto com defeito" />
+      </div>
+      <div class="reason-chips">
+        ${CANCEL_REASON_PRESETS.map(
+          (r) => `<button type="button" class="reason-chip" onclick="document.getElementById('csMotivo').value='${escapeHtml(r)}';document.getElementById('csMotivo').focus();">${escapeHtml(r)}</button>`
+        ).join("")}
+      </div>
+      ${activeItems.length > 1 ? `
+      <div style="margin:12px 0;">
+        <strong style="font-size:13px;display:block;margin-bottom:6px;">Ou cancelar apenas um item da venda:</strong>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Produto</th><th>Qtd</th><th>Valor</th><th></th></tr></thead>
+            <tbody>${itemsRows}</tbody>
+          </table>
+        </div>
+      </div>` : ""}
+      <button type="submit" class="btn btn-danger btn-block">Cancelar Venda Inteira + Estorno FEFO</button>
+    </form>`,
+    true
   );
+  setTimeout(() => document.getElementById("csMotivo")?.focus(), 40);
+
+  window.submitCancelSingleSaleItem = async (sId, itemId) => {
+    const motivo = document.getElementById("csMotivo")?.value.trim() || "";
+    if (motivo.length < 3) {
+      toast("Informe o motivo do cancelamento (mín. 3 caracteres) antes de cancelar o item.", "error");
+      document.getElementById("csMotivo")?.focus();
+      return;
+    }
+    try {
+      await api(`/venda/${sId}/itens/${itemId}/cancelar`, {
+        method: "POST",
+        body: JSON.stringify({ motivo }),
+      });
+      closeModal();
+      await Promise.all([loadRecentSalesDrawer(), loadCatalogProducts()]);
+      toast(`Item da venda #${sId} cancelado e estornado.`, "ok");
+    } catch (err) { toast(err.message, "error"); }
+  };
+
   document.getElementById("cancelSaleForm").addEventListener("submit", async (e) => {
     e.preventDefault();
     try {
@@ -1662,8 +2294,6 @@ function openCancelSaleModal(saleId) {
         method: "POST",
         body: JSON.stringify({
           motivo: document.getElementById("csMotivo").value.trim(),
-          manager_username: document.getElementById("csMgrU").value.trim() || null,
-          manager_password: document.getElementById("csMgrP").value || null,
         }),
       });
       closeModal();
@@ -1698,7 +2328,7 @@ function renderCmdKResults(q, remote = null) {
 
   const navItems = [
     ...(canAccessBalcao()
-      ? [{ type: "mod", label: "Ir para o Balcão (Frente de Caixa)", sub: "Tecla 1 · Vendas rápidas", action: "enterModule('balcao');closeCmdK();" }]
+      ? [{ type: "mod", label: "Ir para o Caixa (Frente de Caixa)", sub: "Tecla 1 · Vendas rápidas", action: "enterModule('balcao');closeCmdK();" }]
       : []),
     ...Object.entries(TAB_META)
       .filter(([id]) => canAccessTab(id))

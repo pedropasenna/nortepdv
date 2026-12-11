@@ -275,3 +275,156 @@ def test_traceability_25_points_and_pdf_generator(test_env, tmp_path):
     generated = gerar_pdf(output_path=out_pdf)
     assert generated.exists()
     assert generated.read_bytes().startswith(b"%PDF-")
+
+
+def test_operator_cancel_without_manager_and_one_time_discount_card_auth(test_env):
+    client = test_env["client"]
+    admin = login_headers(client, "admin", "admin123")
+    gerente = login_headers(client, "gerente", "gerente123")
+    operador = login_headers(client, "operador", "operador123")
+
+    p1 = client.post(
+        "/produtos",
+        headers=gerente,
+        json={"nome": "Suco Laranja 1L", "custo_atual": 5.0, "preco_venda": 10.0, "estoque_atual": 20},
+    ).json()
+    p2 = client.post(
+        "/produtos",
+        headers=gerente,
+        json={"nome": "Bolo Fuba", "custo_atual": 6.0, "preco_venda": 20.0, "estoque_atual": 20},
+    ).json()
+    client.post("/caixa/abrir", headers=operador, json={"valor_inicial": 50.0})
+
+    # 1. Operador NÃO pode aplicar nenhum desconto (nem 5%) sem autorização do gerente
+    r_no_auth = client.post(
+        "/venda",
+        headers=operador,
+        json={
+            "itens": [{"produto_id": p1["id"], "quantidade": 1, "desconto_item": 0.5}],
+            "pagamentos": [{"forma": "PIX", "valor": 9.5}],
+        },
+    )
+    assert r_no_auth.status_code == 403
+
+    # 2. Admin gera/atualiza cartão do gerente e valida que o cartão novo funciona
+    users = client.get("/auth/usuarios", headers=admin).json()
+    gerente_user = next(u for u in users if u["username"] == "gerente")
+    r_card = client.put(
+        f"/auth/usuarios/{gerente_user['id']}/cartao-gerente",
+        headers=admin,
+        json={"card_code": "MGR-CARTAO-TESTE-99"},
+    )
+    assert r_card.status_code == 200, r_card.text
+    assert r_card.json()["codigo_gerado"] == "MGR-CARTAO-TESTE-99"
+
+    # 3. Operador obtém 1 autorização via cartão (sem trocar a sessão do operador!)
+    r_grant1 = client.post(
+        "/auth/autorizar-gerente",
+        headers=operador,
+        json={"permission": "DESCONTO_ACIMA_LIMITE", "manager_card_code": "MGR-CARTAO-TESTE-99"},
+    )
+    assert r_grant1.status_code == 200, r_grant1.text
+    grant1 = r_grant1.json()
+    assert grant1["metodo"] == "CARTAO"
+    assert grant1["manager_username"] == "gerente"
+    # Sessão conectada continua sendo do operador
+    assert client.get("/auth/me", headers=operador).json()["username"] == "operador"
+
+    # 4. Tentar aplicar 2 descontos com apenas 1 autorização deve falhar (403)
+    r_two_with_one = client.post(
+        "/venda",
+        headers=operador,
+        json={
+            "itens": [
+                {"produto_id": p1["id"], "quantidade": 1, "desconto_item": 1.0},
+                {"produto_id": p2["id"], "quantidade": 1, "desconto_item": 2.0},
+            ],
+            "manager_auth_tokens": [grant1["auth_token"]],
+            "pagamentos": [{"forma": "PIX", "valor": 27.0}],
+        },
+    )
+    assert r_two_with_one.status_code == 403
+
+    # 5. Obtém 2ª autorização via login/senha do gerente e conclui venda com 2 descontos
+    r_grant2 = client.post(
+        "/auth/autorizar-gerente",
+        headers=operador,
+        json={
+            "permission": "DESCONTO_ACIMA_LIMITE",
+            "manager_username": "gerente",
+            "manager_password": "gerente123",
+        },
+    )
+    assert r_grant2.status_code == 200, r_grant2.text
+    grant2 = r_grant2.json()
+    assert grant2["metodo"] == "SENHA"
+
+    r_sale_ok = client.post(
+        "/venda",
+        headers=operador,
+        json={
+            "itens": [
+                {"produto_id": p1["id"], "quantidade": 1, "desconto_item": 1.0},
+                {"produto_id": p2["id"], "quantidade": 1, "desconto_item": 2.0},
+            ],
+            "manager_auth_tokens": [grant1["auth_token"], grant2["auth_token"]],
+            "pagamentos": [{"forma": "PIX", "valor": 27.0}],
+        },
+    )
+    assert r_sale_ok.status_code == 201, r_sale_ok.text
+    sale_id = r_sale_ok.json()["id"]
+    item1_id = r_sale_ok.json()["itens"][0]["id"]
+
+    # 6. Reutilizar qualquer token já usado em novo desconto deve falhar (403 — uso único!)
+    r_reuse = client.post(
+        "/venda",
+        headers=operador,
+        json={
+            "itens": [{"produto_id": p1["id"], "quantidade": 1, "desconto_item": 1.0}],
+            "manager_auth_tokens": [grant1["auth_token"]],
+            "pagamentos": [{"forma": "PIX", "valor": 9.0}],
+        },
+    )
+    assert r_reuse.status_code == 403
+
+    # 7. Operador cancela item da venda e venda inteira SEM gerente (apenas motivo obrigatório)
+    r_cancel_item = client.post(
+        f"/venda/{sale_id}/itens/{item1_id}/cancelar",
+        headers=operador,
+        json={"motivo": "Cliente desistiu do suco"},
+    )
+    assert r_cancel_item.status_code == 200, r_cancel_item.text
+
+    r_cancel_sale = client.post(
+        f"/venda/{sale_id}/cancelar",
+        headers=operador,
+        json={"motivo": "Cliente desistiu da compra"},
+    )
+    assert r_cancel_sale.status_code == 200, r_cancel_sale.text
+
+    # 8. Operador registra cancelamento de item no carrinho antes de finalizar (sem gerente)
+    r_cart_cancel = client.post(
+        "/caixa/auditar-cancelamento-carrinho",
+        headers=operador,
+        json={
+            "tipo": "ITEM",
+            "motivo": "Bipado em duplicidade",
+            "produto_id": p2["id"],
+            "produto_nome": "Bolo Fuba",
+            "quantidade": 1,
+            "valor": 20.0,
+        },
+    )
+    assert r_cart_cancel.status_code == 201
+
+    # 9. Confere registros legíveis na Auditoria (Admin)
+    logs = client.get("/auditoria", headers=admin).json()
+    cart_logs = [l for l in logs if l["acao"] == "CANCELAR_ITEM_CARRINHO"]
+    assert len(cart_logs) == 1
+    assert "Bolo Fuba" in cart_logs[0]["detalhes_legiveis"]
+    assert "Bipado em duplicidade" in cart_logs[0]["detalhes_legiveis"]
+
+    disc_logs = [l for l in logs if l["acao"] == "DESCONTO_ACIMA_LIMITE"]
+    assert len(disc_logs) >= 1
+    assert "cartão do gerente" in disc_logs[0]["detalhes_legiveis"]
+    assert disc_logs[0]["autorizado_por"] == "gerente"

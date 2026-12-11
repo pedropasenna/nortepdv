@@ -201,10 +201,10 @@
         <button type="button" class="hub-card" id="btnOpenBalcao" onclick="enterModule('balcao')">
           <div>
             <div class="hub-key"><span class="kbd">1</span> Atalho de teclado</div>
-            <h2>Balcão</h2>
+            <h2>Caixa</h2>
             <p>Passar as compras com leitor de código de barras, cobrar (inclusive pagamento dividido e troco) e emitir a nota. É a tela limpa do dia inteiro.</p>
           </div>
-          <div class="hub-card-cta">Abrir Balcão →</div>
+          <div class="hub-card-cta">Abrir Caixa →</div>
         </button>
 
         <button type="button" class="hub-card" id="btnOpenGestao" onclick="enterModule('gestao')">
@@ -218,19 +218,19 @@
       </div>
 
       <div class="hub-foot">
-        <p class="muted">O balcão fica livre de distrações para atender rápido. A gestão é a retaguarda completa e não precisa ficar aberta enquanto a loja vende.</p>
+        <p class="muted">O caixa fica livre de distrações para atender rápido. A gestão é a retaguarda completa e não precisa ficar aberta enquanto a loja vende.</p>
         <button type="button" class="btn btn-outline btn-sm" id="btnInstallPwa" onclick="installPwaApp()">⬇ Instalar o NortePDV neste computador (App)</button>
       </div>
     </main>
   </section>
 
-  <!-- ======================== 3. BALCÃO SCANNER-FIRST ======================== -->
+  <!-- ======================== 3. CAIXA SCANNER-FIRST ======================== -->
   <section id="balcaoView" class="balcao-shell hidden">
     <header class="balcao-topbar">
       <div class="balcao-status-pills">
         <div style="display:flex;align-items:center;gap:9px;margin-right:8px;">
           <div class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 19 21 12 17 5 21 12 2"></polygon></svg></div>
-          <strong>Balcão</strong>
+          <strong>Caixa</strong>
         </div>
         <span class="status-pill" id="balcaoCashPill">
           <span class="status-dot closed" id="balcaoCashDot"></span>
@@ -244,7 +244,7 @@
       </div>
 
       <div class="balcao-actions-top">
-        <button type="button" class="btn btn-sm btn-ghost-dark" onclick="openCaixaDrawer()">≡ Caixa</button>
+        <button type="button" class="btn btn-sm btn-ghost-dark" onclick="openCaixaDrawer()">≡ Operações</button>
         <button type="button" class="btn btn-sm btn-ghost-dark" onclick="openDiverseItemModal()">+ Produto diverso</button>
         <button type="button" class="btn btn-sm btn-ghost-dark" onclick="toggleBestsellersPanel()">★ Mais vendidos</button>
         <button type="button" class="btn btn-sm btn-ghost-dark" id="btnBalcaoSwitchModule" onclick="enterModule('hub')">⇄ Trocar módulo</button>
@@ -264,13 +264,13 @@
               id="balcaoScannerInput"
               class="scanner-input"
               type="text"
-              placeholder="Passe o leitor de código de barras ou digite o nome do produto..."
+              placeholder="Passe o leitor (produto, balança ou cartão do gerente) ou digite o nome..."
               autocomplete="off"
             />
             <button type="button" class="btn btn-outline btn-sm" onclick="openPriceLookupModal()">Consultar preço</button>
           </div>
           <div class="scanner-hint">
-            <span>Não precisa clicar antes: bipe EAN, etiqueta de balança (<code>2...</code>) ou digite e pressione <strong>Enter</strong>.</span>
+            <span>Não precisa clicar antes: bipe EAN, etiqueta de balança (<code>2...</code>), cartão do gerente ou digite e pressione <strong>Enter</strong>.</span>
             <span><span class="kbd">F2</span> buscar · <span class="kbd">F4</span> cobrar · <span class="kbd">Esc</span> limpar</span>
           </div>
           <div id="scannerDropdown" class="scanner-dropdown hidden"></div>
@@ -282,7 +282,7 @@
               <div class="card-title">Carrinho <span class="badge badge-blue" id="balcaoCartCountBadge">0 itens</span></div>
               <div class="card-subtitle">Clique numa linha para inspecionar estoque, validade e situação fiscal à direita.</div>
             </div>
-            <button type="button" class="btn btn-outline btn-sm" onclick="clearBalcaoCart()">Limpar carrinho</button>
+            <button type="button" class="btn btn-outline btn-sm" onclick="requestClearBalcaoCart()">Cancelar venda</button>
           </div>
 
           <div class="table-wrap" style="flex:1;">
@@ -292,7 +292,7 @@
                   <th>Produto</th>
                   <th style="width:130px;">Qtd</th>
                   <th style="width:105px;">Unitário</th>
-                  <th style="width:100px;">Desc (R$)</th>
+                  <th style="width:135px;">Desconto</th>
                   <th style="width:105px;" class="text-right">Total</th>
                   <th style="width:44px;"></th>
                 </tr>
@@ -478,7 +478,7 @@
 
       <div class="sidebar-footer">
         <button type="button" class="btn btn-sm btn-ghost-dark btn-block" id="btnSidebarGoBalcao" onclick="enterModule('balcao')">
-          <span>⇄</span> <span class="sidebar-foot-text">Ir para o Balcão</span>
+          <span>⇄</span> <span class="sidebar-foot-text">Ir para o Caixa</span>
         </button>
         <button type="button" class="btn btn-sm btn-ghost-dark btn-block" id="btnSidebarSwitchMod" onclick="enterModule('hub')">
           <span>⌂</span> <span class="sidebar-foot-text">Trocar de módulo</span>
@@ -576,7 +576,7 @@
             <div class="card-header">
               <div>
                 <div class="card-title">Faturamento por dia</div>
-                <div class="card-subtitle" id="painelDaySubtitle">Cada barra representa um dia de balcão concluído.</div>
+                <div class="card-subtitle" id="painelDaySubtitle">Cada barra representa um dia de caixa concluído.</div>
               </div>
             </div>
             <div id="painelDayChart"></div>
@@ -597,7 +597,7 @@
               <div class="card-header">
                 <div>
                   <div class="card-title">Movimento por hora</div>
-                  <div class="card-subtitle">Mostra em quais horários a loja tem mais pico no balcão (06h–22h).</div>
+                  <div class="card-subtitle">Mostra em quais horários a loja tem mais pico no caixa (06h–22h).</div>
                 </div>
               </div>
               <div id="painelHourChart"></div>
@@ -1245,7 +1245,7 @@
               </div>
               <div class="table-wrap">
                 <table>
-                  <thead><tr><th>Usuário</th><th>Nome</th><th>Perfil</th><th>Status</th></tr></thead>
+                  <thead><tr><th>Usuário</th><th>Nome</th><th>Perfil</th><th>Cartão Gerente</th><th>Status</th><th>Ações</th></tr></thead>
                   <tbody id="usersBody"></tbody>
                 </table>
               </div>

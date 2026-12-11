@@ -1226,6 +1226,81 @@ tbody tr:hover { background: var(--surface-hover); }
   gap: 12px;
 }
 
+.mgr-auth-box {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 13px 14px;
+  background: var(--surface-alt);
+  margin: 12px 0;
+}
+.mgr-auth-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.mgr-auth-tab {
+  padding: 9px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 700;
+  cursor: pointer;
+  text-align: center;
+  transition: all 0.15s ease;
+}
+.mgr-auth-tab.active {
+  background: var(--primary-soft);
+  border-color: var(--primary);
+  color: var(--primary-soft-text);
+}
+.mgr-card-scan-zone {
+  padding: 12px;
+  border-radius: 10px;
+  border: 1.5px dashed var(--primary);
+  background: var(--surface);
+}
+.mgr-barcode-card {
+  background: #ffffff;
+  color: #111827;
+  border: 1px solid #d1d5db;
+  border-radius: 12px;
+  padding: 14px 16px;
+  text-align: center;
+  margin: 10px 0;
+}
+.mgr-barcode-card code {
+  display: inline-block;
+  margin-top: 6px;
+  font-size: 15px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  color: #111827;
+}
+.reason-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 8px 0 12px;
+}
+.reason-chip {
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.reason-chip:hover {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+  color: var(--primary-soft-text);
+}
+
 @media (max-width: 1024px) {
   .login-shell { grid-template-columns: 1fr; }
   .login-right { display: none; }

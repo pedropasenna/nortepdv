@@ -9,7 +9,7 @@ from typing import Any
 from fastapi import HTTPException, status
 from sqlalchemy.orm import Session
 
-from app.auth import verify_permission
+from app.auth import consume_manager_auth_tokens, user_has_permission, verify_permission
 from app.config import MAX_OPERATOR_DISCOUNT_PCT
 from app.models.cash import (
     CashMovement,
@@ -305,21 +305,51 @@ def create_sale(db: Session, payload: SaleCreateRequest, user: User) -> dict[str
         round(((bruto_total - total) / bruto_total) * 100.0, 4) if bruto_total > 0 else 0.0
     )
 
-    # 2. Valida desconto acima do limite do operador (Seção 9)
-    discount_exceeded = (
-        payload.desconto_geral_pct > MAX_OPERATOR_DISCOUNT_PCT
-        or max_item_discount_pct > MAX_OPERATOR_DISCOUNT_PCT
-        or effective_total_discount_pct > MAX_OPERATOR_DISCOUNT_PCT + 1e-6
-    )
+    # 2. Valida autorização pontual do gerente para QUALQUER desconto (> 0) quando aplicado por OPERADOR
+    item_discounts_count = sum(1 for item_in in payload.itens if item_in.desconto_item > 0)
+    general_discount_count = 1 if payload.desconto_geral_pct > 0 else 0
+    total_discounts_count = item_discounts_count + general_discount_count
+    has_any_discount = total_discounts_count > 0 or (bruto_total - total) > 0.009
+
     authorized_by: str | None = None
-    if discount_exceeded:
-        authorized_by = verify_permission(
-            db,
-            user,
-            "DESCONTO_ACIMA_LIMITE",
-            payload.manager_username,
-            payload.manager_password,
-        )
+    auth_methods: list[str] = []
+    if has_any_discount and not user_has_permission(user, "DESCONTO_ACIMA_LIMITE"):
+        if payload.manager_auth_tokens:
+            grants = consume_manager_auth_tokens(
+                db,
+                requester=user,
+                permission="DESCONTO_ACIMA_LIMITE",
+                tokens=payload.manager_auth_tokens,
+                required_count=max(1, total_discounts_count),
+            )
+            authorized_by = grants[-1].manager_username
+            auth_methods = sorted({g.metodo for g in grants})
+        elif total_discounts_count <= 1 and (
+            (payload.manager_card_code and payload.manager_card_code.strip())
+            or (payload.manager_username and payload.manager_password)
+        ):
+            authorized_by = verify_permission(
+                db,
+                user,
+                "DESCONTO_ACIMA_LIMITE",
+                payload.manager_username,
+                payload.manager_password,
+                payload.manager_card_code,
+            )
+            auth_methods = ["CARTAO" if (payload.manager_card_code and payload.manager_card_code.strip()) else "SENHA"]
+        elif total_discounts_count > 1:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=(
+                    f"Cada desconto exige uma autorização individual do gerente (uso único). "
+                    f"Esta venda possui {total_discounts_count} descontos."
+                ),
+            )
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Desconto exige autorização do gerente (login e senha ou cartão do gerente).",
+            )
 
     # 3. Valida pagamentos divididos
     total_pago = round(sum(p.valor for p in payload.pagamentos), 2)
@@ -398,7 +428,7 @@ def create_sale(db: Session, payload: SaleCreateRequest, user: User) -> dict[str
             )
         )
 
-    if discount_exceeded:
+    if has_any_discount:
         itens_com_desconto = []
         itens_resumo = []
         for product, qty, preco_unit, desc_item, desc_avulsa, _skip in prepared_items:
@@ -422,14 +452,16 @@ def create_sale(db: Session, payload: SaleCreateRequest, user: User) -> dict[str
             acao="DESCONTO_ACIMA_LIMITE",
             detalhes={
                 "sale_id": sale.id,
-                "subtotal": subtotal,
+                "subtotal": bruto_total,
+                "subtotal_apos_itens": subtotal,
                 "desconto_geral_pct": payload.desconto_geral_pct,
                 "desconto_geral_valor": round(max(subtotal - total, 0.0), 2),
                 "max_desconto_item_pct": round(max_item_discount_pct, 2),
                 "itens_com_desconto": itens_com_desconto,
                 "itens_resumo": itens_resumo[:5],
                 "total": total,
-                "limite_operador_pct": MAX_OPERATOR_DISCOUNT_PCT,
+                "qtd_descontos": total_discounts_count,
+                "metodos_autorizacao": auth_methods,
             },
             user_id=user.id,
             username=user.username,

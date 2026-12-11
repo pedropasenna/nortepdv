@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 
 from app.config import SECRET_KEY, TOKEN_TTL_HOURS
 from app.database import get_db
-from app.models.user import User, UserRole
+from app.models.user import ManagerAuthGrant, User, UserRole
 
 # Permissões por perfil (somente ADMIN tem acesso a tudo)
 ROLE_PERMISSIONS: dict[str, set[str]] = {
@@ -25,6 +25,8 @@ ROLE_PERMISSIONS: dict[str, set[str]] = {
         "OPERAR_CAIXA",
         "CONSULTAR_PRODUTO",
         "SUPRIMENTO",
+        "CANCELAR_VENDA",
+        "CANCELAR_ITEM",
     },
     UserRole.GERENTE.value: {
         "ACESSAR_GESTAO",
@@ -91,6 +93,30 @@ DEFAULT_USERS: list[tuple[str, str, str, str]] = [
     ("operador", "Operador de Caixa", "operador123", UserRole.OPERADOR.value),
 ]
 
+# Cartões padrão iniciais para testes locais (Admin pode trocar/revogar em A Loja -> Usuários)
+DEFAULT_MANAGER_CARDS: dict[str, str] = {
+    "admin": "MGR-ADMIN-001",
+    "gerente": "MGR-GERENTE-001",
+}
+
+
+def hash_manager_card(card_code: str) -> str:
+    """Gera hash determinístico HMAC-SHA256 do código do cartão/crachá do gerente."""
+    normalized = card_code.strip()
+    return hmac.new(
+        SECRET_KEY.encode("utf-8"),
+        f"manager_card:{normalized}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def mask_card_hint(card_code: str) -> str:
+    """Retorna dica mascarada do código do cartão (ex.: ••••-001)."""
+    clean = card_code.strip()
+    if len(clean) <= 4:
+        return "••••"
+    return f"••••{clean[-4:]}"
+
 
 def hash_password(password: str, salt: str | None = None) -> str:
     """Gera hash PBKDF2-SHA256 com salt aleatório."""
@@ -147,10 +173,11 @@ def decode_access_token(token: str) -> dict[str, Any]:
 
 
 def seed_default_users(db: Session) -> None:
-    """Garante existência dos usuários padrão (admin, gerente, operador)."""
-    created = False
+    """Garante existência dos usuários padrão (admin, gerente, contador, operador) e cartões iniciais."""
+    changed = False
     for username, nome, password, role in DEFAULT_USERS:
         existing = db.query(User).filter(User.username == username).first()
+        default_card = DEFAULT_MANAGER_CARDS.get(username)
         if existing is None:
             db.add(
                 User(
@@ -159,10 +186,16 @@ def seed_default_users(db: Session) -> None:
                     password_hash=hash_password(password),
                     role=role,
                     ativo=True,
+                    manager_card_hash=hash_manager_card(default_card) if default_card else None,
+                    manager_card_hint=mask_card_hint(default_card) if default_card else None,
                 )
             )
-            created = True
-    if created:
+            changed = True
+        elif default_card and not existing.manager_card_hash:
+            existing.manager_card_hash = hash_manager_card(default_card)
+            existing.manager_card_hint = mask_card_hint(default_card)
+            changed = True
+    if changed:
         db.commit()
 
 
@@ -172,6 +205,136 @@ def authenticate_user(db: Session, username: str, password: str) -> User | None:
     if user is None or not verify_password(password, user.password_hash):
         return None
     return user
+
+
+def authenticate_manager_by_card(db: Session, card_code: str) -> User | None:
+    """Autentica um gerente/admin ativo pelo código escaneado do seu cartão de autorização."""
+    clean = (card_code or "").strip()
+    if len(clean) < 4:
+        return None
+    card_hash = hash_manager_card(clean)
+    user = (
+        db.query(User)
+        .filter(
+            User.manager_card_hash == card_hash,
+            User.ativo.is_(True),
+            User.role.in_([UserRole.GERENTE.value, UserRole.ADMIN.value]),
+        )
+        .first()
+    )
+    return user
+
+
+def create_manager_auth_grant(
+    db: Session,
+    *,
+    requester: User,
+    permission: str = "DESCONTO_ACIMA_LIMITE",
+    manager_username: str | None = None,
+    manager_password: str | None = None,
+    manager_card_code: str | None = None,
+    ttl_minutes: int = 15,
+) -> tuple[ManagerAuthGrant, User]:
+    """Cria um token de autorização pontual de USO ÚNICO sem alterar a sessão do operador."""
+    manager: User | None = None
+    metodo = "SENHA"
+
+    if manager_card_code and manager_card_code.strip():
+        manager = authenticate_manager_by_card(db, manager_card_code)
+        metodo = "CARTAO"
+        if manager is None or not user_has_permission(manager, permission):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Cartão de gerente inválido, inativo ou sem permissão para autorizar.",
+            )
+    elif manager_username and manager_password:
+        manager = authenticate_user(db, manager_username.strip(), manager_password)
+        metodo = "SENHA"
+        if manager is None or not user_has_permission(manager, permission):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Credenciais de gerente inválidas ou sem permissão '{permission}'.",
+            )
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Informe o cartão do gerente ou login e senha do gerente para autorizar.",
+        )
+
+    now = datetime.now()
+    grant = ManagerAuthGrant(
+        token=f"mgrant_{secrets.token_urlsafe(24)}",
+        manager_user_id=manager.id,
+        manager_username=manager.username,
+        requested_by_user_id=requester.id,
+        permission=permission,
+        metodo=metodo,
+        usado=False,
+        criado_em=now,
+        expira_em=now + timedelta(minutes=ttl_minutes),
+    )
+    db.add(grant)
+    db.flush()
+    return grant, manager
+
+
+def consume_manager_auth_tokens(
+    db: Session,
+    *,
+    requester: User,
+    permission: str,
+    tokens: list[str],
+    required_count: int = 1,
+) -> list[ManagerAuthGrant]:
+    """Valida e consome (uso único) tokens de autorização pontual de gerente."""
+    unique_tokens = []
+    seen = set()
+    for t in tokens or []:
+        clean = (t or "").strip()
+        if clean and clean not in seen:
+            seen.add(clean)
+            unique_tokens.append(clean)
+
+    if len(unique_tokens) < required_count:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                f"Cada desconto exige autorização individual do gerente "
+                f"(necessárias {required_count} autorização(ões), recebida(s) {len(unique_tokens)})."
+            ),
+        )
+
+    now = datetime.now()
+    grants: list[ManagerAuthGrant] = []
+    for tok in unique_tokens:
+        grant = db.query(ManagerAuthGrant).filter(ManagerAuthGrant.token == tok).first()
+        if grant is None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Autorização do gerente inválida ou inexistente.",
+            )
+        if grant.usado:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Esta autorização do gerente já foi utilizada. Solicite uma nova autorização para outro desconto.",
+            )
+        if grant.expira_em < now:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Autorização do gerente expirada. Solicite uma nova autorização.",
+            )
+        if grant.requested_by_user_id != requester.id or grant.permission != permission:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Autorização do gerente não pertence a esta operação/operador.",
+            )
+        grants.append(grant)
+
+    for grant in grants:
+        grant.usado = True
+        grant.usado_em = now
+
+    return grants
 
 
 def user_has_permission(user: User, permission: str) -> bool:
@@ -185,13 +348,23 @@ def verify_permission(
     permission: str,
     manager_username: str | None = None,
     manager_password: str | None = None,
+    manager_card_code: str | None = None,
 ) -> str | None:
-    """Valida permissão do usuário ou elevação pontual por credenciais de gerente/admin.
+    """Valida permissão do usuário ou elevação pontual por credenciais ou cartão de gerente/admin.
 
     Retorna o username do gerente autorizador quando houve elevação, ou None se o próprio usuário já tem permissão.
     """
     if user_has_permission(user, permission):
         return None
+
+    if manager_card_code and manager_card_code.strip():
+        manager = authenticate_manager_by_card(db, manager_card_code)
+        if manager is not None and user_has_permission(manager, permission):
+            return manager.username
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Cartão de gerente inválido ou sem permissão '{permission}'.",
+        )
 
     if manager_username and manager_password:
         manager = authenticate_user(db, manager_username, manager_password)
@@ -204,7 +377,7 @@ def verify_permission(
 
     raise HTTPException(
         status_code=status.HTTP_403_FORBIDDEN,
-        detail=f"Permissão '{permission}' negada para perfil '{user.role}'. Informe credenciais de gerente para autorizar.",
+        detail=f"Permissão '{permission}' negada para perfil '{user.role}'. Informe credenciais ou cartão do gerente para autorizar.",
     )
 
 
@@ -238,19 +411,25 @@ def get_optional_user(
     return db.query(User).filter(User.id == payload.get("sub"), User.ativo.is_(True)).first()
 
 
-def _extract_manager_credentials(kwargs: dict[str, Any]) -> tuple[str | None, str | None]:
+def _extract_manager_credentials(kwargs: dict[str, Any]) -> tuple[str | None, str | None, str | None]:
     m_user = kwargs.get("manager_username")
     m_pass = kwargs.get("manager_password")
-    if m_user and m_pass:
-        return m_user, m_pass
+    m_card = kwargs.get("manager_card_code")
+    if (m_user and m_pass) or m_card:
+        return m_user, m_pass, m_card
 
     for val in kwargs.values():
+        if hasattr(val, "manager_card_code") and getattr(val, "manager_card_code"):
+            return None, None, getattr(val, "manager_card_code")
         if hasattr(val, "manager_username") and hasattr(val, "manager_password"):
             if val.manager_username and val.manager_password:
-                return val.manager_username, val.manager_password
-        elif isinstance(val, dict) and val.get("manager_username") and val.get("manager_password"):
-            return str(val["manager_username"]), str(val["manager_password"])
-    return None, None
+                return val.manager_username, val.manager_password, None
+        elif isinstance(val, dict):
+            if val.get("manager_card_code"):
+                return None, None, str(val["manager_card_code"])
+            if val.get("manager_username") and val.get("manager_password"):
+                return str(val["manager_username"]), str(val["manager_password"]), None
+    return None, None, None
 
 
 def require_any_permission(*permissions: str) -> Callable:
@@ -300,8 +479,8 @@ def require_permission(permission: str) -> Callable:
                 current_user: User | None = kwargs.get("current_user")
                 if db is None or current_user is None:
                     raise HTTPException(status_code=500, detail="Dependências de autenticação ausentes na rota.")
-                m_user, m_pass = _extract_manager_credentials(kwargs)
-                authorized_by = verify_permission(db, current_user, permission, m_user, m_pass)
+                m_user, m_pass, m_card = _extract_manager_credentials(kwargs)
+                authorized_by = verify_permission(db, current_user, permission, m_user, m_pass, m_card)
                 setattr(current_user, "_authorized_by", authorized_by)
                 return await func(*args, **kwargs)
 
@@ -313,8 +492,8 @@ def require_permission(permission: str) -> Callable:
             current_user: User | None = kwargs.get("current_user")
             if db is None or current_user is None:
                 raise HTTPException(status_code=500, detail="Dependências de autenticação ausentes na rota.")
-            m_user, m_pass = _extract_manager_credentials(kwargs)
-            authorized_by = verify_permission(db, current_user, permission, m_user, m_pass)
+            m_user, m_pass, m_card = _extract_manager_credentials(kwargs)
+            authorized_by = verify_permission(db, current_user, permission, m_user, m_pass, m_card)
             setattr(current_user, "_authorized_by", authorized_by)
             return func(*args, **kwargs)
 

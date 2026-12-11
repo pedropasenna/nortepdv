@@ -60,6 +60,8 @@ def ensure_schema_migrations(target_engine=None) -> None:
         ("fiscal_groups", "reducao_base_icms_pct", "REAL NOT NULL DEFAULT 0.0"),
         ("fiscal_groups", "regime_alvo", "VARCHAR(30) NOT NULL DEFAULT 'SIMPLES'"),
         ("fiscal_groups", "ibs_cbs_beneficio", "VARCHAR(40) NOT NULL DEFAULT 'PADRAO'"),
+        ("users", "manager_card_hash", "VARCHAR(128)"),
+        ("users", "manager_card_hint", "VARCHAR(32)"),
     ]
     with eng.begin() as conn:
         for table, column, col_def in migrations:

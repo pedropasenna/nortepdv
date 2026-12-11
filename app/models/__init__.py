@@ -26,11 +26,12 @@ from app.models.product import (
 )
 from app.models.payroll import AccountingPeriodClose, Employee, EmployeeType
 from app.models.settings import FiscalGroup, StoreSettings
-from app.models.user import User, UserRole
+from app.models.user import ManagerAuthGrant, User, UserRole
 
 __all__ = [
     "User",
     "UserRole",
+    "ManagerAuthGrant",
     "AuditLog",
     "Product",
     "ProductType",

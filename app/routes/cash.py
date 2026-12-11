@@ -15,6 +15,7 @@ from app.models.product import Product
 from app.models.user import User
 from app.schemas.cash import (
     CancelReasonRequest,
+    CartCancelAuditRequest,
     CashMovementOut,
     CashMovementRequest,
     CashSessionOut,
@@ -25,6 +26,7 @@ from app.schemas.cash import (
     SaleOut,
 )
 from app.schemas.product import PriceLookupOut
+from app.services.audit_service import log_audit
 from app.services.cash_service import (
     cancel_sale,
     cancel_sale_item,
@@ -362,7 +364,7 @@ def ler_etiqueta_balanca(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """Interpreta etiqueta de balança (peso em g ou preço em centavos) para lançamento imediato no Balcão."""
+    """Interpreta etiqueta de balança (peso em g ou preço em centavos) para lançamento imediato no Caixa."""
     parsed = parse_scale_barcode(db, codigo)
     if parsed is None:
         raise HTTPException(
@@ -370,3 +372,52 @@ def ler_etiqueta_balanca(
             detail="Etiqueta de balança não reconhecida ou código PLU não vinculado a um produto por peso.",
         )
     return parsed
+
+
+@router.post("/caixa/auditar-cancelamento-carrinho", status_code=status.HTTP_201_CREATED)
+@require_permission("OPERAR_CAIXA")
+def post_auditar_cancelamento_carrinho(
+    payload: CartCancelAuditRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Registra na trilha de auditoria o cancelamento de item ou carrinho no Caixa (sem exigir gerente)."""
+    if payload.tipo == "CARRINHO":
+        itens_list = [
+            {
+                "produto_id": it.produto_id,
+                "produto_nome": it.produto_nome,
+                "quantidade": it.quantidade,
+                "valor": round(it.valor, 2),
+            }
+            for it in payload.itens
+        ]
+        total_val = round(sum(it["valor"] for it in itens_list), 2) if itens_list else round(payload.valor or 0.0, 2)
+        log_audit(
+            db,
+            acao="CANCELAR_CARRINHO",
+            detalhes={
+                "motivo": payload.motivo.strip(),
+                "total": total_val,
+                "qtd_itens": len(itens_list),
+                "itens": itens_list[:6],
+            },
+            user_id=current_user.id,
+            username=current_user.username,
+        )
+    else:
+        log_audit(
+            db,
+            acao="CANCELAR_ITEM_CARRINHO",
+            detalhes={
+                "produto_id": payload.produto_id,
+                "produto_nome": payload.produto_nome or "Item do carrinho",
+                "quantidade": payload.quantidade or 1.0,
+                "valor_item": round(payload.valor or 0.0, 2),
+                "motivo": payload.motivo.strip(),
+            },
+            user_id=current_user.id,
+            username=current_user.username,
+        )
+    db.commit()
+    return {"ok": True}
