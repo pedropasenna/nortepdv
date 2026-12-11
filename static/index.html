@@ -1273,13 +1273,13 @@
                 <div class="card-subtitle">Histórico seguro de cancelamentos, descontos acima do limite, sangrias, ajustes de estoque, descartes e backups.</div>
               </div>
               <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-                <input id="auditFilterInput" type="text" placeholder="Filtrar ação, usuário ou detalhe..." oninput="renderAuditoriaTable()" style="min-width:230px;" />
+                <input id="auditFilterInput" type="text" placeholder="Pesquisar por nome, usuário, ação ou detalhe..." oninput="renderAuditoriaTable()" style="min-width:280px;" />
                 <button type="button" class="btn btn-outline btn-sm" onclick="loadAuditoria()">Atualizar</button>
               </div>
             </div>
             <div class="table-wrap">
               <table>
-                <thead><tr><th>Data</th><th>Ação</th><th>Usuário</th><th>Autorizado por</th><th>Detalhes</th></tr></thead>
+                <thead><tr><th>Data e hora</th><th>Ação</th><th>Nome / Usuário</th><th>Autorizado por</th><th>Detalhes</th></tr></thead>
                 <tbody id="auditBody"></tbody>
               </table>
             </div>

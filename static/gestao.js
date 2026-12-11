@@ -1689,15 +1689,55 @@ async function loadAuditoria() {
   } catch (err) { toast(err.message, "error"); }
 }
 
+function auditActionBadgeClass(acao) {
+  const code = String(acao || "").toUpperCase();
+  if (code.includes("CANCELAR") || code.includes("DESCARTE") || code.includes("INUTILIZAR")) return "badge-red";
+  if (code.includes("DESCONTO") || code === "SANGRIA" || code.includes("AJUSTE") || code.includes("PROMOCAO")) return "badge-amber";
+  if (code === "LOGIN" || code.includes("BACKUP") || code.includes("ABERTURA") || code.includes("FECHAMENTO") || code === "SUPRIMENTO") return "badge-green";
+  return "badge-blue";
+}
+
+function formatAuditPersonCell(nome, username) {
+  if (!nome && !username) return `<span class="muted">—</span>`;
+  if (nome && username) {
+    return `<div style="font-weight:600;line-height:1.25;">${escapeHtml(nome)}</div><div class="muted" style="font-size:11.5px;">@${escapeHtml(username)}</div>`;
+  }
+  return `<strong>${escapeHtml(nome || username)}</strong>`;
+}
+
 function renderAuditoriaTable() {
   const q = (document.getElementById("auditFilterInput")?.value || "").trim().toLowerCase();
   const logs = (state.auditLogs || []).filter((a) => {
     if (!q) return true;
-    const hay = `${a.acao || ""} ${a.username || ""} ${a.autorizado_por || ""} ${a.detalhes || ""}`.toLowerCase();
+    const hay = [
+      fmtDate(a.data),
+      a.acao,
+      a.acao_legivel,
+      a.usuario_nome,
+      a.username,
+      a.autorizado_por_nome,
+      a.autorizado_por,
+      a.detalhes_legiveis,
+      a.detalhes,
+    ]
+      .filter(Boolean)
+      .join(" ")
+      .toLowerCase();
     return hay.includes(q);
   });
   document.getElementById("auditBody").innerHTML = logs.length
-    ? logs.slice(0, 100).map((a) => `<tr><td>${fmtDate(a.data)}</td><td><span class="badge badge-blue">${escapeHtml(a.acao)}</span></td><td>${escapeHtml(a.username || "-")}</td><td>${escapeHtml(a.autorizado_por || "-")}</td><td class="muted" style="font-size:11.5px;max-width:360px;word-break:break-word;">${escapeHtml(a.detalhes)}</td></tr>`).join("")
+    ? logs
+        .slice(0, 150)
+        .map(
+          (a) => `<tr>
+            <td class="tabular" style="white-space:nowrap;">${fmtDate(a.data)}</td>
+            <td><span class="badge ${auditActionBadgeClass(a.acao)}">${escapeHtml(a.acao_legivel || a.acao)}</span></td>
+            <td>${formatAuditPersonCell(a.usuario_nome, a.username)}</td>
+            <td>${formatAuditPersonCell(a.autorizado_por_nome, a.autorizado_por)}</td>
+            <td style="font-size:12.5px;max-width:460px;line-height:1.4;">${escapeHtml(a.detalhes_legiveis || a.detalhes)}</td>
+          </tr>`
+        )
+        .join("")
     : `<tr><td colspan="5" class="muted">Nenhum registro de auditoria encontrado.</td></tr>`;
 }
 

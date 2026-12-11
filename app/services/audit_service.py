@@ -12,6 +12,445 @@ from sqlalchemy.orm import Session
 
 from app.config import BACKUPS_DIR, DB_PATH, ensure_directories
 from app.models.audit import AuditLog
+from app.models.product import Product
+from app.models.user import User
+
+ACTION_LABELS: dict[str, str] = {
+    "LOGIN": "Acesso ao sistema",
+    "CRIAR_USUARIO": "Novo usuário",
+    "CRIAR_CLIENTE": "Novo cliente",
+    "CADASTRAR_FUNCIONARIO": "Funcionário cadastrado",
+    "ATUALIZAR_FUNCIONARIO": "Funcionário atualizado",
+    "ABERTURA_CAIXA": "Abertura de caixa",
+    "FECHAMENTO_CAIXA": "Fechamento de caixa",
+    "SANGRIA": "Sangria de caixa",
+    "SUPRIMENTO": "Suprimento de caixa",
+    "CANCELAR_VENDA": "Venda cancelada",
+    "CANCELAR_ITEM": "Item cancelado",
+    "DESCONTO_ACIMA_LIMITE": "Desconto especial",
+    "AJUSTE_ESTOQUE": "Ajuste de estoque",
+    "DESCARTE_LOTE": "Descarte de lote",
+    "APLICAR_PROMOCAO_LOTE": "Promoção de validade",
+    "IMPORTAR_NFE": "Importação de NF-e",
+    "IMPORTAR_PLANILHA_ESTOQUE": "Importação de planilha",
+    "EMITIR_DOCUMENTO_FISCAL": "Nota fiscal emitida",
+    "CANCELAR_DOCUMENTO_FISCAL": "Nota fiscal cancelada",
+    "INUTILIZAR_NUMERACAO_FISCAL": "Numeração inutilizada",
+    "ATUALIZAR_CONFIG_LOJA": "Configurações alteradas",
+    "CRIAR_GRUPO_FISCAL": "Grupo fiscal criado",
+    "APLICAR_GRUPO_FISCAL_MASSA": "Grupo fiscal aplicado",
+    "FECHAR_MES_CONTABIL": "Mês contábil fechado",
+    "REABRIR_MES_CONTABIL": "Mês contábil reaberto",
+    "BACKUP_SQLITE": "Backup do sistema",
+}
+
+ROLE_LABELS: dict[str, str] = {
+    "ADMIN": "Administrador",
+    "GERENTE": "Gerente",
+    "CONTADOR": "Contador",
+    "OPERADOR": "Operador de caixa",
+}
+
+CONFIG_FIELD_LABELS: dict[str, str] = {
+    "nome_fantasia": "nome fantasia",
+    "razao_social": "razão social",
+    "cnpj": "CNPJ",
+    "inscricao_estadual": "inscrição estadual",
+    "uf": "UF",
+    "municipio": "município",
+    "endereco": "endereço",
+    "telefone": "telefone",
+    "regime_tributario": "regime tributário",
+    "anexo_simples": "anexo do Simples",
+    "rbt12_inicial": "faturamento 12m inicial",
+    "margem_padrao_pct": "margem padrão",
+    "dias_aviso_validade": "dias de aviso de validade",
+    "fator_piso_promocao": "piso de promoção",
+    "emitir_nfce_auto": "emissão automática de NFC-e",
+    "imprimir_cupom_auto": "impressão automática",
+    "focus_ambiente": "ambiente fiscal",
+    "csc_id": "ID do CSC",
+    "csc_token": "token CSC",
+    "serie_nfce": "série NFC-e",
+    "proximo_numero_nfce": "próximo nº NFC-e",
+    "certificado_vencimento": "validade do certificado",
+}
+
+
+def _fmt_brl(val: Any) -> str:
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return "R$ 0,00"
+    neg = num < 0
+    s = f"{abs(num):,.2f}".replace(",", "_").replace(".", ",").replace("_", ".")
+    return f"-R$ {s}" if neg else f"R$ {s}"
+
+
+def _fmt_qty(val: Any) -> str:
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return str(val)
+    if abs(num - round(num)) < 1e-6:
+        return str(int(round(num)))
+    return f"{num:.3f}".rstrip("0").rstrip(".").replace(".", ",")
+
+
+def _fmt_pct(val: Any) -> str:
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return f"{val}%"
+    if abs(num - round(num)) < 1e-6:
+        return f"{int(round(num))}%"
+    return f"{num:.2f}".rstrip("0").rstrip(".").replace(".", ",") + "%"
+
+
+def _role_label(role: Any) -> str:
+    code = str(role or "").upper()
+    return ROLE_LABELS.get(code, code or "usuário")
+
+
+def _fmt_size_bytes(size: Any) -> str:
+    try:
+        b = int(size)
+    except (TypeError, ValueError):
+        return ""
+    if b >= 1024 * 1024:
+        return f"{b / (1024 * 1024):.1f} MB".replace(".", ",")
+    if b >= 1024:
+        return f"{max(1, round(b / 1024))} KB"
+    return f"{b} bytes"
+
+
+def format_audit_action(acao: str) -> str:
+    code = (acao or "").strip().upper()
+    if code in ACTION_LABELS:
+        return ACTION_LABELS[code]
+    return code.replace("_", " ").capitalize() if code else "Ação"
+
+
+def format_audit_details(
+    acao: str,
+    raw_detalhes: str | dict[str, Any] | None,
+    *,
+    users_by_username: dict[str, str] | None = None,
+    products_by_id: dict[int, str] | None = None,
+) -> str:
+    """Converte o JSON técnico de auditoria em uma frase natural em português."""
+    users_map = users_by_username or {}
+    products_map = products_by_id or {}
+
+    data: dict[str, Any] | None = None
+    if isinstance(raw_detalhes, dict):
+        data = raw_detalhes
+    elif isinstance(raw_detalhes, str):
+        txt = raw_detalhes.strip()
+        if not txt:
+            return "Sem detalhes adicionais."
+        if txt.startswith("{") and txt.endswith("}"):
+            try:
+                parsed = json.loads(txt)
+                if isinstance(parsed, dict):
+                    data = parsed
+            except (ValueError, TypeError):
+                data = None
+        if data is None:
+            return txt
+    else:
+        return "Sem detalhes adicionais."
+
+    code = (acao or "").strip().upper()
+
+    if code == "LOGIN":
+        uname = data.get("username") or ""
+        full_name = users_map.get(uname)
+        perfil = _role_label(data.get("role"))
+        if full_name:
+            return f"{full_name} entrou no sistema ({perfil})."
+        return f"Entrou no sistema como {uname or 'usuário'} ({perfil})."
+
+    if code == "CRIAR_USUARIO":
+        novo = data.get("novo_usuario") or data.get("username") or ""
+        nome_novo = users_map.get(novo)
+        perfil = _role_label(data.get("role"))
+        ident = f"{nome_novo} (@{novo})" if nome_novo else f"@{novo}"
+        return f"Criou o usuário {ident} com perfil {perfil}."
+
+    if code == "CRIAR_CLIENTE":
+        nome = data.get("nome") or "sem nome"
+        cid = data.get("customer_id")
+        return f"Cadastrou o cliente {nome}" + (f" (#{cid})." if cid else ".")
+
+    if code == "CADASTRAR_FUNCIONARIO":
+        nome = data.get("nome") or "funcionário"
+        tipo = data.get("tipo") or ""
+        sal = data.get("salario_bruto")
+        extra = " · ".join(p for p in [tipo, _fmt_brl(sal) if sal is not None else ""] if p)
+        return f"Cadastrou {nome}" + (f" ({extra})." if extra else ".")
+
+    if code == "ATUALIZAR_FUNCIONARIO":
+        nome = data.get("nome") or f"#{data.get('employee_id', '')}"
+        ativo = data.get("ativo")
+        status_txt = " (ativado)" if ativo is True else " (desativado)" if ativo is False else ""
+        return f"Atualizou o cadastro de {nome}{status_txt}."
+
+    if code == "ABERTURA_CAIXA":
+        sid = data.get("sessao_id")
+        val = _fmt_brl(data.get("valor_inicial", 0))
+        return f"Abriu o caixa #{sid} com troco inicial de {val}."
+
+    if code == "FECHAMENTO_CAIXA":
+        sid = data.get("sessao_id")
+        contado = _fmt_brl(data.get("valor_contado", 0))
+        esperado = _fmt_brl(data.get("valor_esperado", 0))
+        dif = float(data.get("diferenca", 0) or 0)
+        if abs(dif) < 0.01:
+            dif_txt = "caixa batido"
+        elif dif < 0:
+            dif_txt = f"falta de {_fmt_brl(abs(dif))}"
+        else:
+            dif_txt = f"sobra de {_fmt_brl(dif)}"
+        qtd_v = data.get("quantidade_vendas")
+        tot_v = data.get("total_vendas")
+        resumo_v = f" · {qtd_v} venda(s) ({_fmt_brl(tot_v)})" if qtd_v is not None else ""
+        return f"Fechou o caixa #{sid} — Contado: {contado}, esperado: {esperado} ({dif_txt}){resumo_v}."
+
+    if code == "SANGRIA":
+        val = _fmt_brl(data.get("valor", 0))
+        sid = data.get("sessao_id")
+        motivo = data.get("motivo") or ""
+        base = f"Retirada (sangria) de {val} no caixa #{sid}" if sid else f"Retirada (sangria) de {val}"
+        return f"{base} — Motivo: {motivo}." if motivo else f"{base}."
+
+    if code == "SUPRIMENTO":
+        val = _fmt_brl(data.get("valor", 0))
+        sid = data.get("sessao_id")
+        motivo = data.get("motivo") or ""
+        base = f"Reforço (suprimento) de {val} no caixa #{sid}" if sid else f"Reforço (suprimento) de {val}"
+        return f"{base} — Motivo: {motivo}." if motivo else f"{base}."
+
+    if code == "CANCELAR_ITEM":
+        pid = data.get("produto_id")
+        nome_prod = data.get("produto_nome") or (products_map.get(int(pid)) if pid is not None else None) or f"Produto #{pid}"
+        qty = data.get("quantidade")
+        valor = data.get("valor_item")
+        sale_id = data.get("sale_id")
+        motivo = data.get("motivo") or ""
+        detalhes_item = []
+        if qty is not None and abs(float(qty) - 1.0) > 1e-6:
+            detalhes_item.append(f"{_fmt_qty(qty)}x")
+        if valor is not None:
+            detalhes_item.append(_fmt_brl(valor))
+        parenteses = f" ({' · '.join(detalhes_item)})" if detalhes_item else ""
+        venda_txt = f" na venda #{sale_id}" if sale_id else ""
+        motivo_txt = f" — Motivo: {motivo}" if motivo else ""
+        return f"Item {nome_prod}{parenteses} cancelado{venda_txt}{motivo_txt}."
+
+    if code == "CANCELAR_VENDA":
+        sale_id = data.get("sale_id")
+        total = _fmt_brl(data.get("total", 0))
+        motivo = data.get("motivo") or ""
+        itens = data.get("itens") or []
+        itens_txt = ""
+        if isinstance(itens, list) and itens:
+            partes = []
+            for it in itens[:4]:
+                nm = it.get("produto_nome") or "Item"
+                q = it.get("quantidade")
+                v = it.get("valor")
+                q_part = f"{_fmt_qty(q)}x " if q is not None and abs(float(q) - 1.0) > 1e-6 else ""
+                v_part = f" ({_fmt_brl(v)})" if v is not None else ""
+                partes.append(f"{q_part}{nm}{v_part}")
+            if len(itens) > 4:
+                partes.append(f"+{len(itens) - 4} item(ns)")
+            itens_txt = f" — Itens: {', '.join(partes)}"
+        motivo_txt = f" — Motivo: {motivo}" if motivo else ""
+        return f"Venda #{sale_id} ({total}) cancelada{itens_txt}{motivo_txt}."
+
+    if code == "DESCONTO_ACIMA_LIMITE":
+        sale_id = data.get("sale_id")
+        subtotal = float(data.get("subtotal", 0) or 0)
+        total = float(data.get("total", 0) or 0)
+        desc_geral_pct = float(data.get("desconto_geral_pct", 0) or 0)
+        desc_geral_val = float(data.get("desconto_geral_valor", max(subtotal - total, 0)) or 0)
+        itens_desc = data.get("itens_com_desconto") or []
+        itens_resumo = data.get("itens_resumo") or []
+        partes: list[str] = []
+
+        if isinstance(itens_desc, list) and itens_desc:
+            for it in itens_desc[:3]:
+                nm = it.get("produto_nome") or "produto"
+                dpct = it.get("desconto_pct")
+                dval = it.get("desconto_valor")
+                if dpct and dval:
+                    partes.append(f"Desconto de {_fmt_pct(dpct)} ({_fmt_brl(dval)}) em {nm}")
+                elif dval:
+                    partes.append(f"Desconto de {_fmt_brl(dval)} em {nm}")
+            if len(itens_desc) > 3:
+                partes.append(f"+{len(itens_desc) - 3} item(ns) com desconto")
+
+        if desc_geral_pct > 0:
+            alvos = ""
+            if isinstance(itens_resumo, list) and itens_resumo and not partes:
+                if len(itens_resumo) == 1:
+                    alvos = f" em {itens_resumo[0]}"
+                else:
+                    alvos = f" em {', '.join(itens_resumo[:3])}" + (f" (+{len(itens_resumo) - 3})" if len(itens_resumo) > 3 else "")
+            partes.append(f"Desconto de {_fmt_pct(desc_geral_pct)} ({_fmt_brl(desc_geral_val)}){alvos}")
+
+        if not partes:
+            max_item_pct = float(data.get("max_desconto_item_pct", 0) or 0)
+            partes.append(f"Desconto de {_fmt_pct(max_item_pct or desc_geral_pct)} ({_fmt_brl(max(subtotal - total, 0))})")
+
+        venda_txt = f" na venda #{sale_id}" if sale_id else ""
+        return f"{'; '.join(partes)}{venda_txt} (de {_fmt_brl(subtotal)} para {_fmt_brl(total)})."
+
+    if code == "AJUSTE_ESTOQUE":
+        pid = data.get("produto_id")
+        nome_prod = data.get("produto_nome") or (products_map.get(int(pid)) if pid is not None else None) or f"Produto #{pid}"
+        qtd = float(data.get("quantidade_ajuste", 0) or 0)
+        sinal = "+" if qtd > 0 else ""
+        ant = _fmt_qty(data.get("estoque_anterior", 0))
+        novo = _fmt_qty(data.get("estoque_novo", 0))
+        motivo = data.get("motivo") or ""
+        motivo_txt = f" — Motivo: {motivo}" if motivo else ""
+        return f"Estoque de {nome_prod} ajustado em {sinal}{_fmt_qty(qtd)} (de {ant} para {novo}){motivo_txt}."
+
+    if code == "DESCARTE_LOTE":
+        nome_prod = data.get("produto_nome") or f"Produto #{data.get('produto_id', '')}"
+        lote = data.get("codigo_lote") or f"#{data.get('batch_id', '')}"
+        qtd = _fmt_qty(data.get("quantidade_descartada", 0))
+        perda = _fmt_brl(data.get("valor_perda_custo", 0))
+        motivo = data.get("motivo") or ""
+        motivo_txt = f" — Motivo: {motivo}" if motivo else ""
+        return f"Descartadas {qtd} un. de {nome_prod} (lote {lote}, perda de {perda}){motivo_txt}."
+
+    if code == "APLICAR_PROMOCAO_LOTE":
+        nome_prod = data.get("produto_nome") or f"Produto #{data.get('produto_id', '')}"
+        preco = _fmt_brl(data.get("preco_promocional", 0))
+        abaixo = " (abaixo do piso)" if data.get("abaixo_piso") else ""
+        return f"Promoção aplicada em {nome_prod}: novo preço {preco}{abaixo}."
+
+    if code == "IMPORTAR_NFE":
+        num = data.get("numero") or ""
+        forn = data.get("fornecedor") or "fornecedor"
+        val = _fmt_brl(data.get("valor_total", 0))
+        criados = int(data.get("itens_criados", 0) or 0)
+        atualizados = int(data.get("itens_atualizados", 0) or 0)
+        return f"NF-e #{num} de {forn} importada ({val} · {criados} novo(s), {atualizados} atualizado(s))."
+
+    if code == "IMPORTAR_PLANILHA_ESTOQUE":
+        criados = int(data.get("criados", 0) or 0)
+        atualizados = int(data.get("atualizados", 0) or 0)
+        total_it = int(data.get("total_itens", criados + atualizados) or 0)
+        return f"Planilha importada com {total_it} item(ns) ({criados} novo(s), {atualizados} atualizado(s))."
+
+    if code == "EMITIR_DOCUMENTO_FISCAL":
+        modelo = "NFC-e" if str(data.get("modelo")) == "65" else "NF-e" if str(data.get("modelo")) == "55" else str(data.get("modelo") or "Nota")
+        num = data.get("numero") or ""
+        sale_id = data.get("sale_id")
+        modo = data.get("modo") or ""
+        modo_txt = " (simulador)" if str(modo).upper() == "SIMULADOR" else ""
+        return f"{modelo} nº {num} emitida para a venda #{sale_id}{modo_txt}."
+
+    if code == "CANCELAR_DOCUMENTO_FISCAL":
+        ref = data.get("ref") or f"#{data.get('fiscal_id', '')}"
+        just = data.get("justificativa") or ""
+        return f"Nota fiscal {ref} cancelada" + (f" — Justificativa: {just}." if just else ".")
+
+    if code == "INUTILIZAR_NUMERACAO_FISCAL":
+        modelo = "NFC-e" if str(data.get("modelo")) == "65" else "NF-e"
+        serie = data.get("serie")
+        ni = data.get("numero_inicial")
+        nf = data.get("numero_final")
+        faixa = f"nº {ni}" if ni == nf else f"nº {ni} a {nf}"
+        just = data.get("justificativa") or ""
+        return f"Numeração {modelo} {faixa} (série {serie}) inutilizada" + (f" — Justificativa: {just}." if just else ".")
+
+    if code == "ATUALIZAR_CONFIG_LOJA":
+        campos = [CONFIG_FIELD_LABELS.get(k, k.replace("_", " ")) for k in data.keys()]
+        if not campos:
+            return "Configurações da loja salvas."
+        resumo = ", ".join(campos[:5]) + (f" (+{len(campos) - 5})" if len(campos) > 5 else "")
+        return f"Alterou configurações da loja: {resumo}."
+
+    if code == "CRIAR_GRUPO_FISCAL":
+        nome = data.get("nome") or "sem nome"
+        cst = data.get("csosn_cst") or ""
+        mono = " · monofásico" if data.get("monofasico") else ""
+        return f"Criou o grupo fiscal \"{nome}\" (CSOSN/CST {cst}{mono})."
+
+    if code == "APLICAR_GRUPO_FISCAL_MASSA":
+        nome = data.get("grupo_nome") or f"#{data.get('grupo_id', '')}"
+        qtd = data.get("produtos_atualizados", 0)
+        return f"Aplicou o grupo fiscal \"{nome}\" em {qtd} produto(s)."
+
+    if code in ("FECHAR_MES_CONTABIL", "REABRIR_MES_CONTABIL"):
+        mes = int(data.get("mes", 0) or 0)
+        ano = data.get("ano", "")
+        comp = f"{mes:02d}/{ano}" if mes else str(ano)
+        acao_txt = "fechada e travada" if data.get("fechado") else "reaberta"
+        ajuste = data.get("ajuste_dre_valor")
+        ajuste_txt = f" · ajuste DRE de {_fmt_brl(ajuste)}" if ajuste else ""
+        return f"Competência {comp} {acao_txt}{ajuste_txt}."
+
+    if code == "BACKUP_SQLITE":
+        arq = data.get("arquivo") or "backup.db"
+        tam = _fmt_size_bytes(data.get("tamanho_bytes"))
+        return f"Backup criado: {arq}" + (f" ({tam})." if tam else ".")
+
+    # Fallback legível para qualquer outro evento estruturado (nunca exibir JSON bruto)
+    pares = []
+    for k, v in data.items():
+        if v is None or v == "":
+            continue
+        label = k.replace("_", " ").capitalize()
+        pares.append(f"{label}: {v}")
+    return " · ".join(pares) if pares else "Ação registrada."
+
+
+def serialize_audit_logs(db: Session, logs: list[AuditLog]) -> list[dict[str, Any]]:
+    """Enriquece os registros de auditoria com nome completo dos usuários e texto legível."""
+    if not logs:
+        return []
+
+    users = db.query(User.id, User.username, User.nome).all()
+    users_by_id = {u.id: u.nome for u in users}
+    users_by_username = {u.username: u.nome for u in users}
+
+    products = db.query(Product.id, Product.nome).all()
+    products_by_id = {p.id: p.nome for p in products}
+
+    enriched: list[dict[str, Any]] = []
+    for entry in logs:
+        user_full = users_by_id.get(entry.user_id) if entry.user_id is not None else None
+        if not user_full and entry.username:
+            user_full = users_by_username.get(entry.username)
+        auth_full = users_by_username.get(entry.autorizado_por) if entry.autorizado_por else None
+
+        enriched.append(
+            {
+                "id": entry.id,
+                "user_id": entry.user_id,
+                "username": entry.username,
+                "usuario_nome": user_full,
+                "acao": entry.acao,
+                "acao_legivel": format_audit_action(entry.acao),
+                "detalhes": entry.detalhes,
+                "detalhes_legiveis": format_audit_details(
+                    entry.acao,
+                    entry.detalhes,
+                    users_by_username=users_by_username,
+                    products_by_id=products_by_id,
+                ),
+                "autorizado_por": entry.autorizado_por,
+                "autorizado_por_nome": auth_full,
+                "data": entry.data,
+            }
+        )
+    return enriched
 
 
 def log_audit(

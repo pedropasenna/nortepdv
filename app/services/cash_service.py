@@ -399,6 +399,24 @@ def create_sale(db: Session, payload: SaleCreateRequest, user: User) -> dict[str
         )
 
     if discount_exceeded:
+        itens_com_desconto = []
+        itens_resumo = []
+        for product, qty, preco_unit, desc_item, desc_avulsa, _skip in prepared_items:
+            nome_item = desc_avulsa or product.nome
+            itens_resumo.append(nome_item)
+            if desc_item > 0:
+                bruto_item = round(preco_unit * qty, 2)
+                pct_item = round((desc_item / bruto_item) * 100.0, 2) if bruto_item > 0 else 0.0
+                itens_com_desconto.append(
+                    {
+                        "produto_id": product.id,
+                        "produto_nome": nome_item,
+                        "quantidade": qty,
+                        "valor_bruto": bruto_item,
+                        "desconto_valor": round(desc_item, 2),
+                        "desconto_pct": pct_item,
+                    }
+                )
         log_audit(
             db,
             acao="DESCONTO_ACIMA_LIMITE",
@@ -406,7 +424,10 @@ def create_sale(db: Session, payload: SaleCreateRequest, user: User) -> dict[str
                 "sale_id": sale.id,
                 "subtotal": subtotal,
                 "desconto_geral_pct": payload.desconto_geral_pct,
+                "desconto_geral_valor": round(max(subtotal - total, 0.0), 2),
                 "max_desconto_item_pct": round(max_item_discount_pct, 2),
+                "itens_com_desconto": itens_com_desconto,
+                "itens_resumo": itens_resumo[:5],
                 "total": total,
                 "limite_operador_pct": MAX_OPERATOR_DISCOUNT_PCT,
             },
@@ -496,6 +517,7 @@ def cancel_sale(
     if sale.status == SaleStatus.CANCELADA.value:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Venda já está cancelada.")
 
+    itens_cancelados = []
     for item in sale.items:
         if not item.cancelado:
             product = db.query(Product).filter(Product.id == item.produto_id).first()
@@ -508,6 +530,15 @@ def cancel_sale(
                     referencia=f"CANCEL-VENDA-{sale.id}",
                     motivo=f"Cancelamento venda #{sale.id}: {motivo.strip()}",
                 )
+            valor_item = round(item.preco_unitario * item.quantidade - item.desconto_item, 2)
+            itens_cancelados.append(
+                {
+                    "produto_id": item.produto_id,
+                    "produto_nome": item.descricao_avulsa or (product.nome if product else f"Produto #{item.produto_id}"),
+                    "quantidade": item.quantidade,
+                    "valor": valor_item,
+                }
+            )
             item.cancelado = True
             item.motivo_cancelamento = motivo.strip()
 
@@ -522,7 +553,12 @@ def cancel_sale(
     log_audit(
         db,
         acao="CANCELAR_VENDA",
-        detalhes={"sale_id": sale.id, "total": sale.total, "motivo": motivo.strip()},
+        detalhes={
+            "sale_id": sale.id,
+            "total": sale.total,
+            "itens": itens_cancelados,
+            "motivo": motivo.strip(),
+        },
         user_id=user.id,
         username=user.username,
         autorizado_por=autorizado_por,
@@ -581,6 +617,8 @@ def cancel_sale_item(
         sale.subtotal = round(sum(i.preco_unitario * i.quantidade - i.desconto_item for i in active_items), 2)
         sale.total = round(sale.subtotal * (1.0 - sale.desconto_geral_pct / 100.0), 2)
 
+    valor_item_cancelado = round(item.preco_unitario * item.quantidade - item.desconto_item, 2)
+    nome_item_cancelado = item.descricao_avulsa or (product.nome if product else f"Produto #{item.produto_id}")
     log_audit(
         db,
         acao="CANCELAR_ITEM",
@@ -588,7 +626,10 @@ def cancel_sale_item(
             "sale_id": sale.id,
             "item_id": item.id,
             "produto_id": item.produto_id,
+            "produto_nome": nome_item_cancelado,
             "quantidade": item.quantidade,
+            "preco_unitario": item.preco_unitario,
+            "valor_item": valor_item_cancelado,
             "novo_total_venda": sale.total,
             "motivo": motivo.strip(),
         },

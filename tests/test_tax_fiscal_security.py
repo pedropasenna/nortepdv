@@ -218,7 +218,30 @@ def test_security_manager_override_audit_log_and_sqlite_backup(test_env):
     desconto_logs = [l for l in logs if l["acao"] == "DESCONTO_ACIMA_LIMITE"]
     assert len(desconto_logs) == 1
     assert desconto_logs[0]["username"] == "operador"
+    assert desconto_logs[0]["usuario_nome"] == "Operador de Caixa"
     assert desconto_logs[0]["autorizado_por"] == "gerente"
+    assert desconto_logs[0]["autorizado_por_nome"] == "Gerente de Loja"
+    assert desconto_logs[0]["acao_legivel"] == "Desconto especial"
+    assert "Desconto de 25%" in desconto_logs[0]["detalhes_legiveis"]
+    assert "Cafe Espresso" in desconto_logs[0]["detalhes_legiveis"]
+    assert "{" not in desconto_logs[0]["detalhes_legiveis"]
+
+    # Cancela item da venda e verifica texto legível com produto e valor
+    sale_id = sale_ok.json()["id"]
+    item_id = sale_ok.json()["itens"][0]["id"]
+    cancel_item = client.post(
+        f"/venda/{sale_id}/itens/{item_id}/cancelar",
+        headers=operador,
+        json={"motivo": "Cliente desistiu no balcao", "manager_username": "gerente", "manager_password": "gerente123"},
+    )
+    assert cancel_item.status_code == 200
+    logs_after = client.get(f"/auditoria?data_inicio={hoje}&data_fim={hoje}", headers=admin).json()
+    cancel_item_logs = [l for l in logs_after if l["acao"] == "CANCELAR_ITEM"]
+    assert len(cancel_item_logs) == 1
+    assert cancel_item_logs[0]["acao_legivel"] == "Item cancelado"
+    assert "Item Cafe Espresso" in cancel_item_logs[0]["detalhes_legiveis"]
+    assert "R$ 10,00" in cancel_item_logs[0]["detalhes_legiveis"]
+    assert "Cliente desistiu no balcao" in cancel_item_logs[0]["detalhes_legiveis"]
 
     # Backup seguro do SQLite
     bkp = client.post("/backup", headers=gerente)

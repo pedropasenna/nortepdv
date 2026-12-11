@@ -11,7 +11,7 @@ from app.auth import get_current_user, require_permission
 from app.database import get_db
 from app.models.user import User
 from app.schemas.audit import AuditLogOut, BackupResponse
-from app.services.audit_service import create_sqlite_backup, list_audit_logs, log_audit
+from app.services.audit_service import create_sqlite_backup, list_audit_logs, log_audit, serialize_audit_logs
 
 router = APIRouter(tags=["Auditoria & Backup"])
 
@@ -26,7 +26,8 @@ def get_auditoria(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    return list_audit_logs(db, data_inicio=data_inicio, data_fim=data_fim, acao=acao, user_id=user_id)
+    logs = list_audit_logs(db, data_inicio=data_inicio, data_fim=data_fim, acao=acao, user_id=user_id)
+    return serialize_audit_logs(db, logs)
 
 
 @router.post("/backup", response_model=BackupResponse)

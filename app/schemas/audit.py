@@ -13,9 +13,13 @@ class AuditLogOut(BaseModel):
     id: int
     user_id: int | None
     username: str | None
+    usuario_nome: str | None = None
     acao: str
+    acao_legivel: str = ""
     detalhes: str
+    detalhes_legiveis: str = ""
     autorizado_por: str | None
+    autorizado_por_nome: str | None = None
     data: datetime
 
 
