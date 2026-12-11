@@ -1053,6 +1053,12 @@ tbody tr:hover { background: var(--surface-hover); }
 .badge-amber { background: var(--warning-soft); color: var(--warning); }
 .badge-blue { background: var(--primary-soft); color: var(--primary-soft-text); }
 .badge-gray { background: var(--badge-gray-bg); color: var(--badge-gray-text); }
+.badge-login { background: #F1F5F9; color: #475569; border: 1px solid #CBD5E1; }
+.badge-indigo { background: #E0E7FF; color: #3730A3; }
+[data-theme="cobalt"] .badge-login,
+[data-theme="turquoise"] .badge-login { background: rgba(148, 163, 184, 0.14); color: #CBD5E1; border: 1px solid rgba(148, 163, 184, 0.3); }
+[data-theme="cobalt"] .badge-indigo,
+[data-theme="turquoise"] .badge-indigo { background: rgba(99, 102, 241, 0.22); color: #C7D2FE; }
 
 .alert-box {
   padding: 12px 15px; border-radius: 10px; border: 1px solid var(--border);

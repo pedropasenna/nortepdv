@@ -1691,10 +1691,11 @@ async function loadAuditoria() {
 
 function auditActionBadgeClass(acao) {
   const code = String(acao || "").toUpperCase();
+  if (code === "LOGIN") return "badge-login";
   if (code.includes("CANCELAR") || code.includes("DESCARTE") || code.includes("INUTILIZAR")) return "badge-red";
   if (code.includes("DESCONTO") || code === "SANGRIA" || code.includes("AJUSTE") || code.includes("PROMOCAO")) return "badge-amber";
-  if (code === "LOGIN" || code.includes("BACKUP") || code.includes("ABERTURA") || code.includes("FECHAMENTO") || code === "SUPRIMENTO") return "badge-green";
-  return "badge-blue";
+  if (code.includes("ABERTURA") || code === "SUPRIMENTO" || code.includes("BACKUP")) return "badge-green";
+  return "badge-indigo";
 }
 
 function formatAuditPersonCell(nome, username) {

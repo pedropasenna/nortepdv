@@ -16,7 +16,7 @@ from app.models.product import Product
 from app.models.user import User
 
 ACTION_LABELS: dict[str, str] = {
-    "LOGIN": "Acesso ao sistema",
+    "LOGIN": "Login",
     "CRIAR_USUARIO": "Novo usuário",
     "CRIAR_CLIENTE": "Novo cliente",
     "CADASTRAR_FUNCIONARIO": "Funcionário cadastrado",
@@ -40,7 +40,9 @@ ACTION_LABELS: dict[str, str] = {
     "CRIAR_GRUPO_FISCAL": "Grupo fiscal criado",
     "APLICAR_GRUPO_FISCAL_MASSA": "Grupo fiscal aplicado",
     "FECHAR_MES_CONTABIL": "Mês contábil fechado",
+    "FECHAMENTO_CONTABIL_MES": "Mês contábil fechado",
     "REABRIR_MES_CONTABIL": "Mês contábil reaberto",
+    "REABERTURA_CONTABIL_MES": "Mês contábil reaberto",
     "BACKUP_SQLITE": "Backup do sistema",
 }
 
