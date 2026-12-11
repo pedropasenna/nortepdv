@@ -1620,7 +1620,7 @@ async function loadLojaTab() {
                   : `<span class="muted">Sem cartão</span>`)
               : `<span class="muted">—</span>`;
             const actionBtn = canCard
-              ? `<button type="button" class="btn btn-outline btn-sm" onclick="openManagerCardModal(${u.id}, '${escapeHtml(u.username)}', '${escapeHtml(u.nome)}', '${escapeHtml(u.manager_card_hint || "")}')">💳 Cartão</button>`
+              ? `<button type="button" class="btn btn-outline btn-sm" onclick="openManagerCardModal(${u.id}, '${escapeHtml(u.username)}', '${escapeHtml(u.nome)}', '${escapeHtml(u.manager_card_hint || "")}', '${escapeHtml(u.role)}')">💳 Cartão</button>`
               : `<span class="muted">—</span>`;
             return `<tr>
               <td><strong>${escapeHtml(u.username)}</strong></td>
@@ -1656,26 +1656,27 @@ document.getElementById("lojaRulesForm").addEventListener("submit", async (e) =>
   } catch (err) { toast(err.message, "error"); }
 });
 
+const CODE39_TABLE = {
+  "0": "nnnwwnwnn", "1": "wnnwnnnnw", "2": "nnwwnnnnw", "3": "wnwwnnnnn",
+  "4": "nnnwwnnnw", "5": "wnnwwnnnn", "6": "nnwwwnnnn", "7": "nnnwnnwnw",
+  "8": "wnnwnnwnn", "9": "nnwwnnwnn", A: "wnnnnwnnw", B: "nnwnnwnnw",
+  C: "wnwnnwnnn", D: "nnnnwwnnw", E: "wnnnwwnnn", F: "nnwnwwnnn",
+  G: "nnnnnwwnw", H: "wnnnnwwnn", I: "nnwnnwwnn", J: "nnnnwwwnn",
+  K: "wnnnnnnww", L: "nnwnnnnww", M: "wnwnnnnwn", N: "nnnnwnnww",
+  O: "wnnnwnnwn", P: "nnwnwnnwn", Q: "nnnnnnwww", R: "wnnnnnwwn",
+  S: "nnwnnnwwn", T: "nnnnwnwwn", U: "wwnnnnnnw", V: "nwwnnnnnw",
+  W: "wwwnnnnnn", X: "nwnnwnnnw", Y: "wwnnwnnnn", Z: "nwwnwnnnn",
+  "-": "nwnnnnwnw", ".": "wwnnnnwnn", " ": "nwwnnnwnn", "*": "nwnnwnwnn",
+};
+
 function renderCode39Svg(text) {
-  const CODE39 = {
-    "0": "nnnwwnwnn", "1": "wnnwnnnnw", "2": "nnwwnnnnw", "3": "wnwwnnnnn",
-    "4": "nnnwwnnnw", "5": "wnnwwnnnn", "6": "nnwwwnnnn", "7": "nnnwnnwnw",
-    "8": "wnnwnnwnn", "9": "nnwwnnwnn", A: "wnnnnwnnw", B: "nnwnnwnnw",
-    C: "wnwnnwnnn", D: "nnnnwwnnw", E: "wnnnwwnnn", F: "nnwnwwnnn",
-    G: "nnnnnwwnw", H: "wnnnnwwnn", I: "nnwnnwwnn", J: "nnnnwwwnn",
-    K: "wnnnnnnww", L: "nnwnnnnww", M: "wnwnnnnwn", N: "nnnnwnnww",
-    O: "wnnnwnnwn", P: "nnwnwnnwn", Q: "nnnnnnwww", R: "wnnnnnwwn",
-    S: "nnwnnnwwn", T: "nnnnwnwwn", U: "wwnnnnnnw", V: "nwwnnnnnw",
-    W: "wwwnnnnnn", X: "nwnnwnnnw", Y: "wwnnwnnnn", Z: "nwwnwnnnn",
-    "-": "nwnnnnwnw", ".": "wwnnnnwnn", " ": "nwwnnnwnn", "*": "nwnnwnwnn",
-  };
   const clean = `*${String(text || "").toUpperCase().replace(/[^0-9A-Z\-. ]/g, "")}*`;
   const narrow = 2;
   const wide = 5;
-  let x = 10;
+  let x = 14;
   const rects = [];
   for (const ch of clean) {
-    const pat = CODE39[ch];
+    const pat = CODE39_TABLE[ch];
     if (!pat) continue;
     for (let i = 0; i < pat.length; i++) {
       const w = pat[i] === "w" ? wide : narrow;
@@ -1686,16 +1687,254 @@ function renderCode39Svg(text) {
     }
     x += narrow;
   }
-  const totalW = x + 10;
-  return `<svg viewBox="0 0 ${totalW} 68" style="width:100%;max-width:340px;height:68px;" aria-label="Código de barras ${escapeHtml(text)}">${rects.join("")}</svg>`;
+  const totalW = x + 14;
+  return `<svg viewBox="0 0 ${totalW} 68" style="width:100%;max-width:360px;height:68px;" aria-label="Código de barras ${escapeHtml(text)}">${rects.join("")}</svg>`;
 }
 
-function openManagerCardModal(userId, username, nome, currentHint) {
+function buildManagerBadgeCanvas({ code, nome, username, role, storeName }) {
+  // CR80 padrão cartão PVC / crachá: 85,6 × 54 mm @ 300 DPI = 1011 × 638 px
+  const W = 1011;
+  const H = 638;
+  const canvas = document.createElement("canvas");
+  canvas.width = W;
+  canvas.height = H;
+  const ctx = canvas.getContext("2d");
+  ctx.imageSmoothingEnabled = true;
+
+  // Fundo branco limpo
+  ctx.fillStyle = "#FFFFFF";
+  ctx.fillRect(0, 0, W, H);
+
+  // Faixa superior esmeralda NortePDV
+  const headerH = 152;
+  ctx.fillStyle = "#003B2F";
+  ctx.fillRect(0, 0, W, headerH);
+
+  // Ícone bússola vetorial
+  const cx = 78;
+  const cy = headerH / 2;
+  ctx.strokeStyle = "#C8F2E4";
+  ctx.lineWidth = 6;
+  ctx.beginPath();
+  ctx.arc(cx, cy, 38, 0, Math.PI * 2);
+  ctx.stroke();
+
+  ctx.fillStyle = "#C8F2E4";
+  ctx.beginPath();
+  ctx.moveTo(cx, cy - 28);
+  ctx.lineTo(cx + 13, cy);
+  ctx.lineTo(cx, cy + 7);
+  ctx.lineTo(cx - 13, cy);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.fillStyle = "#6EE7B7";
+  ctx.beginPath();
+  ctx.moveTo(cx, cy + 28);
+  ctx.lineTo(cx + 10, cy);
+  ctx.lineTo(cx, cy + 7);
+  ctx.lineTo(cx - 10, cy);
+  ctx.closePath();
+  ctx.fill();
+
+  // Marca + Nome da loja
+  ctx.fillStyle = "#FFFFFF";
+  ctx.font = "800 42px 'Segoe UI', Arial, sans-serif";
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  ctx.fillText("NortePDV", 136, 58);
+
+  ctx.fillStyle = "#C8F2E4";
+  ctx.font = "600 24px 'Segoe UI', Arial, sans-serif";
+  ctx.fillText(String(storeName || "NortePDV").slice(0, 32), 136, 106);
+
+  // Pill de perfil à direita
+  const roleLabel = role === "ADMIN" ? "CARTÃO ADMIN" : "CARTÃO GERENTE";
+  const pillW = 290;
+  const pillH = 60;
+  const pillX = W - pillW - 38;
+  const pillY = (headerH - pillH) / 2;
+  ctx.fillStyle = "#10B981";
+  ctx.beginPath();
+  ctx.roundRect(pillX, pillY, pillW, pillH, 30);
+  ctx.fill();
+  ctx.fillStyle = "#002A21";
+  ctx.font = "800 23px 'Segoe UI', Arial, sans-serif";
+  ctx.textAlign = "center";
+  ctx.fillText(roleLabel, pillX + pillW / 2, pillY + pillH / 2 + 1);
+
+  // Nome do responsável + @usuario
+  ctx.fillStyle = "#0F172A";
+  ctx.font = "800 44px 'Segoe UI', Arial, sans-serif";
+  ctx.textAlign = "center";
+  ctx.fillText(String(nome || username).slice(0, 32), W / 2, 214);
+
+  ctx.fillStyle = "#475569";
+  ctx.font = "600 25px 'Segoe UI', Arial, sans-serif";
+  ctx.fillText(`@${username}  •  Autorização de Desconto no Caixa`, W / 2, 260);
+
+  // Código de barras Code 39 pixel-aligned (sem borrão para leitura óptica 100%)
+  ctx.imageSmoothingEnabled = false;
+  const clean = `*${String(code || "").toUpperCase().replace(/[^0-9A-Z\-. ]/g, "")}*`;
+  let totalUnits = 0;
+  for (const ch of clean) {
+    const pat = CODE39_TABLE[ch];
+    if (!pat) continue;
+    for (let i = 0; i < pat.length; i++) totalUnits += pat[i] === "w" ? 2.5 : 1;
+    totalUnits += 1;
+  }
+  totalUnits = Math.max(totalUnits - 1, 1);
+
+  const quietPx = 76;
+  const availW = W - quietPx * 2;
+  const narrow = Math.max(2, Math.min(6, Math.floor(availW / totalUnits)));
+  const wide = Math.max(narrow * 2 + 1, Math.round(narrow * 2.5));
+
+  let exactBarcodeW = 0;
+  for (const ch of clean) {
+    const pat = CODE39_TABLE[ch];
+    if (!pat) continue;
+    for (let i = 0; i < pat.length; i++) exactBarcodeW += pat[i] === "w" ? wide : narrow;
+    exactBarcodeW += narrow;
+  }
+  exactBarcodeW -= narrow;
+
+  let bx = Math.round((W - exactBarcodeW) / 2);
+  const by = 298;
+  const bh = 178;
+  ctx.fillStyle = "#111827";
+  for (const ch of clean) {
+    const pat = CODE39_TABLE[ch];
+    if (!pat) continue;
+    for (let i = 0; i < pat.length; i++) {
+      const bw = pat[i] === "w" ? wide : narrow;
+      if (i % 2 === 0) ctx.fillRect(bx, by, bw, bh);
+      bx += bw;
+    }
+    bx += narrow;
+  }
+  ctx.imageSmoothingEnabled = true;
+
+  // Código legível abaixo das barras
+  ctx.fillStyle = "#0F172A";
+  ctx.font = "800 36px Consolas, 'Courier New', monospace";
+  ctx.textAlign = "center";
+  ctx.fillText(String(code || "").toUpperCase(), W / 2, 518);
+
+  // Linha divisória + rodapé
+  ctx.strokeStyle = "#E2E8F0";
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(48, 560);
+  ctx.lineTo(W - 48, 560);
+  ctx.stroke();
+
+  ctx.fillStyle = "#64748B";
+  ctx.font = "600 22px 'Segoe UI', Arial, sans-serif";
+  ctx.fillText("Uso pessoal e intransferível  •  Libera 1 desconto por leitura no Caixa", W / 2, 598);
+
+  // Borda sutil externa do crachá
+  ctx.strokeStyle = "#CBD5E1";
+  ctx.lineWidth = 4;
+  ctx.strokeRect(2, 2, W - 4, H - 4);
+
+  return canvas;
+}
+
+function downloadManagerCardPng(payload) {
+  try {
+    const canvas = buildManagerBadgeCanvas(payload);
+    const dataUrl = canvas.toDataURL("image/png");
+    const safeUser = String(payload.username || "gerente").replace(/[^a-zA-Z0-9_-]/g, "_");
+    const a = document.createElement("a");
+    a.href = dataUrl;
+    a.download = `cracha_${safeUser}.png`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    toast("Imagem do crachá (PNG 300 DPI) baixada!", "ok");
+  } catch (err) {
+    toast(`Erro ao gerar imagem do crachá: ${err.message}`, "error");
+  }
+}
+
+async function downloadManagerCardPdf(userId, username, cardCode) {
+  try {
+    const res = await fetch(`/auth/usuarios/${userId}/cartao-gerente/pdf`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(state.token ? { Authorization: `Bearer ${state.token}` } : {}),
+      },
+      body: JSON.stringify({ card_code: cardCode }),
+    });
+    if (!res.ok) {
+      let msg = `Erro ${res.status}`;
+      try {
+        const j = await res.json();
+        msg = j.detail || msg;
+      } catch { /* ignore */ }
+      throw new Error(msg);
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const safeUser = String(username || "gerente").replace(/[^a-zA-Z0-9_-]/g, "_");
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `cracha_${safeUser}.pdf`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+    toast("PDF do crachá (tamanho real 85,6 × 54 mm) baixado!", "ok");
+  } catch (err) {
+    toast(err.message || "Falha ao baixar PDF do crachá.", "error");
+  }
+}
+
+function printManagerCard(payload) {
+  try {
+    const canvas = buildManagerBadgeCanvas(payload);
+    const imgUrl = canvas.toDataURL("image/png");
+    const win = window.open("", "_blank", "width=760,height=640");
+    if (!win) {
+      toast("Pop-up bloqueado pelo navegador. Use 'Baixar PDF' ou libere pop-ups para imprimir.", "warn");
+      return;
+    }
+    win.document.write(`<!doctype html>
+      <html lang="pt-BR"><head><meta charset="utf-8" /><title>Crachá NortePDV — ${escapeHtml(payload.nome)}</title>
+      <style>
+        @page { size: A4 portrait; margin: 15mm; }
+        body { font-family: 'Segoe UI', Arial, sans-serif; color: #0f172a; margin: 0; padding: 18px; text-align: center; }
+        .hint { font-size: 12px; color: #475569; margin-bottom: 18px; }
+        .sheet { display: flex; flex-direction: column; align-items: center; gap: 18mm; }
+        .cut-box { padding: 2mm; border: 0.4mm dashed #94a3b8; display: inline-block; }
+        .cut-box img { width: 85.6mm; height: 54mm; display: block; }
+        .cap { font-size: 10px; color: #64748b; margin-top: 3mm; }
+        @media print { .no-print { display: none; } }
+      </style></head><body>
+      <div class="hint no-print">Imprima em escala <strong>100% (tamanho real)</strong> · Tamanho padrão CR80 (85,6 × 54 mm).</div>
+      <div class="sheet">
+        <div><div class="cut-box"><img src="${imgUrl}" alt="Crachá NortePDV" /></div><div class="cap">Via 1 — Crachá principal (85,6 × 54 mm)</div></div>
+        <div><div class="cut-box"><img src="${imgUrl}" alt="Crachá NortePDV Reserva" /></div><div class="cap">Via 2 — Cópia reserva</div></div>
+      </div>
+      <script>window.onload = function(){ setTimeout(function(){ window.print(); }, 250); };<\/script>
+      </body></html>`);
+    win.document.close();
+  } catch (err) {
+    toast(`Erro ao preparar impressão: ${err.message}`, "error");
+  }
+}
+
+function openManagerCardModal(userId, username, nome, currentHint, role = "GERENTE") {
+  const storeName = (state.storeSettings && state.storeSettings.nome_fantasia) ? state.storeSettings.nome_fantasia : "NortePDV";
+  let activeBadgePayload = null;
+
   openModal(
     `Cartão de Autorização — ${nome}`,
     `<div class="alert-box alert-info" style="margin-bottom:12px;">
        <strong>${escapeHtml(nome)}</strong> (<code>@${escapeHtml(username)}</code>)
-       <div style="font-size:12px;margin-top:3px;">
+       <div id="mcStatusInfo" style="font-size:12px;margin-top:3px;">
          ${currentHint ? `Cartão atual: <strong>${escapeHtml(currentHint)}</strong>` : "Nenhum cartão vinculado no momento."}
          · O cartão libera <strong>1 único desconto por leitura</strong> no mesmo leitor dos produtos, sem trocar a conta do operador.
        </div>
@@ -1708,23 +1947,71 @@ function openManagerCardModal(userId, username, nome, currentHint) {
        <div class="btn-row" style="margin-bottom:12px;">
          <button type="submit" class="btn btn-primary">Salvar código informado</button>
          <button type="button" class="btn btn-success" onclick="generateAutoManagerCard(${userId}, '${escapeHtml(nome)}')">⚡ Gerar cartão automático (código de barras)</button>
-         ${currentHint ? `<button type="button" class="btn btn-danger btn-sm" onclick="removeManagerCard(${userId})">Remover cartão</button>` : ""}
+         <span id="mcRemoveWrap">${currentHint ? `<button type="button" class="btn btn-danger btn-sm" onclick="removeManagerCard(${userId})">Remover cartão</button>` : ""}</span>
        </div>
      </form>
      <div id="mcGeneratedResult"></div>`
   );
 
-  const showGeneratedCard = (code, labelNome) => {
+  const updateModalStatus = (hint) => {
+    const info = document.getElementById("mcStatusInfo");
+    if (info) {
+      info.innerHTML = `${hint ? `Cartão atual: <strong>${escapeHtml(hint)}</strong>` : "Nenhum cartão vinculado no momento."} · O cartão libera <strong>1 único desconto por leitura</strong> no mesmo leitor dos produtos, sem trocar a conta do operador.`;
+    }
+    const rmWrap = document.getElementById("mcRemoveWrap");
+    if (rmWrap) {
+      rmWrap.innerHTML = hint ? `<button type="button" class="btn btn-danger btn-sm" onclick="removeManagerCard(${userId})">Remover cartão</button>` : "";
+    }
+  };
+
+  const showGeneratedCard = (code, labelNome, hint) => {
     const box = document.getElementById("mcGeneratedResult");
     if (!box || !code) return;
+    if (hint) updateModalStatus(hint);
+    const roleLabel = role === "ADMIN" ? "CARTÃO ADMIN" : "CARTÃO GERENTE";
+    activeBadgePayload = { code, nome: labelNome, username, role, storeName };
     box.innerHTML = `
       <div class="mgr-barcode-card">
-        <div style="font-size:11.5px;font-weight:700;color:#475569;text-transform:uppercase;letter-spacing:0.06em;">NortePDV · Cartão Gerente</div>
-        <div style="font-size:14px;font-weight:800;margin:2px 0 8px;">${escapeHtml(labelNome)}</div>
-        ${renderCode39Svg(code)}
-        <div><code>${escapeHtml(code)}</code></div>
-        <div style="font-size:11px;color:#64748b;margin-top:6px;">Anote ou imprima este código agora — por segurança, o banco salva apenas o hash criptografado.</div>
+        <div class="mgr-badge-head">
+          <div class="mgr-badge-brand">
+            <svg width="26" height="26" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+              <circle cx="16" cy="16" r="13.5" stroke="#C8F2E4" stroke-width="2.2" />
+              <path d="M16 5.5L20 16L16 18.2L12 16L16 5.5Z" fill="#C8F2E4" />
+              <path d="M16 26.5L19.2 16L16 18.2L12.8 16L16 26.5Z" fill="#6EE7B7" />
+            </svg>
+            <div>
+              <div class="mgr-badge-brand-name">NortePDV</div>
+              <div class="mgr-badge-store">${escapeHtml(storeName)}</div>
+            </div>
+          </div>
+          <span class="mgr-badge-pill">${roleLabel}</span>
+        </div>
+        <div class="mgr-badge-body">
+          <div style="font-size:15px;font-weight:800;color:#0f172a;">${escapeHtml(labelNome)}</div>
+          <div style="font-size:11.5px;color:#475569;margin-bottom:8px;">@${escapeHtml(username)} · Autorização de Desconto no Caixa</div>
+          ${renderCode39Svg(code)}
+          <div><code>${escapeHtml(code)}</code></div>
+          <div class="mgr-badge-foot">Uso pessoal · Por segurança, o banco salva apenas o hash criptografado. Salve ou imprima agora.</div>
+        </div>
+      </div>
+      <div class="mgr-badge-actions">
+        <button type="button" class="btn btn-primary btn-sm" id="btnDownloadBadgePdf">📄 Baixar PDF (85×54 mm)</button>
+        <button type="button" class="btn btn-outline btn-sm" id="btnDownloadBadgePng">🖼️ Baixar Imagem (PNG)</button>
+        <button type="button" class="btn btn-outline btn-sm" id="btnPrintBadge">🖨️ Imprimir</button>
+      </div>
+      <div class="mgr-badge-hint">
+        💡 <strong>Dica:</strong> use o <strong>PDF</strong> para imprimir em papel/plastificar no tamanho real de cartão (85,6 × 54 mm, código vetorial sem borrão) ou a <strong>Imagem PNG (300 DPI)</strong> para enviar à gráfica de crachá PVC / WhatsApp.
       </div>`;
+
+    document.getElementById("btnDownloadBadgePdf")?.addEventListener("click", () => {
+      if (activeBadgePayload) downloadManagerCardPdf(userId, username, activeBadgePayload.code);
+    });
+    document.getElementById("btnDownloadBadgePng")?.addEventListener("click", () => {
+      if (activeBadgePayload) downloadManagerCardPng(activeBadgePayload);
+    });
+    document.getElementById("btnPrintBadge")?.addEventListener("click", () => {
+      if (activeBadgePayload) printManagerCard(activeBadgePayload);
+    });
   };
 
   window.generateAutoManagerCard = async (uid, labelNome) => {
@@ -1733,9 +2020,9 @@ function openManagerCardModal(userId, username, nome, currentHint) {
         method: "PUT",
         body: JSON.stringify({ gerar_automatico: true }),
       });
-      showGeneratedCard(r.codigo_gerado, labelNome);
+      showGeneratedCard(r.codigo_gerado, labelNome, r.user?.manager_card_hint);
       await loadLojaTab();
-      toast("Cartão de autorização gerado e vinculado!", "ok");
+      toast("Cartão de autorização gerado! Baixe o PDF ou PNG para imprimir.", "ok");
     } catch (err) { toast(err.message, "error"); }
   };
 
@@ -1763,9 +2050,9 @@ function openManagerCardModal(userId, username, nome, currentHint) {
         method: "PUT",
         body: JSON.stringify({ card_code: code, gerar_automatico: false }),
       });
-      showGeneratedCard(r.codigo_gerado, nome);
+      showGeneratedCard(r.codigo_gerado, nome, r.user?.manager_card_hint);
       await loadLojaTab();
-      toast("Cartão de autorização salvo!", "ok");
+      toast("Cartão de autorização salvo! Baixe o PDF ou PNG se quiser imprimir.", "ok");
     } catch (err) { toast(err.message, "error"); }
   });
 }

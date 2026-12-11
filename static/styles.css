@@ -1264,20 +1264,88 @@ tbody tr:hover { background: var(--surface-hover); }
 }
 .mgr-barcode-card {
   background: #ffffff;
-  color: #111827;
-  border: 1px solid #d1d5db;
-  border-radius: 12px;
-  padding: 14px 16px;
+  color: #0f172a;
+  border: 1px solid #cbd5e1;
+  border-radius: 14px;
+  overflow: hidden;
   text-align: center;
-  margin: 10px 0;
+  margin: 10px 0 8px;
+  box-shadow: 0 8px 22px rgba(15, 23, 42, 0.12);
+}
+.mgr-badge-head {
+  background: #003B2F;
+  color: #ffffff;
+  padding: 10px 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  text-align: left;
+}
+.mgr-badge-brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.mgr-badge-brand-name {
+  font-size: 13px;
+  font-weight: 800;
+  letter-spacing: -0.01em;
+  line-height: 1.15;
+}
+.mgr-badge-store {
+  font-size: 10.5px;
+  color: #C8F2E4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 190px;
+}
+.mgr-badge-pill {
+  background: #10B981;
+  color: #002A21;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  padding: 4px 8px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+.mgr-badge-body {
+  padding: 12px 16px 14px;
+  background: #ffffff;
 }
 .mgr-barcode-card code {
   display: inline-block;
-  margin-top: 6px;
+  margin-top: 4px;
   font-size: 15px;
   font-weight: 800;
-  letter-spacing: 0.08em;
-  color: #111827;
+  letter-spacing: 0.1em;
+  color: #0f172a;
+}
+.mgr-badge-foot {
+  margin-top: 8px;
+  padding-top: 7px;
+  border-top: 1px solid #e2e8f0;
+  font-size: 10.5px;
+  color: #64748b;
+}
+.mgr-badge-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+.mgr-badge-actions .btn {
+  flex: 1 1 140px;
+}
+.mgr-badge-hint {
+  font-size: 11.5px;
+  color: var(--muted);
+  margin-top: 8px;
+  line-height: 1.45;
 }
 .reason-chips {
   display: flex;

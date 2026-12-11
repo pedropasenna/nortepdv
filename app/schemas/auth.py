@@ -45,6 +45,10 @@ class ManagerCardUpdateRequest(BaseModel):
     gerar_automatico: bool = False
 
 
+class ManagerCardPdfRequest(BaseModel):
+    card_code: str = Field(..., min_length=4, max_length=80)
+
+
 class ManagerAuthorizeRequest(BaseModel):
     permission: str = Field(default="DESCONTO_ACIMA_LIMITE", min_length=2, max_length=60)
     manager_username: str | None = None

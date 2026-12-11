@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import re
 import secrets
+import unicodedata
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fpdf import FPDF
 from sqlalchemy.orm import Session
 
 from app.auth import (
@@ -19,12 +22,14 @@ from app.auth import (
     require_permission,
 )
 from app.database import get_db
+from app.models.settings import StoreSettings
 from app.models.user import User, UserRole
 from app.schemas.auth import (
     LoginRequest,
     LoginResponse,
     ManagerAuthorizeRequest,
     ManagerAuthorizeResponse,
+    ManagerCardPdfRequest,
     ManagerCardUpdateRequest,
     UserCreate,
     UserOut,
@@ -196,3 +201,277 @@ def update_user_manager_card(
         "codigo_gerado": plain_code,
         "operacao": acao_detalhe,
     }
+
+
+_CODE39_MAP: dict[str, str] = {
+    "0": "nnnwwnwnn", "1": "wnnwnnnnw", "2": "nnwwnnnnw", "3": "wnwwnnnnn",
+    "4": "nnnwwnnnw", "5": "wnnwwnnnn", "6": "nnwwwnnnn", "7": "nnnwnnwnw",
+    "8": "wnnwnnwnn", "9": "nnwwnnwnn", "A": "wnnnnwnnw", "B": "nnwnnwnnw",
+    "C": "wnwnnwnnn", "D": "nnnnwwnnw", "E": "wnnnwwnnn", "F": "nnwnwwnnn",
+    "G": "nnnnnwwnw", "H": "wnnnnwwnn", "I": "nnwnnwwnn", "J": "nnnnwwwnn",
+    "K": "wnnnnnnww", "L": "nnwnnnnww", "M": "wnwnnnnwn", "N": "nnnnwnnww",
+    "O": "wnnnwnnwn", "P": "nnwnwnnwn", "Q": "nnnnnnwww", "R": "wnnnnnwwn",
+    "S": "nnwnnnwwn", "T": "nnnnwnwwn", "U": "wwnnnnnnw", "V": "nwwnnnnnw",
+    "W": "wwwnnnnnn", "X": "nwnnwnnnw", "Y": "wwnnwnnnn", "Z": "nwwnwnnnn",
+    "-": "nwnnnnwnw", ".": "wwnnnnwnn", " ": "nwwnnnwnn", "*": "nwnnwnwnn",
+}
+
+
+def _pdf_safe_text(text: str) -> str:
+    """Converte texto UTF-8 para Latin-1 seguro nas fontes nativas do fpdf2."""
+    raw = str(text or "")
+    try:
+        raw.encode("latin-1")
+        return raw
+    except UnicodeEncodeError:
+        normalized = unicodedata.normalize("NFKD", raw)
+        return normalized.encode("latin-1", errors="ignore").decode("latin-1")
+
+
+def _draw_cr80_manager_badge(
+    pdf: FPDF,
+    *,
+    x: float,
+    y: float,
+    store_name: str,
+    user_nome: str,
+    username: str,
+    role_label: str,
+    card_code: str,
+    copy_caption: str,
+) -> None:
+    """Desenha um crachá vetorial no tamanho padrão CR80 (85,6 × 54,0 mm) com marcas de corte."""
+    w = 85.6
+    h = 54.0
+
+    # Marcas de corte sutis externas
+    pdf.set_draw_color(148, 163, 184)
+    pdf.set_line_width(0.2)
+    mark = 3.0
+    gap = 1.2
+    # Superior esquerdo
+    pdf.line(x - gap - mark, y, x - gap, y)
+    pdf.line(x, y - gap - mark, x, y - gap)
+    # Superior direito
+    pdf.line(x + w + gap, y, x + w + gap + mark, y)
+    pdf.line(x + w, y - gap - mark, x + w, y - gap)
+    # Inferior esquerdo
+    pdf.line(x - gap - mark, y + h, x - gap, y + h)
+    pdf.line(x, y + h + gap, x, y + h + gap + mark)
+    # Inferior direito
+    pdf.line(x + w + gap, y + h, x + w + gap + mark, y + h)
+    pdf.line(x + w, y + h + gap, x + w, y + h + gap + mark)
+
+    # Fundo branco + borda fina do cartão
+    pdf.set_fill_color(255, 255, 255)
+    pdf.set_draw_color(203, 213, 225)
+    pdf.set_line_width(0.3)
+    pdf.rect(x, y, w, h, style="DF")
+
+    # Faixa superior esmeralda NortePDV
+    header_h = 13.0
+    pdf.set_fill_color(0, 59, 47)
+    pdf.rect(x, y, w, header_h, style="F")
+
+    # Ícone bússola minimalista vetorial (círculo + losango norte)
+    cx = x + 6.8
+    cy = y + header_h / 2.0
+    pdf.set_draw_color(200, 242, 228)
+    pdf.set_line_width(0.4)
+    pdf.ellipse(cx - 3.3, cy - 3.3, 6.6, 6.6, style="D")
+    pdf.set_fill_color(200, 242, 228)
+    pdf.polygon([(cx, cy - 2.4), (cx + 1.1, cy), (cx, cy + 0.5), (cx - 1.1, cy)], style="F")
+    pdf.set_fill_color(110, 231, 183)
+    pdf.polygon([(cx, cy + 2.4), (cx + 0.9, cy), (cx, cy + 0.5), (cx - 0.9, cy)], style="F")
+
+    # Título NortePDV + nome da loja no cabeçalho
+    pdf.set_text_color(255, 255, 255)
+    pdf.set_font("Helvetica", "B", 10)
+    pdf.set_xy(x + 12.0, y + 2.4)
+    pdf.cell(44.0, 4.2, _pdf_safe_text("NortePDV"), align="L")
+    pdf.set_text_color(200, 242, 228)
+    pdf.set_font("Helvetica", "", 6.8)
+    pdf.set_xy(x + 12.0, y + 6.9)
+    pdf.cell(44.0, 3.6, _pdf_safe_text(store_name[:34]), align="L")
+
+    # Selo do perfil à direita no cabeçalho
+    pill_w = 25.5
+    pill_h = 5.4
+    pill_x = x + w - pill_w - 3.2
+    pill_y = y + (header_h - pill_h) / 2.0
+    pdf.set_fill_color(16, 185, 129)
+    pdf.rect(pill_x, pill_y, pill_w, pill_h, style="F")
+    pdf.set_text_color(0, 42, 33)
+    pdf.set_font("Helvetica", "B", 6.5)
+    pdf.set_xy(pill_x, pill_y + 0.8)
+    pdf.cell(pill_w, 3.8, _pdf_safe_text(role_label), align="C")
+
+    # Nome do gerente + @usuário
+    pdf.set_text_color(15, 23, 42)
+    pdf.set_font("Helvetica", "B", 10.5)
+    pdf.set_xy(x + 3.5, y + 15.2)
+    pdf.cell(w - 7.0, 4.8, _pdf_safe_text(user_nome[:36]), align="C")
+
+    pdf.set_text_color(71, 85, 105)
+    pdf.set_font("Helvetica", "", 7.2)
+    pdf.set_xy(x + 3.5, y + 19.8)
+    pdf.cell(w - 7.0, 3.6, _pdf_safe_text(f"@{username}  |  Autorização de Desconto no Caixa"), align="C")
+
+    # Código de barras Code 39 100% vetorial com quiet zones generosas
+    clean = f"*{re.sub(r'[^0-9A-Z. -]', '', card_code.upper())}*"
+    units = 0
+    for ch in clean:
+        pat = _CODE39_MAP.get(ch)
+        if not pat:
+            continue
+        for c in pat:
+            units += 2.5 if c == "w" else 1.0
+        units += 1.0
+    units = max(units - 1.0, 1.0)
+
+    quiet_mm = 6.0
+    avail_w = w - 2 * quiet_mm
+    narrow_mm = min(0.46, avail_w / units)
+    wide_mm = narrow_mm * 2.5
+    barcode_w = units * narrow_mm
+    bx = x + (w - barcode_w) / 2.0
+    by = y + 25.0
+    bh = 15.2
+
+    pdf.set_fill_color(17, 24, 39)
+    cur_x = bx
+    for ch in clean:
+        pat = _CODE39_MAP.get(ch)
+        if not pat:
+            continue
+        for idx, c in enumerate(pat):
+            bw = wide_mm if c == "w" else narrow_mm
+            if idx % 2 == 0:
+                pdf.rect(cur_x, by, bw, bh, style="F")
+            cur_x += bw
+        cur_x += narrow_mm
+
+    # Código legível abaixo das barras
+    pdf.set_text_color(15, 23, 42)
+    pdf.set_font("Courier", "B", 9.5)
+    pdf.set_xy(x + 3.5, y + 41.4)
+    pdf.cell(w - 7.0, 4.4, _pdf_safe_text(card_code.upper()), align="C")
+
+    # Rodapé de segurança do crachá
+    pdf.set_draw_color(226, 232, 240)
+    pdf.set_line_width(0.2)
+    pdf.line(x + 4.0, y + 47.4, x + w - 4.0, y + 47.4)
+    pdf.set_text_color(100, 116, 139)
+    pdf.set_font("Helvetica", "", 6.2)
+    pdf.set_xy(x + 3.5, y + 48.3)
+    pdf.cell(w - 7.0, 3.6, _pdf_safe_text("Uso pessoal e intransferível · Libera 1 desconto por leitura no Caixa"), align="C")
+
+    # Legenda discreta fora do corte
+    pdf.set_text_color(100, 116, 139)
+    pdf.set_font("Helvetica", "", 7.5)
+    pdf.set_xy(x, y + h + 4.2)
+    pdf.cell(w, 4.0, _pdf_safe_text(copy_caption), align="C")
+
+
+@router.post("/usuarios/{user_id}/cartao-gerente/pdf")
+@require_permission("GERENCIAR_USUARIOS")
+def download_manager_card_pdf(
+    user_id: int,
+    payload: ManagerCardPdfRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Gera PDF vetorial pronto para impressão (A4 com crachá em tamanho real CR80: 85,6 × 54 mm)."""
+    user = db.query(User).filter(User.id == user_id).first()
+    if user is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Usuário não encontrado.")
+    if user.role not in (UserRole.GERENTE.value, UserRole.ADMIN.value):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Somente usuários GERENTE ou ADMIN possuem crachá de autorização.",
+        )
+
+    clean_code = payload.card_code.strip()
+    if not user.manager_card_hash or hash_manager_card(clean_code) != user.manager_card_hash:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="O código informado não corresponde ao cartão vinculado a este usuário.",
+        )
+
+    settings = db.query(StoreSettings).first()
+    store_name = (settings.nome_fantasia if settings and settings.nome_fantasia else "NortePDV").strip()
+    role_label = "CARTÃO ADMIN" if user.role == UserRole.ADMIN.value else "CARTÃO GERENTE"
+
+    pdf = FPDF(orientation="P", unit="mm", format="A4")
+    pdf.set_auto_page_break(False)
+    pdf.add_page()
+
+    # Cabeçalho da folha A4
+    pdf.set_text_color(15, 23, 42)
+    pdf.set_font("Helvetica", "B", 14)
+    pdf.set_xy(15, 16)
+    pdf.cell(180, 7, _pdf_safe_text(f"NortePDV — Crachá de Autorização ({user.nome or user.username})"), align="L")
+
+    pdf.set_text_color(71, 85, 105)
+    pdf.set_font("Helvetica", "", 9.2)
+    pdf.set_xy(15, 24)
+    pdf.multi_cell(
+        180,
+        4.8,
+        _pdf_safe_text(
+            "Imprima esta folha em escala 100% (tamanho real) em papel grosso ou leve à gráfica para cartão PVC.\n"
+            "Tamanho padrão CR80 (85,6 × 54 mm — mesmo tamanho de cartão de crédito). Código de barras Code 39 vetorial."
+        ),
+    )
+
+    # 2 cópias (Principal + Reserva) centralizadas na folha A4
+    card_x = (210.0 - 85.6) / 2.0
+    _draw_cr80_manager_badge(
+        pdf,
+        x=card_x,
+        y=46.0,
+        store_name=store_name,
+        user_nome=user.nome or user.username,
+        username=user.username,
+        role_label=role_label,
+        card_code=clean_code,
+        copy_caption="Via 1 — Crachá principal (85,6 × 54 mm · recorte nas marcas)",
+    )
+    _draw_cr80_manager_badge(
+        pdf,
+        x=card_x,
+        y=124.0,
+        store_name=store_name,
+        user_nome=user.nome or user.username,
+        username=user.username,
+        role_label=role_label,
+        card_code=clean_code,
+        copy_caption="Via 2 — Cópia reserva para plastificar ou guardar no cofre",
+    )
+
+    # Dica de uso na parte inferior
+    pdf.set_draw_color(226, 232, 240)
+    pdf.line(15, 206, 195, 206)
+    pdf.set_text_color(71, 85, 105)
+    pdf.set_font("Helvetica", "B", 9)
+    pdf.set_xy(15, 211)
+    pdf.cell(180, 5, _pdf_safe_text("Como usar no Caixa:"), align="L")
+    pdf.set_font("Helvetica", "", 8.6)
+    pdf.set_xy(15, 217)
+    pdf.multi_cell(
+        180,
+        4.6,
+        _pdf_safe_text(
+            "1. Passe este crachá no mesmo leitor de código de barras usado nos produtos (no leitor principal ou na tela de desconto).\n"
+            "2. A leitura autoriza 1 único desconto sem desconectar o operador do caixa.\n"
+            "3. Caso perca o crachá, gere um novo em A Loja > Equipe & Usuários para invalidar este imediatamente."
+        ),
+    )
+
+    pdf_bytes = bytes(pdf.output())
+    safe_user = re.sub(r"[^a-zA-Z0-9_-]", "_", user.username or "gerente")
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="cracha_{safe_user}.pdf"'},
+    )

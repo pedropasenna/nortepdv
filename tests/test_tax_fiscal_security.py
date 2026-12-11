@@ -428,3 +428,30 @@ def test_operator_cancel_without_manager_and_one_time_discount_card_auth(test_en
     assert len(disc_logs) >= 1
     assert "cartão do gerente" in disc_logs[0]["detalhes_legiveis"]
     assert disc_logs[0]["autorizado_por"] == "gerente"
+
+    # 10. Download do crachá em PDF vetorial (tamanho real CR80) — apenas Admin e código válido
+    r_pdf_ok = client.post(
+        f"/auth/usuarios/{gerente_user['id']}/cartao-gerente/pdf",
+        headers=admin,
+        json={"card_code": "MGR-CARTAO-TESTE-99"},
+    )
+    assert r_pdf_ok.status_code == 200, r_pdf_ok.text
+    assert r_pdf_ok.headers["content-type"].startswith("application/pdf")
+    assert r_pdf_ok.content.startswith(b"%PDF-")
+    assert len(r_pdf_ok.content) > 1000
+
+    # Código não vinculado retorna 400
+    r_pdf_wrong = client.post(
+        f"/auth/usuarios/{gerente_user['id']}/cartao-gerente/pdf",
+        headers=admin,
+        json={"card_code": "MGR-CODIGO-ERRADO"},
+    )
+    assert r_pdf_wrong.status_code == 400
+
+    # Operador/Gerente não podem baixar PDF administrativo
+    r_pdf_forbidden = client.post(
+        f"/auth/usuarios/{gerente_user['id']}/cartao-gerente/pdf",
+        headers=gerente,
+        json={"card_code": "MGR-CARTAO-TESTE-99"},
+    )
+    assert r_pdf_forbidden.status_code == 403
