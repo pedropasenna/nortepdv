@@ -164,14 +164,18 @@ def test_security_manager_override_audit_log_and_sqlite_backup(test_env):
         json={"nome": "Cafe Espresso", "custo_atual": 3.0, "preco_venda": 10.0, "estoque_atual": 10},
     ).json()
 
-    # Operador não visualiza custo diretamente em GET /produtos nem em /custo sem credenciais de gerente
+    # Operador não visualiza custo diretamente em GET /produtos nem em /custo (inclusive rejeita senha em query string)
     prod_op = client.get(f"/produtos/{prod['id']}", headers=operador).json()
     assert prod_op["custo_atual"] is None
     assert client.get(f"/produtos/{prod['id']}/custo", headers=operador).status_code == 403
-    custo_ok = client.get(
-        f"/produtos/{prod['id']}/custo?manager_username=gerente&manager_password=gerente123",
-        headers=operador,
+    assert (
+        client.get(
+            f"/produtos/{prod['id']}/custo?manager_username=gerente&manager_password=gerente123",
+            headers=operador,
+        ).status_code
+        == 403
     )
+    custo_ok = client.get(f"/produtos/{prod['id']}/custo", headers=gerente)
     assert custo_ok.status_code == 200
     assert custo_ok.json()["custo_atual"] == 3.0
 

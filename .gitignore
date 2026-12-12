@@ -16,6 +16,9 @@ data/*.db-wal
 data/xml/*.xml
 data/danfe/*.pdf
 data/backups/*.db
+data/.secret_key
+data/*.pid
+data/certs/*
 
 # Ambiente / IDE
 .env

@@ -13,12 +13,16 @@ ALLOWED_PAYMENT_FORMS = {"DINHEIRO", "PIX", "DEBITO", "CREDITO", "VALE"}
 
 
 class OpenCashRequest(BaseModel):
-    valor_inicial: float = Field(..., ge=0)
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    valor_inicial: float = Field(..., ge=0, le=1e9)
     operador: str | None = None
 
 
 class CloseCashRequest(BaseModel):
-    valor_contado: float = Field(..., ge=0)
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    valor_contado: float = Field(..., ge=0, le=1e9)
     sessao_id: int | None = None
     confirmar_diferenca: bool = False
 
@@ -41,25 +45,29 @@ class CloseCashResponse(CashSessionOut):
     vendas_dinheiro: float | None = None
     total_suprimentos: float | None = None
     total_sangrias: float | None = None
-    total_vendas: float
+    total_vendas: float | None = None
     quantidade_vendas: int
     por_forma_pagamento: dict[str, float]
     fechamento_cego: bool = False
 
 
 class SaleItemIn(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     produto_id: int | None = None
     descricao_avulsa: str | None = Field(default=None, max_length=200)
     ncm_avulso: str | None = Field(default=None, max_length=20)
-    custo_unitario_avulso: float | None = Field(default=None, ge=0)
-    quantidade: float = Field(..., gt=0)
-    preco_unitario: float | None = Field(default=None, ge=0)
-    desconto_item: float = Field(default=0.0, ge=0)
+    custo_unitario_avulso: float | None = Field(default=None, ge=0, le=1e9)
+    quantidade: float = Field(..., gt=0, le=1e6)
+    preco_unitario: float | None = Field(default=None, ge=0, le=1e9)
+    desconto_item: float = Field(default=0.0, ge=0, le=1e9)
 
 
 class SalePaymentIn(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     forma: str = Field(..., min_length=1, max_length=30)
-    valor: float = Field(..., gt=0)
+    valor: float = Field(..., gt=0, le=1e9)
     parcelas: int = Field(default=1, ge=1, le=24)
 
     @field_validator("forma")
@@ -76,6 +84,8 @@ class SalePaymentIn(BaseModel):
 
 
 class SaleCreateRequest(ManagerAuthFields):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     sessao_id: int | None = None
     customer_id: int | None = None
     client_sale_id: str | None = Field(default=None, max_length=80)
@@ -95,7 +105,7 @@ class SaleItemOut(BaseModel):
     batch_id: int | None
     quantidade: float
     preco_unitario: float
-    custo_unitario: float
+    custo_unitario: float | None = None
     desconto_item: float
     cancelado: bool
     motivo_cancelamento: str | None
@@ -121,6 +131,7 @@ class SaleOut(BaseModel):
     data: datetime
     subtotal: float
     desconto_geral_pct: float
+    desconto_total: float = 0.0
     total: float
     troco: float = 0.0
     status: str
@@ -158,24 +169,30 @@ class CancelReasonRequest(ManagerAuthFields):
 
 
 class CartCancelItemIn(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     produto_id: int | None = None
     produto_nome: str = Field(..., min_length=1, max_length=200)
-    quantidade: float = Field(default=1.0, gt=0)
-    valor: float = Field(default=0.0, ge=0)
+    quantidade: float = Field(default=1.0, gt=0, le=1e6)
+    valor: float = Field(default=0.0, ge=0, le=1e9)
 
 
 class CartCancelAuditRequest(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     tipo: str = Field(default="ITEM", pattern="^(ITEM|CARRINHO)$")
     motivo: str = Field(..., min_length=3, max_length=255)
     produto_id: int | None = None
     produto_nome: str | None = Field(default=None, max_length=200)
-    quantidade: float | None = Field(default=None, gt=0)
-    valor: float | None = Field(default=None, ge=0)
+    quantidade: float | None = Field(default=None, gt=0, le=1e6)
+    valor: float | None = Field(default=None, ge=0, le=1e9)
     itens: list[CartCancelItemIn] = Field(default_factory=list)
 
 
 class CashMovementRequest(ManagerAuthFields):
-    valor: float = Field(..., gt=0)
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    valor: float = Field(..., gt=0, le=1e9)
     motivo: str = Field(..., min_length=3, max_length=255)
     sessao_id: int | None = None
 

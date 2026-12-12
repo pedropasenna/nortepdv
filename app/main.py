@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import math
 from contextlib import asynccontextmanager
+from typing import Any
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.auth import seed_default_users
-from app.config import IS_PRODUCTION, STATIC_DIR, ensure_directories
+from app.config import CORS_ORIGINS, IS_PRODUCTION, SEED_DEFAULT_USERS, STATIC_DIR, ensure_directories
 from app.database import SessionLocal, init_db
 from app.routes import (
     accountant,
@@ -37,7 +40,8 @@ async def lifespan(_app: FastAPI):
     init_db()
     db = SessionLocal()
     try:
-        seed_default_users(db)
+        if SEED_DEFAULT_USERS:
+            seed_default_users(db)
         seed_store_and_fiscal_defaults(db)
     finally:
         db.close()
@@ -56,16 +60,39 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=CORS_ORIGINS,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
 )
+
+
+def _sanitize_json_value(val: Any) -> Any:
+    if isinstance(val, float) and (math.isnan(val) or math.isinf(val)):
+        return str(val)
+    if isinstance(val, BaseException):
+        return str(val)
+    if isinstance(val, dict):
+        return {k: _sanitize_json_value(v) for k, v in val.items()}
+    if isinstance(val, (list, tuple)):
+        return [_sanitize_json_value(v) for v in val]
+    if isinstance(val, (str, int, float, bool)) or val is None:
+        return val
+    return str(val)
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(_request: Request, exc: RequestValidationError):
+    """Sanitiza NaN/Infinity em erros de validação Pydantic para retornar 422 limpo (sem crash 500)."""
+    return JSONResponse(
+        status_code=422,
+        content={"detail": _sanitize_json_value(exc.errors())},
+    )
 
 
 @app.get("/health", tags=["Sistema"])
 def health():
-    return {"status": "ok"}
+    return {"status": "ok", "app": "NortePDV"}
 
 
 # Registro das rotas de todas as seções

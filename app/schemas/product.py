@@ -5,16 +5,18 @@ from __future__ import annotations
 from datetime import date, datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.schemas.auth import ManagerAuthFields
 
 
 class BatchCreate(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     codigo_lote: str = Field(..., min_length=1, max_length=80)
-    quantidade: float = Field(..., gt=0)
+    quantidade: float = Field(..., gt=0, le=1e9)
     data_validade: date
-    custo_unitario: float = Field(..., ge=0)
+    custo_unitario: float = Field(..., ge=0, le=1e9)
 
 
 class BatchOut(BaseModel):
@@ -25,7 +27,7 @@ class BatchOut(BaseModel):
     codigo_lote: str
     quantidade: float
     data_validade: date
-    custo_unitario: float
+    custo_unitario: float | None = None
     preco_promocional: float | None
     promocao_ativa: bool
     status: str
@@ -34,6 +36,8 @@ class BatchOut(BaseModel):
 
 
 class ProductCreate(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     nome: str = Field(..., min_length=1, max_length=200)
     ean: str | None = Field(default=None, max_length=32)
     codigo_interno: str | None = Field(default=None, max_length=50)
@@ -42,14 +46,14 @@ class ProductCreate(BaseModel):
     origem: str = Field(default="0", max_length=2)
     ibs_cbs_cst: str | None = Field(default=None, max_length=10)
     c_class_trib: str | None = Field(default=None, max_length=20)
-    custo_atual: float = Field(default=0.0, ge=0)
-    preco_venda: float = Field(..., ge=0)
-    preco_promocional: float | None = Field(default=None, ge=0)
+    custo_atual: float = Field(default=0.0, ge=0, le=1e9)
+    preco_venda: float = Field(..., ge=0, le=1e9)
+    preco_promocional: float | None = Field(default=None, gt=0, le=1e9)
     fator_piso: float = Field(default=0.7, gt=0, le=2.0)
     categoria: str = Field(default="Geral", max_length=100)
     unidade: str = Field(default="UN", max_length=20)
-    estoque_minimo: float = Field(default=0.0, ge=0)
-    estoque_atual: float = Field(default=0.0, ge=0)
+    estoque_minimo: float = Field(default=0.0, ge=0, le=1e9)
+    estoque_atual: float = Field(default=0.0, ge=0, le=1e9)
     tipo_produto: Literal["CONSUMO_IMEDIATO", "PREPARO"] = "CONSUMO_IMEDIATO"
     status: Literal["ATIVO", "PENDENTE_REVISAO", "INATIVO"] = "ATIVO"
     fiscal_group_id: int | None = None
@@ -58,8 +62,16 @@ class ProductCreate(BaseModel):
     data_validade_inicial: date | None = None
     codigo_lote_inicial: str | None = None
 
+    @model_validator(mode="after")
+    def _validate_promo_price(self):
+        if self.preco_promocional is not None and self.preco_venda > 0 and self.preco_promocional >= self.preco_venda:
+            raise ValueError("Preço promocional deve ser menor que o preço de venda normal.")
+        return self
+
 
 class ProductUpdate(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     nome: str | None = Field(default=None, min_length=1, max_length=200)
     ean: str | None = Field(default=None, max_length=32)
     codigo_interno: str | None = Field(default=None, max_length=50)
@@ -68,13 +80,13 @@ class ProductUpdate(BaseModel):
     origem: str | None = Field(default=None, max_length=2)
     ibs_cbs_cst: str | None = Field(default=None, max_length=10)
     c_class_trib: str | None = Field(default=None, max_length=20)
-    custo_atual: float | None = Field(default=None, ge=0)
-    preco_venda: float | None = Field(default=None, ge=0)
-    preco_promocional: float | None = Field(default=None, ge=0)
+    custo_atual: float | None = Field(default=None, ge=0, le=1e9)
+    preco_venda: float | None = Field(default=None, ge=0, le=1e9)
+    preco_promocional: float | None = Field(default=None, gt=0, le=1e9)
     fator_piso: float | None = Field(default=None, gt=0, le=2.0)
     categoria: str | None = Field(default=None, max_length=100)
     unidade: str | None = Field(default=None, max_length=20)
-    estoque_minimo: float | None = Field(default=None, ge=0)
+    estoque_minimo: float | None = Field(default=None, ge=0, le=1e9)
     tipo_produto: Literal["CONSUMO_IMEDIATO", "PREPARO"] | None = None
     status: Literal["ATIVO", "PENDENTE_REVISAO", "INATIVO"] | None = None
     fiscal_group_id: int | None = None
@@ -116,10 +128,12 @@ class ProductOut(BaseModel):
 
 
 class StockAdjustmentRequest(ManagerAuthFields):
-    quantidade: float = Field(..., description="Delta positivo (entrada) ou negativo (saída)")
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    quantidade: float = Field(..., ge=-1e9, le=1e9, description="Delta positivo (entrada) ou negativo (saída)")
     motivo: str = Field(..., min_length=3, max_length=255)
     batch_id: int | None = None
-    custo_unitario: float | None = Field(default=None, ge=0)
+    custo_unitario: float | None = Field(default=None, ge=0, le=1e9)
 
 
 class KardexEntryOut(BaseModel):

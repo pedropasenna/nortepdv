@@ -5,6 +5,7 @@ e Fechamento Contábil Mensal com trava contra edições retroativas (Relatório
 from __future__ import annotations
 
 import calendar
+import calendar
 from datetime import date, datetime
 from typing import Any
 
@@ -123,13 +124,22 @@ def compute_employee_monthly_cost(emp: Employee, regime: str, anexo: str = "I") 
     }
 
 
-def get_payroll_summary(db: Session, include_inactive: bool = False) -> dict[str, Any]:
+def get_payroll_summary(
+    db: Session,
+    include_inactive: bool = False,
+    *,
+    competencia_ano: int | None = None,
+    competencia_mes: int | None = None,
+) -> dict[str, Any]:
     """Resumo completo da folha (funcionários um a um, pró-labore, encargos, provisões férias/13º e alertas)."""
     st = get_or_create_store_settings(db)
     query = db.query(Employee).order_by(Employee.ativo.desc(), Employee.tipo.asc(), Employee.nome.asc())
     if not include_inactive:
         query = query.filter(Employee.ativo.is_(True))
     rows = query.all()
+    if competencia_ano is not None and competencia_mes is not None:
+        fim_comp = date(competencia_ano, competencia_mes, calendar.monthrange(competencia_ano, competencia_mes)[1])
+        rows = [e for e in rows if e.data_admissao is None or e.data_admissao <= fim_comp]
 
     itens = [compute_employee_monthly_cost(e, st.regime_tributario, st.anexo_padrao) for e in rows]
     ativos = [it for it in itens if it["ativo"]]
@@ -172,6 +182,7 @@ def get_payroll_summary(db: Session, include_inactive: bool = False) -> dict[str
         "total_vale_transporte": total_vt,
         "total_inss_retido_socios": total_inss_retido,
         "custo_total_folha": custo_total_folha,
+        "custo_total_empresa": custo_total_folha,
         "alertas": alertas,
         "funcionarios": itens,
     }

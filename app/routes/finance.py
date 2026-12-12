@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+import calendar
 from datetime import date
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import case, func, update
 from sqlalchemy.orm import Session
 
 from app.auth import get_current_user, require_permission
 from app.database import get_db
-from app.models.finance import Expense, Payable, PayableStatus, Supplier
-from app.models.payroll import Employee
+from app.models.finance import Expense, Payable, PayablePayment, PayableStatus, Supplier
+from app.models.nfe import ImportedNFe
+from app.models.payroll import AccountingPeriodClose, Employee
 from app.models.user import User
 from app.services.audit_service import log_audit
 from app.services.payroll_service import assert_period_open, get_payroll_summary
@@ -97,6 +100,14 @@ def delete_supplier(
     supplier = db.query(Supplier).filter(Supplier.id == supplier_id).first()
     if supplier is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Fornecedor não encontrado.")
+    has_exp = db.query(Expense).filter(Expense.fornecedor_id == supplier_id).first() is not None
+    has_pay = db.query(Payable).filter(Payable.fornecedor_id == supplier_id).first() is not None
+    has_nfe = db.query(ImportedNFe).filter(ImportedNFe.fornecedor_id == supplier_id).first() is not None
+    if has_exp or has_pay or has_nfe:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Não é possível excluir este fornecedor porque existem despesas, contas a pagar ou NF-es vinculadas.",
+        )
     db.delete(supplier)
     db.commit()
 
@@ -123,6 +134,8 @@ def create_expense(
     current_user: User = Depends(get_current_user),
 ):
     assert_period_open(db, payload.data_vencimento, "despesa")
+    if payload.data_pagamento is not None:
+        assert_period_open(db, payload.data_pagamento, "pagamento de despesa")
     expense = Expense(
         descricao=payload.descricao,
         categoria=payload.categoria,
@@ -149,10 +162,48 @@ def create_expense(
             status=PayableStatus.PAGO.value if is_paid else PayableStatus.ABERTO.value,
         )
         db.add(payable)
+        db.flush()
+        if is_paid and payload.data_pagamento is not None:
+            db.add(
+                PayablePayment(
+                    payable_id=payable.id,
+                    valor_pago=expense.valor,
+                    data_pagamento=payload.data_pagamento,
+                )
+            )
 
     db.commit()
     db.refresh(expense)
     return expense
+
+
+def _assert_expense_periods_open(db: Session, expense: Expense, operacao: str) -> None:
+    assert_period_open(db, expense.data_vencimento, operacao)
+    if expense.data_pagamento is not None:
+        assert_period_open(db, expense.data_pagamento, operacao)
+    for pay in db.query(Payable).filter(Payable.expense_id == expense.id).all():
+        assert_period_open(db, pay.data_vencimento, operacao)
+        if pay.data_pagamento is not None:
+            assert_period_open(db, pay.data_pagamento, operacao)
+        for pp in db.query(PayablePayment).filter(PayablePayment.payable_id == pay.id).all():
+            assert_period_open(db, pp.data_pagamento, f"{operacao} (baixa vinculada em competência fechada)")
+
+
+def _assert_payroll_periods_open(db: Session, admissao: date | None, operacao: str) -> None:
+    ref_adm = admissao or date.today()
+    assert_period_open(db, ref_adm, operacao)
+    assert_period_open(db, date.today(), operacao)
+    closed_rows = db.query(AccountingPeriodClose).filter(AccountingPeriodClose.fechado.is_(True)).all()
+    for cl in closed_rows:
+        last_day = calendar.monthrange(cl.ano, cl.mes)[1]
+        if date(cl.ano, cl.mes, last_day) >= ref_adm:
+            raise HTTPException(
+                status_code=status.HTTP_423_LOCKED,
+                detail=(
+                    f"Operação bloqueada ({operacao}): alteraria retroativamente a folha/DRE da competência "
+                    f"fechada {cl.mes:02d}/{cl.ano}. Reabra o mês na área do Contador antes de modificar."
+                ),
+            )
 
 
 @router.put("/despesas/{expense_id}", response_model=ExpenseOut)
@@ -166,7 +217,13 @@ def update_expense(
     expense = db.query(Expense).filter(Expense.id == expense_id).first()
     if expense is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Despesa não encontrada.")
-    for field, val in payload.model_dump(exclude_unset=True).items():
+    _assert_expense_periods_open(db, expense, "alteração de despesa")
+    updates = payload.model_dump(exclude_unset=True)
+    if updates.get("data_vencimento") is not None:
+        assert_period_open(db, updates["data_vencimento"], "alteração de despesa")
+    if updates.get("data_pagamento") is not None:
+        assert_period_open(db, updates["data_pagamento"], "pagamento de despesa")
+    for field, val in updates.items():
         setattr(expense, field, val)
     db.commit()
     db.refresh(expense)
@@ -183,6 +240,7 @@ def delete_expense(
     expense = db.query(Expense).filter(Expense.id == expense_id).first()
     if expense is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Despesa não encontrada.")
+    _assert_expense_periods_open(db, expense, "exclusão de despesa")
     db.delete(expense)
     db.commit()
 
@@ -209,6 +267,7 @@ def create_payable(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    assert_period_open(db, payload.data_vencimento, "conta a pagar")
     payable = Payable(
         expense_id=payload.expense_id,
         fornecedor_id=payload.fornecedor_id,
@@ -237,19 +296,64 @@ def pay_payable(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Conta a pagar não encontrada.")
     if payable.status == PayableStatus.PAGO.value:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Conta já quitada.")
+    if payable.status == PayableStatus.CANCELADO.value:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Conta cancelada não pode receber baixa.")
 
     restante = round(payable.valor_original - payable.valor_pago, 2)
     valor_baixar = round(payload.valor_pago, 2) if payload.valor_pago is not None else restante
+    if valor_baixar <= 0:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Valor da baixa deve ser positivo.")
+    if valor_baixar > restante + 0.01:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Valor da baixa (R$ {valor_baixar:.2f}) excede o saldo em aberto (R$ {restante:.2f}).",
+        )
     data_pgto = payload.data_pagamento or date.today()
+    assert_period_open(db, data_pgto, "baixa de conta a pagar")
 
-    payable.valor_pago = round(payable.valor_pago + valor_baixar, 2)
-    payable.data_pagamento = data_pgto
-    if payable.valor_pago + 0.01 >= payable.valor_original:
-        payable.status = PayableStatus.PAGO.value
-        if payable.expense is not None:
-            payable.expense.data_pagamento = data_pgto
-    else:
-        payable.status = PayableStatus.PARCIAL.value
+    # UPDATE condicional atômico no banco evita TOCTOU / dupla baixa concorrente no Livro Caixa
+    novo_valor_expr = func.round(
+        case(
+            (Payable.valor_pago + valor_baixar > Payable.valor_original, Payable.valor_original),
+            else_=Payable.valor_pago + valor_baixar,
+        ),
+        2,
+    )
+    novo_status_expr = case(
+        (novo_valor_expr + 0.01 >= Payable.valor_original, PayableStatus.PAGO.value),
+        else_=PayableStatus.PARCIAL.value,
+    )
+    res_upd = db.execute(
+        update(Payable)
+        .where(
+            Payable.id == payable.id,
+            Payable.status.notin_([PayableStatus.PAGO.value, PayableStatus.CANCELADO.value]),
+            (Payable.valor_original - Payable.valor_pago) + 0.01 >= valor_baixar,
+        )
+        .values(
+            valor_pago=novo_valor_expr,
+            data_pagamento=data_pgto,
+            status=novo_status_expr,
+        )
+    )
+    if (res_upd.rowcount or 0) != 1:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Saldo desta conta a pagar foi alterado por outra operação concorrente. Atualize a tela e tente novamente.",
+        )
+
+    db.add(
+        PayablePayment(
+            payable_id=payable.id,
+            valor_pago=valor_baixar,
+            data_pagamento=data_pgto,
+        )
+    )
+    db.flush()
+    db.refresh(payable)
+    if payable.status == PayableStatus.PAGO.value and payable.expense is not None:
+        payable.expense.data_pagamento = data_pgto
 
     db.commit()
     db.refresh(payable)
@@ -260,12 +364,13 @@ def pay_payable(
 @router.get("/dre")
 @require_permission("FINANCEIRO")
 def dre_mensal(
-    ano: int = Query(default=date.today().year, ge=2000, le=2100),
-    mes: int = Query(default=date.today().month, ge=1, le=12),
+    ano: int | None = Query(default=None, ge=2000, le=2100),
+    mes: int | None = Query(default=None, ge=1, le=12),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    return get_dre(db, ano=ano, mes=mes)
+    hoje = date.today()
+    return get_dre(db, ano=ano if ano is not None else hoje.year, mes=mes if mes is not None else hoje.month)
 
 
 @router.get("/livro-caixa")
@@ -281,20 +386,24 @@ def livro_caixa(
 
 # --- FOLHA DE PAGAMENTO INDIVIDUAL (FUNCIONÁRIOS CLT + PRÓ-LABORE) ---
 class EmployeeCreateRequest(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     nome: str = Field(..., min_length=2, max_length=160)
     cargo: str = Field(default="Operador", max_length=120)
     tipo: Literal["CLT", "PRO_LABORE"] = "CLT"
-    salario_bruto: float = Field(..., ge=0)
-    vale_transporte: float = Field(default=0.0, ge=0)
+    salario_bruto: float = Field(..., ge=0, le=1e9)
+    vale_transporte: float = Field(default=0.0, ge=0, le=1e9)
     data_admissao: date | None = None
 
 
 class EmployeeUpdateRequest(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     nome: str | None = Field(default=None, min_length=2, max_length=160)
     cargo: str | None = Field(default=None, max_length=120)
     tipo: Literal["CLT", "PRO_LABORE"] | None = None
-    salario_bruto: float | None = Field(default=None, ge=0)
-    vale_transporte: float | None = Field(default=None, ge=0)
+    salario_bruto: float | None = Field(default=None, ge=0, le=1e9)
+    vale_transporte: float | None = Field(default=None, ge=0, le=1e9)
     data_admissao: date | None = None
     ativo: bool | None = None
 
@@ -316,13 +425,15 @@ def create_employee(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    data_adm = payload.data_admissao or date.today()
+    _assert_payroll_periods_open(db, data_adm, "cadastro de funcionário/sócio na folha")
     emp = Employee(
         nome=payload.nome.strip(),
         cargo=payload.cargo.strip() or "Operador",
         tipo=payload.tipo,
         salario_bruto=round(payload.salario_bruto, 2),
         vale_transporte=round(payload.vale_transporte, 2),
-        data_admissao=payload.data_admissao or date.today(),
+        data_admissao=data_adm,
         ativo=True,
     )
     db.add(emp)
@@ -349,7 +460,11 @@ def update_employee(
     emp = db.query(Employee).filter(Employee.id == employee_id).first()
     if emp is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Funcionário/sócio não encontrado.")
-    for field, val in payload.model_dump(exclude_unset=True).items():
+    _assert_payroll_periods_open(db, emp.data_admissao, "alteração de funcionário/sócio na folha")
+    updates = payload.model_dump(exclude_unset=True)
+    if updates.get("data_admissao") is not None:
+        _assert_payroll_periods_open(db, updates["data_admissao"], "alteração da data de admissão na folha")
+    for field, val in updates.items():
         setattr(emp, field, val)
     log_audit(
         db,
@@ -372,6 +487,7 @@ def deactivate_employee(
     emp = db.query(Employee).filter(Employee.id == employee_id).first()
     if emp is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Funcionário/sócio não encontrado.")
+    _assert_payroll_periods_open(db, emp.data_admissao, "desativação de funcionário/sócio na folha")
     emp.ativo = False
     db.commit()
     return get_payroll_summary(db, include_inactive=True)

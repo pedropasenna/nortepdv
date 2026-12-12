@@ -71,7 +71,10 @@ def _serialize_product(product: Product, can_view_cost: bool) -> ProductOut:
         fiscal_group_id=product.fiscal_group_id,
         vendido_por_peso=bool(product.vendido_por_peso or (product.unidade or "").upper() in ("KG", "G")),
         codigo_balanca=product.codigo_balanca,
-        batches=[BatchOut.model_validate(b) for b in product.batches],
+        batches=[
+            BatchOut.model_validate(b).model_copy(update={"custo_unitario": b.custo_unitario if can_view_cost else None})
+            for b in product.batches
+        ],
     )
 
 
@@ -251,8 +254,6 @@ def get_product(
 @require_permission("VISUALIZAR_CUSTO")
 def get_product_cost(
     produto_id: int,
-    manager_username: str | None = Query(default=None),
-    manager_password: str | None = Query(default=None),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -352,6 +353,14 @@ def update_product(
         if dup:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Código interno já utilizado.")
 
+    novo_preco_venda = updates.get("preco_venda", product.preco_venda)
+    novo_preco_promo = updates.get("preco_promocional", product.preco_promocional)
+    if novo_preco_promo is not None and novo_preco_venda > 0 and novo_preco_promo >= novo_preco_venda:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Preço promocional deve ser menor que o preço de venda normal.",
+        )
+
     for field, value in updates.items():
         setattr(product, field, value)
     if (product.unidade or "").upper() in ("KG", "G") and "vendido_por_peso" not in updates:
@@ -431,7 +440,7 @@ def post_stock_adjustment(
         "movement_id": movement.id,
         "produto_id": product.id,
         "estoque_atual": product.estoque_atual,
-        "quantidade": movement.quantidade,
+        "quantidade": round(payload.quantidade, 4),
         "motivo": movement.motivo,
     }
 

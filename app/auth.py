@@ -15,9 +15,66 @@ from typing import Any, Callable
 from fastapi import Depends, Header, HTTPException, status
 from sqlalchemy.orm import Session
 
-from app.config import SECRET_KEY, TOKEN_TTL_HOURS
+from app.config import LOGIN_LOCKOUT_MINUTES, LOGIN_MAX_ATTEMPTS, SECRET_KEY, TOKEN_TTL_HOURS
 from app.database import get_db
 from app.models.user import ManagerAuthGrant, User, UserRole
+
+# Controle em memória de tentativas falhas de cartão de gerente por solicitante (anti brute-force)
+_CARD_FAIL_TRACKER: dict[str, list[datetime]] = {}
+
+
+def _check_and_record_card_failure(db: Session, requester: User | None, *, record_failure: bool = False) -> None:
+    """Verifica/registra tentativas falhas de cartão do gerente (HTTP 429 após LOGIN_MAX_ATTEMPTS)."""
+    key = f"user:{requester.id}" if requester is not None else "anon"
+    now = datetime.now()
+    cutoff = now - timedelta(minutes=LOGIN_LOCKOUT_MINUTES)
+    recent = [ts for ts in _CARD_FAIL_TRACKER.get(key, []) if ts >= cutoff]
+    if len(recent) >= LOGIN_MAX_ATTEMPTS and not record_failure:
+        _CARD_FAIL_TRACKER[key] = recent
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=f"Muitas tentativas inválidas de cartão do gerente. Aguarde {LOGIN_LOCKOUT_MINUTES} minutos.",
+        )
+    if record_failure:
+        recent.append(now)
+        _CARD_FAIL_TRACKER[key] = recent
+        from app.services.audit_service import log_audit
+
+        log_audit(
+            db,
+            acao="LOGIN_FALHO",
+            detalhes={
+                "username": requester.username if requester else "desconhecido",
+                "motivo": "Cartão de gerente inválido",
+                "tentativas": len(recent),
+            },
+            user_id=requester.id if requester else None,
+            username=requester.username if requester else None,
+        )
+        db.commit()
+        if len(recent) >= LOGIN_MAX_ATTEMPTS:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=f"Muitas tentativas inválidas de cartão do gerente. Aguarde {LOGIN_LOCKOUT_MINUTES} minutos.",
+            )
+
+
+def _clear_card_failures(requester: User | None) -> None:
+    key = f"user:{requester.id}" if requester is not None else "anon"
+    _CARD_FAIL_TRACKER.pop(key, None)
+
+
+def invalidate_manager_grants(db: Session, manager_user_id: int) -> int:
+    """Invalida todas as autorizações pontuais ainda não utilizadas emitidas por um gerente."""
+    now = datetime.now()
+    return (
+        db.query(ManagerAuthGrant)
+        .filter(
+            ManagerAuthGrant.manager_user_id == manager_user_id,
+            ManagerAuthGrant.usado.is_(False),
+        )
+        .update({"usado": True, "usado_em": now}, synchronize_session=False)
+    )
 
 # Permissões por perfil (somente ADMIN tem acesso a tudo)
 ROLE_PERMISSIONS: dict[str, set[str]] = {
@@ -103,13 +160,10 @@ DEFAULT_MANAGER_CARDS: dict[str, str] = {
 
 
 def hash_manager_card(card_code: str) -> str:
-    """Gera hash determinístico HMAC-SHA256 do código do cartão/crachá do gerente."""
+    """Gera hash determinístico PBKDF2-HMAC-SHA256 do código do cartão/crachá do gerente."""
     normalized = card_code.strip()
-    return hmac.new(
-        SECRET_KEY.encode("utf-8"),
-        f"manager_card:{normalized}".encode("utf-8"),
-        hashlib.sha256,
-    ).hexdigest()
+    salt = f"nortepdv_manager_card:{SECRET_KEY}".encode("utf-8")
+    return hashlib.pbkdf2_hmac("sha256", normalized.encode("utf-8"), salt, 60_000).hex()
 
 
 def mask_card_hint(card_code: str) -> str:
@@ -202,18 +256,88 @@ def seed_default_users(db: Session) -> None:
         db.commit()
 
 
-def authenticate_user(db: Session, username: str, password: str) -> User | None:
-    """Autentica um usuário ativo por username e senha."""
-    user = db.query(User).filter(User.username == username, User.ativo.is_(True)).first()
-    if user is None or not verify_password(password, user.password_hash):
+def authenticate_user(
+    db: Session,
+    username: str,
+    password: str,
+    *,
+    enforce_lockout: bool = True,
+) -> User | None:
+    """Autentica um usuário ativo por username e senha, aplicando lockout anti força bruta."""
+    clean_user = (username or "").strip()
+    if not clean_user:
         return None
+    user = db.query(User).filter(User.username == clean_user).first()
+    now = datetime.now()
+    if enforce_lockout and user is not None and user.locked_until:
+        if user.locked_until > now:
+            remaining = max(1, int((user.locked_until - now).total_seconds() // 60) + 1)
+            from app.services.audit_service import log_audit
+
+            log_audit(
+                db,
+                acao="LOGIN_FALHO",
+                detalhes={"username": clean_user, "motivo": "Conta temporariamente bloqueada (força bruta)"},
+                user_id=user.id,
+                username=clean_user,
+            )
+            db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=f"Muitas tentativas inválidas. Aguarde {remaining} minuto(s) ou peça ao administrador para desbloquear.",
+            )
+        user.failed_login_attempts = 0
+        user.locked_until = None
+
+    if user is None or not user.ativo or not verify_password(password, user.password_hash):
+        if enforce_lockout:
+            motivo = "Usuário inexistente" if user is None else ("Conta inativa" if not user.ativo else "Senha incorreta")
+            tentativas = 0
+            bloqueado_ate = None
+            if user is not None and user.ativo:
+                user.failed_login_attempts = int(user.failed_login_attempts or 0) + 1
+                tentativas = user.failed_login_attempts
+                if user.failed_login_attempts >= LOGIN_MAX_ATTEMPTS:
+                    user.locked_until = now + timedelta(minutes=LOGIN_LOCKOUT_MINUTES)
+                    bloqueado_ate = user.locked_until.isoformat()
+            from app.services.audit_service import log_audit
+
+            log_audit(
+                db,
+                acao="LOGIN_FALHO",
+                detalhes={
+                    "username": clean_user,
+                    "motivo": motivo,
+                    "tentativas": tentativas,
+                    "bloqueado_ate": bloqueado_ate,
+                },
+                user_id=user.id if user else None,
+                username=clean_user,
+            )
+            db.commit()
+            if bloqueado_ate:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail=f"Conta bloqueada por {LOGIN_LOCKOUT_MINUTES} minutos após {LOGIN_MAX_ATTEMPTS} tentativas inválidas.",
+                )
+        return None
+
+    user.failed_login_attempts = 0
+    user.locked_until = None
     return user
 
 
-def authenticate_manager_by_card(db: Session, card_code: str) -> User | None:
+def authenticate_manager_by_card(
+    db: Session,
+    card_code: str,
+    *,
+    requester: User | None = None,
+) -> User | None:
     """Autentica um gerente/admin ativo pelo código escaneado do seu cartão de autorização."""
+    _check_and_record_card_failure(db, requester, record_failure=False)
     clean = (card_code or "").strip()
     if len(clean) < 4:
+        _check_and_record_card_failure(db, requester, record_failure=True)
         return None
     card_hash = hash_manager_card(clean)
     user = (
@@ -225,6 +349,17 @@ def authenticate_manager_by_card(db: Session, card_code: str) -> User | None:
         )
         .first()
     )
+    if user is None:
+        _check_and_record_card_failure(db, requester, record_failure=True)
+        return None
+    now = datetime.now()
+    if user.locked_until and user.locked_until > now:
+        remaining = max(1, int((user.locked_until - now).total_seconds() // 60) + 1)
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=f"Conta do gerente temporariamente bloqueada. Aguarde {remaining} minuto(s).",
+        )
+    _clear_card_failures(requester)
     return user
 
 
@@ -243,7 +378,7 @@ def create_manager_auth_grant(
     metodo = "SENHA"
 
     if manager_card_code and manager_card_code.strip():
-        manager = authenticate_manager_by_card(db, manager_card_code)
+        manager = authenticate_manager_by_card(db, manager_card_code, requester=requester)
         metodo = "CARTAO"
         if manager is None or not user_has_permission(manager, permission):
             raise HTTPException(
@@ -251,7 +386,7 @@ def create_manager_auth_grant(
                 detail="Cartão de gerente inválido, inativo ou sem permissão para autorizar.",
             )
     elif manager_username and manager_password:
-        manager = authenticate_user(db, manager_username.strip(), manager_password)
+        manager = authenticate_user(db, manager_username.strip(), manager_password, enforce_lockout=True)
         metodo = "SENHA"
         if manager is None or not user_has_permission(manager, permission):
             raise HTTPException(
@@ -289,7 +424,7 @@ def consume_manager_auth_tokens(
     tokens: list[str],
     required_count: int = 1,
 ) -> list[ManagerAuthGrant]:
-    """Valida e consome (uso único) tokens de autorização pontual de gerente."""
+    """Valida e consome atomicamente (uso único) tokens de autorização pontual de gerente."""
     unique_tokens = []
     seen = set()
     for t in tokens or []:
@@ -331,9 +466,38 @@ def consume_manager_auth_tokens(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Autorização do gerente não pertence a esta operação/operador.",
             )
+        # Revalida que o gerente autorizador segue ativo, desbloqueado e com a permissão exigida
+        mgr = db.query(User).filter(User.id == grant.manager_user_id, User.ativo.is_(True)).first()
+        if mgr is None or not user_has_permission(mgr, permission):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="O gerente que emitiu esta autorização não está mais ativo ou perdeu a permissão.",
+            )
+        if mgr.locked_until and mgr.locked_until > now:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="A conta do gerente autorizador está temporariamente bloqueada.",
+            )
         grants.append(grant)
 
+    # Consumo atômico condicional (evita race condition TOCTOU sob requisições simultâneas)
     for grant in grants:
+        updated = (
+            db.query(ManagerAuthGrant)
+            .filter(
+                ManagerAuthGrant.id == grant.id,
+                ManagerAuthGrant.usado.is_(False),
+                ManagerAuthGrant.expira_em >= now,
+                ManagerAuthGrant.requested_by_user_id == requester.id,
+                ManagerAuthGrant.permission == permission,
+            )
+            .update({"usado": True, "usado_em": now}, synchronize_session=False)
+        )
+        if updated != 1:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Esta autorização do gerente já foi consumida em outra operação.",
+            )
         grant.usado = True
         grant.usado_em = now
 
@@ -361,7 +525,7 @@ def verify_permission(
         return None
 
     if manager_card_code and manager_card_code.strip():
-        manager = authenticate_manager_by_card(db, manager_card_code)
+        manager = authenticate_manager_by_card(db, manager_card_code, requester=user)
         if manager is not None and user_has_permission(manager, permission):
             return manager.username
         raise HTTPException(
@@ -370,7 +534,7 @@ def verify_permission(
         )
 
     if manager_username and manager_password:
-        manager = authenticate_user(db, manager_username, manager_password)
+        manager = authenticate_user(db, manager_username, manager_password, enforce_lockout=True)
         if manager is not None and user_has_permission(manager, permission):
             return manager.username
         raise HTTPException(
@@ -401,7 +565,7 @@ def get_current_user(
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Usuário inativo ou inexistente.")
     token_tv = payload.get("tv")
     current_tv = int(getattr(user, "token_version", 1) or 1)
-    if token_tv is not None and int(token_tv) != current_tv:
+    if token_tv is None or int(token_tv) != current_tv:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Sessão encerrada após alteração de senha ou perfil. Faça login novamente.",
@@ -423,7 +587,7 @@ def get_optional_user(
         return None
     token_tv = payload.get("tv")
     current_tv = int(getattr(user, "token_version", 1) or 1)
-    if token_tv is not None and int(token_tv) != current_tv:
+    if token_tv is None or int(token_tv) != current_tv:
         return None
     return user
 

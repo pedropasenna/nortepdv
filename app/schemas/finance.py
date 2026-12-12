@@ -32,9 +32,11 @@ class SupplierOut(BaseModel):
 
 
 class ExpenseCreate(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     descricao: str = Field(..., min_length=2, max_length=255)
     categoria: str = Field(..., min_length=2, max_length=100)
-    valor: float = Field(..., gt=0)
+    valor: float = Field(..., gt=0, le=1e9)
     data_vencimento: date
     data_pagamento: date | None = None
     fornecedor_id: int | None = None
@@ -45,9 +47,11 @@ class ExpenseCreate(BaseModel):
 
 
 class ExpenseUpdate(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     descricao: str | None = Field(default=None, min_length=2, max_length=255)
     categoria: str | None = Field(default=None, min_length=2, max_length=100)
-    valor: float | None = Field(default=None, gt=0)
+    valor: float | None = Field(default=None, gt=0, le=1e9)
     data_vencimento: date | None = None
     data_pagamento: date | None = None
     fornecedor_id: int | None = None
@@ -70,15 +74,19 @@ class ExpenseOut(BaseModel):
 
 
 class PayableCreate(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     expense_id: int | None = None
     fornecedor_id: int | None = None
     numero_documento: str = Field(..., min_length=1, max_length=80)
-    valor_original: float = Field(..., gt=0)
+    valor_original: float = Field(..., gt=0, le=1e9)
     data_vencimento: date
 
 
 class PayablePayRequest(BaseModel):
-    valor_pago: float | None = Field(default=None, gt=0)
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    valor_pago: float | None = Field(default=None, gt=0, le=1e9)
     data_pagamento: date | None = None
 
 

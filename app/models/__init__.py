@@ -12,7 +12,7 @@ from app.models.cash import (
     SaleStatus,
 )
 from app.models.customer import CreditPayment, CreditReceivable, Customer, ReceivableStatus
-from app.models.finance import Expense, Payable, PayableStatus, Supplier
+from app.models.finance import Expense, Payable, PayablePayment, PayableStatus, Supplier
 from app.models.fiscal import FiscalDocStatus, FiscalDocument
 from app.models.nfe import ImportedNFe, ProductSupplierMapping
 from app.models.product import (

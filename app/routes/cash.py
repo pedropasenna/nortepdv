@@ -54,7 +54,10 @@ def post_abrir_caixa(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    operador = payload.operador or current_user.username
+    if user_has_permission(current_user, "GESTAO_OPERACAO") and payload.operador:
+        operador = payload.operador.strip() or current_user.username
+    else:
+        operador = current_user.username
     return open_cash_session(db, operador=operador, valor_inicial=payload.valor_inicial, user=current_user)
 
 
@@ -64,13 +67,11 @@ def get_sessao_atual(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """Retorna a sessão aberta atual sem expor o valor esperado (preserva fechamento cego)."""
-    session = (
-        db.query(CashSession)
-        .filter(CashSession.status == CashSessionStatus.ABERTO.value)
-        .order_by(CashSession.id.desc())
-        .first()
-    )
+    """Retorna a sessão aberta atual sem expor o valor esperado (preserva fechamento cego e isolamento por operador)."""
+    q = db.query(CashSession).filter(CashSession.status == CashSessionStatus.ABERTO.value)
+    if not user_has_permission(current_user, "GESTAO_OPERACAO"):
+        q = q.filter(CashSession.operador == current_user.username)
+    session = q.order_by(CashSession.id.desc()).first()
     if session is None:
         return {"aberta": False, "sessao": None}
     return {
@@ -165,7 +166,10 @@ def list_vendas(
     if not user_has_permission(current_user, "GESTAO_OPERACAO"):
         open_sess = (
             db.query(CashSession)
-            .filter(CashSession.status == CashSessionStatus.ABERTO.value)
+            .filter(
+                CashSession.status == CashSessionStatus.ABERTO.value,
+                CashSession.operador == current_user.username,
+            )
             .order_by(CashSession.id.desc())
             .first()
         )
@@ -175,7 +179,8 @@ def list_vendas(
     elif sessao_id is not None:
         query = query.filter(Sale.sessao_id == sessao_id)
     sales = query.order_by(Sale.id.desc()).limit(limit).all()
-    return [serialize_sale(db, s) for s in sales]
+    include_cost = user_has_permission(current_user, "VISUALIZAR_CUSTO")
+    return [serialize_sale(db, s, include_cost=include_cost) for s in sales]
 
 
 @router.get("/venda/{sale_id}", response_model=SaleOut)
@@ -188,7 +193,18 @@ def get_venda(
     sale = db.query(Sale).filter(Sale.id == sale_id).first()
     if sale is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Venda não encontrada.")
-    return serialize_sale(db, sale)
+    if not user_has_permission(current_user, "GESTAO_OPERACAO"):
+        sess = db.query(CashSession).filter(CashSession.id == sale.sessao_id).first()
+        if (
+            sess is None
+            or sess.status != CashSessionStatus.ABERTO.value
+            or sess.operador != current_user.username
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Operador só pode consultar vendas da sua própria sessão de caixa aberta.",
+            )
+    return serialize_sale(db, sale, include_cost=user_has_permission(current_user, "VISUALIZAR_CUSTO"))
 
 
 @router.post("/venda/{sale_id}/cancelar", response_model=SaleOut)
@@ -264,7 +280,7 @@ def post_suprimento(
 
 
 @router.get("/caixa/relatorio-dia")
-@require_permission("OPERAR_CAIXA")
+@require_permission("GESTAO_OPERACAO")
 def get_relatorio_dia(
     data: date | None = Query(default=None, description="AAAA-MM-DD (padrão: hoje)"),
     db: Session = Depends(get_db),

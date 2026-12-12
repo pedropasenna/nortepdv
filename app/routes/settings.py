@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 
@@ -65,6 +67,8 @@ class StorePublicOut(BaseModel):
 
 
 class StoreSettingsUpdate(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     nome_fantasia: str | None = Field(default=None, min_length=1, max_length=200)
     razao_social: str | None = Field(default=None, min_length=1, max_length=200)
     cnpj: str | None = Field(default=None, max_length=20)
@@ -78,7 +82,7 @@ class StoreSettingsUpdate(BaseModel):
     focus_ambiente: Literal["homologacao", "producao"] | None = None
     serie_nfce: int | None = Field(default=None, ge=1, le=999)
     serie_nfe: int | None = Field(default=None, ge=1, le=999)
-    faturamento_anterior_12m: float | None = Field(default=None, ge=0)
+    faturamento_anterior_12m: float | None = Field(default=None, ge=0, le=1e12)
     certificado_tipo: Literal["SIMULADOR", "A1", "A3"] | None = None
     certificado_validade: str | None = Field(default=None, max_length=30)
     csc_id: str | None = Field(default=None, max_length=20)
@@ -91,17 +95,23 @@ class StoreSettingsUpdate(BaseModel):
 
 
 class HistoricalRevenueItemIn(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     ano: int = Field(..., ge=2020, le=2035)
     mes: int = Field(..., ge=1, le=12)
-    valor: float = Field(..., ge=0)
+    valor: float = Field(..., ge=0, le=1e12)
     observacao: str | None = Field(default=None, max_length=200)
 
 
 class HistoricalRevenueBatchRequest(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     meses: list[HistoricalRevenueItemIn] = Field(..., min_length=1, max_length=24)
 
 
 class FiscalGroupCreate(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     nome: str = Field(..., min_length=2, max_length=160)
     descricao: str | None = Field(default=None, max_length=400)
     ramo: str = Field(default="Geral", max_length=60)
@@ -119,6 +129,8 @@ class FiscalGroupCreate(BaseModel):
 
 
 class FiscalGroupUpdate(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     nome: str | None = Field(default=None, min_length=2, max_length=160)
     descricao: str | None = Field(default=None, max_length=400)
     ramo: str | None = Field(default=None, max_length=60)
@@ -153,13 +165,7 @@ def get_loja_publico(db: Session = Depends(get_db)):
     return StorePublicOut(nome_fantasia=st.nome_fantasia, razao_social=st.razao_social)
 
 
-@router.get("/configuracoes/loja", response_model=StoreSettingsOut)
-def get_loja_settings(
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
-    """Retorna configurações da loja (exige autenticação; oculta dados fiscais sensíveis para Operador)."""
-    st = get_or_create_store_settings(db)
+def _serialize_store_settings(st: StoreSettings, current_user: User) -> StoreSettingsOut:
     out = StoreSettingsOut.model_validate(st)
     if not user_has_permission(current_user, "EMPRESA_FISCAL"):
         out.faturamento_anterior_12m = 0.0
@@ -167,6 +173,16 @@ def get_loja_settings(
     elif out.csc_token:
         out.csc_token = f"••••{out.csc_token[-4:]}" if len(out.csc_token) > 4 else "••••"
     return out
+
+
+@router.get("/configuracoes/loja", response_model=StoreSettingsOut)
+def get_loja_settings(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Retorna configurações da loja (exige autenticação; oculta dados fiscais sensíveis sem permissão)."""
+    st = get_or_create_store_settings(db)
+    return _serialize_store_settings(st, current_user)
 
 
 _EMPRESA_FISCAL_FIELDS = {
@@ -218,27 +234,88 @@ async def upload_certificado_a1(
     filename = Path(getattr(upload, "filename", "certificado.pfx") or "certificado.pfx").name
     if not filename.lower().endswith((".pfx", ".p12")):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="O certificado A1 deve ser um arquivo .pfx ou .p12.")
-    raw = await upload.read()
-    if len(raw) < 32:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Arquivo de certificado inválido ou vazio.")
+    MAX_CERT_BYTES = 512 * 1024
+    raw = await upload.read(MAX_CERT_BYTES + 1)
+    if len(raw) > MAX_CERT_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail="Arquivo de certificado A1 excede o tamanho máximo permitido (512 KB).",
+        )
+    if len(raw) < 32 or raw[0] != 0x30:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Arquivo de certificado A1 inválido (estrutura PKCS#12/ASN.1 corrompida ou vazia).",
+        )
+    senha_validada = False
+    try:
+        from cryptography.hazmat.primitives.serialization import pkcs12  # type: ignore
+    except ImportError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Biblioteca criptográfica indisponível no servidor para validar Certificado A1.",
+        ) from exc
+
+    try:
+        priv_key, cert_obj, _chain = pkcs12.load_key_and_certificates(
+            raw, senha.encode("utf-8") if senha else None
+        )
+        if cert_obj is None or priv_key is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="O arquivo PKCS#12 deve conter o certificado digital e a chave privada A1 válidos.",
+            )
+        not_after = getattr(cert_obj, "not_valid_after_utc", None) or getattr(cert_obj, "not_valid_after", None)
+        if not_after is not None:
+            not_after_utc = not_after if not_after.tzinfo is not None else not_after.replace(tzinfo=timezone.utc)
+            if not_after_utc < datetime.now(timezone.utc):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Certificado A1 expirado em {not_after_utc.date().isoformat()}. Envie um certificado válido.",
+                )
+            if not validade:
+                validade = not_after_utc.date().isoformat()
+        senha_validada = True
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Certificado A1 inválido ou senha incorreta (falha ao abrir o arquivo PKCS#12).",
+        ) from exc
     dest = cert_dir / "certificado_a1.pfx"
     dest.write_bytes(raw)
+    try:
+        os.chmod(dest, 0o600)
+    except OSError:
+        pass
 
     st = get_or_create_store_settings(db)
     st.certificado_tipo = "A1"
     st.certificado_arquivo = filename
-    st.certificado_senha_definida = bool(senha)
+    st.certificado_senha_definida = bool(senha) if not senha_validada else True
     if validade:
         st.certificado_validade = validade
     log_audit(
         db,
         acao="ATUALIZAR_CONFIG_LOJA",
-        detalhes={"certificado_tipo": "A1", "certificado_arquivo": filename, "senha_definida": bool(senha)},
+        detalhes={
+            "certificado_tipo": "A1",
+            "certificado_arquivo": filename,
+            "senha_definida": bool(senha),
+            "pkcs12_validado": senha_validada,
+        },
         user_id=current_user.id,
         username=current_user.username,
     )
     db.commit()
-    return {"ok": True, "certificado_arquivo": filename, "certificado_tipo": "A1", "certificado_senha_definida": bool(senha)}
+    return {
+        "ok": True,
+        "certificado_arquivo": filename,
+        "certificado_tipo": "A1",
+        "certificado_senha_definida": bool(st.certificado_senha_definida),
+        "certificado_validade": st.certificado_validade,
+        "pkcs12_validado": senha_validada,
+    }
 
 
 @router.get("/configuracoes/receita-historica")
@@ -315,6 +392,9 @@ def update_loja_settings(
                 detail=f"Acesso negado para o perfil '{current_user.role}'.",
             )
     st = get_or_create_store_settings(db)
+    # Ignora placeholder mascarado de csc_token caso reenviado pelo formulário
+    if "csc_token" in changes and isinstance(changes["csc_token"], str) and changes["csc_token"].strip().startswith("••••"):
+        changes.pop("csc_token", None)
     if "cnpj" in changes and changes["cnpj"] is not None:
         changes["cnpj"] = "".join(c for c in changes["cnpj"] if c.isdigit()) or st.cnpj
     if "uf" in changes and changes["uf"] is not None:
@@ -327,16 +407,20 @@ def update_loja_settings(
         from app.services.tax_intelligence_service import sync_fiscal_groups_to_regime
 
         sync_fiscal_groups_to_regime(db, st.regime_tributario, st.uf)
+    audit_changes = dict(changes)
+    if "csc_token" in audit_changes:
+        raw_csc = str(audit_changes["csc_token"] or "")
+        audit_changes["csc_token"] = f"••••{raw_csc[-4:]}" if len(raw_csc) > 4 else ("••••" if raw_csc else None)
     log_audit(
         db,
         acao="ATUALIZAR_CONFIG_LOJA",
-        detalhes=changes,
+        detalhes=audit_changes,
         user_id=current_user.id,
         username=current_user.username,
     )
     db.commit()
     db.refresh(st)
-    return st
+    return _serialize_store_settings(st, current_user)
 
 
 @router.get("/configuracoes/saude-fiscal")
@@ -417,10 +501,26 @@ def update_fiscal_group(
     if grp is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Grupo fiscal não encontrado.")
     data = payload.model_dump(exclude_unset=True)
+    if "nome" in data and data["nome"] is not None:
+        clean_nome = data["nome"].strip()
+        dup = db.query(FiscalGroup).filter(FiscalGroup.nome == clean_nome, FiscalGroup.id != group_id).first()
+        if dup is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Já existe outro grupo fiscal com este nome.",
+            )
+        data["nome"] = clean_nome
     if data.get("padrao"):
         db.query(FiscalGroup).filter(FiscalGroup.id != group_id).update({FiscalGroup.padrao: False})
     for field, val in data.items():
         setattr(grp, field, val)
+    log_audit(
+        db,
+        acao="ATUALIZAR_GRUPO_FISCAL",
+        detalhes={"grupo_id": grp.id, "nome": grp.nome, "campos": sorted(data.keys())},
+        user_id=current_user.id,
+        username=current_user.username,
+    )
     db.commit()
     db.refresh(grp)
     return {

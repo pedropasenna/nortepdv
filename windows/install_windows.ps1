@@ -14,24 +14,48 @@ $VbsStop = Join-Path $PSScriptRoot "Parar_NortePDV.vbs"
 Write-Host "=== Instalador do NortePDV para Windows ===" -ForegroundColor Cyan
 Write-Host "Pasta do sistema: $RootDir"
 
-# 1. Garante ambiente Python (.venv) e dependencias
-if (-not (Test-Path $VenvPython)) {
-    Write-Host "[1/4] Criando ambiente Python local (.venv)..." -ForegroundColor Yellow
+# 1. Garante ambiente Python (.venv) e dependencias (testa imports reais sem abortar no PS 5.1)
+$VenvReady = $false
+if (Test-Path $VenvPython) {
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    & $VenvPython -c "import fastapi, uvicorn, sqlalchemy, cryptography, defusedxml" 2>$null | Out-Null
+    $checkExit = $LASTEXITCODE
+    $ErrorActionPreference = $prevEap
+    if ($checkExit -eq 0) { $VenvReady = $true }
+}
+
+if (-not $VenvReady) {
+    Write-Host "[1/4] Preparando ambiente Python local (.venv) e dependencias..." -ForegroundColor Yellow
     $uvCmd = Get-Command uv -ErrorAction SilentlyContinue
     if ($uvCmd) {
-        & $uvCmd.Source venv (Join-Path $RootDir ".venv")
+        if (-not (Test-Path $VenvPython)) {
+            & $uvCmd.Source venv (Join-Path $RootDir ".venv")
+            if ($LASTEXITCODE -ne 0) { throw "Falha ao criar .venv com uv (exit $LASTEXITCODE)." }
+        }
         & $uvCmd.Source pip install --python $VenvPython -r (Join-Path $RootDir "requirements.txt")
+        if ($LASTEXITCODE -ne 0) { throw "Falha ao instalar dependencias com uv pip (exit $LASTEXITCODE)." }
     } else {
         $pyCmd = Get-Command python -ErrorAction SilentlyContinue
         if (-not $pyCmd) {
             throw "Python 3.11+ ou uv nao encontrado no PATH. Instale o Python em python.org e execute novamente."
         }
-        & $pyCmd.Source -m venv (Join-Path $RootDir ".venv")
+        if (-not (Test-Path $VenvPython)) {
+            & $pyCmd.Source -m venv (Join-Path $RootDir ".venv")
+            if ($LASTEXITCODE -ne 0) { throw "Falha ao criar .venv com python (exit $LASTEXITCODE)." }
+        }
         & $VenvPython -m pip install --upgrade pip
         & $VenvPython -m pip install -r (Join-Path $RootDir "requirements.txt")
+        if ($LASTEXITCODE -ne 0) { throw "Falha ao instalar dependencias com pip (exit $LASTEXITCODE)." }
     }
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    & $VenvPython -c "import fastapi, uvicorn, sqlalchemy, cryptography, defusedxml"
+    $verifyExit = $LASTEXITCODE
+    $ErrorActionPreference = $prevEap
+    if ($verifyExit -ne 0) { throw "Ambiente .venv incompleto apos instalacao." }
 } else {
-    Write-Host "[1/4] Ambiente Python (.venv) ja pronto." -ForegroundColor Green
+    Write-Host "[1/4] Ambiente Python (.venv) verificado e pronto." -ForegroundColor Green
 }
 
 # 2. Garante icone .ico
@@ -94,6 +118,9 @@ Write-Host "  - Inicio automatico:       $(Join-Path $StartupDir 'NortePDV.lnk')
 Write-Host "[4/4] Iniciando servidor local do NortePDV..." -ForegroundColor Yellow
 $LaunchMode = if ($SkipOpenApp) { "ServerOnly" } else { "App" }
 & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "launcher.ps1") -Mode $LaunchMode
+if ($LASTEXITCODE -ne 0) {
+    throw "Falha ao iniciar o servidor local do NortePDV (launcher.ps1 exit $LASTEXITCODE)."
+}
 
 Write-Host ""
 Write-Host "INSTALL_WINDOWS_OK" -ForegroundColor Green

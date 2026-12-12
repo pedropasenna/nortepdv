@@ -432,5 +432,7 @@ def test_operador_balcao_only_and_gestao_restricted_to_gerente_admin(test_env):
         },
     )
     assert r_sale.status_code == 201, r_sale.text
-    assert client.get("/caixa/relatorio-dia", headers=operador).status_code == 200
+    # Relatório do dia é restrito à gestão para preservar o fechamento cego do operador
+    assert client.get("/caixa/relatorio-dia", headers=operador).status_code == 403
+    assert client.get("/caixa/relatorio-dia", headers=gerente).status_code == 200
     assert client.post("/caixa/fechar", headers=operador, json={"valor_contado": 50.0}).status_code == 200

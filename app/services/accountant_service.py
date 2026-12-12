@@ -149,30 +149,43 @@ def calculate_inventory_book(db: Session, data_corte: date) -> dict[str, Any]:
     all_movs = db.query(StockMovement).order_by(StockMovement.data.asc(), StockMovement.id.asc()).all()
 
     delta_after: dict[int, float] = {}
-    hist_cost_acc: dict[int, tuple[float, float]] = {}  # produto_id -> (soma_valor, soma_qtd) até data_corte
+    batch_delta_after: dict[int, float] = {}
+    # Custo médio ponderado móvel cronológico até data_corte: produto_id -> (saldo_corrente, custo_medio_corrente)
+    moving_avg: dict[int, tuple[float, float]] = {}
     for m in all_movs:
-        if m.data > dt_corte_fim:
-            if m.tipo in (StockMovementType.ENTRADA.value, StockMovementType.DEVOLUCAO.value):
-                d = abs(m.quantidade)
-            elif m.tipo in (StockMovementType.SAIDA_VENDA.value, StockMovementType.PERDA.value):
-                d = -abs(m.quantidade)
-            else:
-                d = m.quantidade
-            delta_after[m.produto_id] = round(delta_after.get(m.produto_id, 0.0) + d, 4)
+        if m.tipo in (StockMovementType.ENTRADA.value, StockMovementType.DEVOLUCAO.value):
+            d = abs(m.quantidade)
+        elif m.tipo in (StockMovementType.SAIDA_VENDA.value, StockMovementType.PERDA.value):
+            d = -abs(m.quantidade)
         else:
-            if m.tipo == StockMovementType.ENTRADA.value and m.quantidade > 0 and (m.custo_unitario or 0.0) > 0:
-                val_prev, qty_prev = hist_cost_acc.get(m.produto_id, (0.0, 0.0))
-                hist_cost_acc[m.produto_id] = (
-                    val_prev + (abs(m.quantidade) * float(m.custo_unitario)),
-                    qty_prev + abs(m.quantidade),
-                )
+            d = m.quantidade
 
-    # Lotes vencidos na data de corte (separados do estoque regular)
-    all_batches = db.query(Batch).filter(Batch.quantidade > 0).all()
+        if m.data > dt_corte_fim:
+            delta_after[m.produto_id] = round(delta_after.get(m.produto_id, 0.0) + d, 4)
+            if m.batch_id is not None:
+                batch_delta_after[m.batch_id] = round(batch_delta_after.get(m.batch_id, 0.0) + d, 4)
+        else:
+            cur_qty, cur_cost = moving_avg.get(m.produto_id, (0.0, 0.0))
+            mov_cost = float(m.custo_unitario or 0.0)
+            if d > 0:
+                if mov_cost > 0:
+                    base_qty = max(0.0, cur_qty)
+                    new_cost = ((base_qty * cur_cost) + (d * mov_cost)) / (base_qty + d) if (base_qty + d) > 0 else mov_cost
+                    cur_cost = round(new_cost, 4)
+                cur_qty = round(cur_qty + d, 4)
+            else:
+                cur_qty = round(max(0.0, cur_qty + d), 4)
+            moving_avg[m.produto_id] = (cur_qty, cur_cost)
+
+    # Lotes vencidos NA DATA DE CORTE reconstruídos historicamente (sem usar saldo atual de hoje)
+    all_batches = db.query(Batch).all()
     vencido_by_prod: dict[int, float] = {}
     for b in all_batches:
-        if b.data_validade < data_corte or b.status == BatchStatus.DESCARTAR.value:
-            vencido_by_prod[b.produto_id] = round(vencido_by_prod.get(b.produto_id, 0.0) + float(b.quantidade), 4)
+        qtd_lote_na_data = round(max(0.0, float(b.quantidade or 0.0) - batch_delta_after.get(b.id, 0.0)), 4)
+        if qtd_lote_na_data <= 0:
+            continue
+        if b.data_validade < data_corte or (data_corte >= date.today() and b.status == BatchStatus.DESCARTAR.value):
+            vencido_by_prod[b.produto_id] = round(vencido_by_prod.get(b.produto_id, 0.0) + qtd_lote_na_data, 4)
 
     itens: list[dict[str, Any]] = []
     itens_vencidos: list[dict[str, Any]] = []
@@ -183,9 +196,9 @@ def calculate_inventory_book(db: Session, data_corte: date) -> dict[str, Any]:
         qtd_na_data = round(max(0.0, p.estoque_atual - delta_after.get(p.id, 0.0)), 4)
         if qtd_na_data <= 0:
             continue
-        # Custo médio histórico ponderado das entradas até a data de corte (fallback: custo_atual)
-        if p.id in hist_cost_acc and hist_cost_acc[p.id][1] > 0:
-            custo_unit = round(hist_cost_acc[p.id][0] / hist_cost_acc[p.id][1], 4)
+        # Custo médio ponderado móvel histórico até a data de corte (fallback: custo_atual)
+        if p.id in moving_avg and moving_avg[p.id][1] > 0:
+            custo_unit = round(moving_avg[p.id][1], 4)
             custo_origem = "HISTORICO"
         else:
             custo_unit = round(p.custo_atual, 4)

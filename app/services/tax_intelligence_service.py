@@ -74,6 +74,11 @@ def is_normal_regime(regime: str | None) -> bool:
     return (regime or "SIMPLES").strip().upper() in ("PRESUMIDO", "LUCRO_PRESUMIDO", "REAL", "LUCRO_REAL")
 
 
+def get_uf_icms_rate(uf: str | None) -> float:
+    """Retorna a alíquota modal interna de ICMS da UF informada (padrão 18%)."""
+    return float(UF_ICMS_MODAL.get((uf or "SP").strip().upper(), 18.0))
+
+
 def _digits(value: str | None) -> str:
     return "".join(ch for ch in (value or "") if ch.isdigit())
 
@@ -1000,6 +1005,9 @@ def get_monthly_tax_apuration(db: Session, *, ano: int, mes: int) -> dict[str, A
     simples_reparticao = None
 
     calc = TaxCalculator()
+    tributos_sobre_vendas = 0.0
+    irpj_csll_mes = 0.0
+    creditos_real_info: dict[str, Any] | None = None
     if regime == "MEI":
         mei_res = calc.calcular_mei(receita_mes=receita_bruta, atividade="COMERCIO", ano=ano)
         total_imposto_mes = mei_res["imposto"]
@@ -1024,6 +1032,7 @@ def get_monthly_tax_apuration(db: Session, *, ano: int, mes: int) -> dict[str, A
         das_segregado = round(max(0.0, das_bruto - reducao_st - reducao_mono_zero), 2)
         das_parcela_irpj = round(receita_bruta * aliq_ef * simples_reparticao.get("irpj", 0.055), 2)
         total_imposto_mes = das_segregado
+        tributos_sobre_vendas = das_segregado
         guias.append({
             "guia": f"DAS Simples Nacional (Anexo {st.anexo_padrao} · Faixa {simples_faixa})",
             "valor": das_segregado,
@@ -1034,22 +1043,130 @@ def get_monthly_tax_apuration(db: Session, *, ano: int, mes: int) -> dict[str, A
                 f"− Monofásico/Alíq. Zero ({pct_pis_cofins_faixa*100:.2f}% = R$ {reducao_mono_zero:.2f}) = R$ {das_segregado:.2f}."
             ),
         })
-    else:
-        # LUCRO PRESUMIDO ou LUCRO REAL — Tema 69 STF (exclui ICMS da base de PIS/COFINS)
+    elif regime == "REAL":
+        # LUCRO REAL — Não-cumulativo com créditos de NF-e de entrada e IRPJ/CSLL sobre LAIR real (R$ 0 em prejuízo)
         icms_sobre_pis_trib = (
             round(icms_debito * (vendas_tributadas_pis / max(receita_bruta - vendas_icms_st, 1.0)), 2)
             if (receita_bruta - vendas_icms_st) > 0
             else 0.0
         )
         base_pis_cofins = round(max(0.0, vendas_tributadas_pis - icms_sobre_pis_trib), 2)
-        if regime == "REAL":
-            pis = round(base_pis_cofins * 0.0165, 2)
-            cofins = round(base_pis_cofins * 0.076, 2)
-            aliq_pis_txt = "1,65% / 7,60% (não cumulativo)"
-        else:
-            pis = round(base_pis_cofins * 0.0065, 2)
-            cofins = round(base_pis_cofins * 0.03, 2)
-            aliq_pis_txt = "0,65% / 3,00% (cumulativo)"
+        pis_bruto = round(base_pis_cofins * 0.0165, 2)
+        cofins_bruto = round(base_pis_cofins * 0.076, 2)
+        credito_pis = round(min(pis_bruto, compras_com_nfe * 0.0165), 2)
+        credito_cofins = round(min(cofins_bruto, compras_com_nfe * 0.076), 2)
+        pis = round(max(0.0, pis_bruto - credito_pis), 2)
+        cofins = round(max(0.0, cofins_bruto - credito_cofins), 2)
+
+        aliq_icms_est = UF_ICMS_MODAL.get((st.uf or "SP").upper(), 18.0) / 100.0
+        credito_icms_est = round(min(icms_debito, compras_com_nfe * aliq_icms_est * 0.65), 2)
+        icms_liquido = round(max(0.0, icms_debito - credito_icms_est), 2)
+        tributos_sobre_vendas = round(pis + cofins + icms_liquido, 2)
+
+        from app.models.finance import Expense
+        from app.models.product import StockMovement, StockMovementType
+        from app.services.payroll_service import get_payroll_summary
+
+        cmv_mes = round(
+            sum(
+                float(it.custo_unitario or 0.0) * float(it.quantidade or 0.0)
+                for s in sales
+                for it in s.items
+                if not it.cancelado
+            ),
+            2,
+        )
+        from app.services.finance_service import is_excluded_from_operational_expenses
+
+        exps_mes = (
+            db.query(Expense)
+            .filter(Expense.data_vencimento >= dt_ini.date(), Expense.data_vencimento <= dt_fim.date())
+            .all()
+        )
+        desp_op_mes = round(
+            sum(
+                float(e.valor or 0.0)
+                for e in exps_mes
+                if not is_excluded_from_operational_expenses(e.categoria)
+            ),
+            2,
+        )
+        payroll_mes = get_payroll_summary(db, include_inactive=False, competencia_ano=ano, competencia_mes=mes)
+        folha_mes = round(float(payroll_mes.get("custo_total_folha") or 0.0), 2)
+        perdas_mes = round(
+            sum(
+                abs(float(m.quantidade or 0.0)) * float(m.custo_unitario or 0.0)
+                for m in db.query(StockMovement)
+                .filter(
+                    StockMovement.tipo == StockMovementType.PERDA.value,
+                    StockMovement.data >= dt_ini,
+                    StockMovement.data <= dt_fim,
+                )
+                .all()
+            ),
+            2,
+        )
+        lair_mes = round(receita_bruta - tributos_sobre_vendas - cmv_mes - desp_op_mes - folha_mes - perdas_mes, 2)
+        lucro_tributavel = max(0.0, lair_mes)
+        irpj_normal_m = round(lucro_tributavel * 0.15, 2)
+        irpj_adicional_m = round(max(0.0, lucro_tributavel - 20_000.0) * 0.10, 2)
+        irpj_mes = round(irpj_normal_m + irpj_adicional_m, 2)
+        csll_mes = round(lucro_tributavel * 0.09, 2)
+        irpj_csll_mes = round(irpj_mes + csll_mes, 2)
+        total_imposto_mes = round(tributos_sobre_vendas + irpj_csll_mes, 2)
+        creditos_real_info = {
+            "compras_nfe_base": compras_com_nfe,
+            "credito_pis": credito_pis,
+            "credito_cofins": credito_cofins,
+            "credito_icms_estimado": credito_icms_est,
+            "lair_mensal": lair_mes,
+            "prejuizo_fiscal": lair_mes < 0,
+        }
+
+        guias.append({
+            "guia": "DARF PIS/COFINS (Lucro Real — Não-Cumulativo)",
+            "valor": round(pis + cofins, 2),
+            "vencimento": _adjust_business_day(date(next_y, next_m, 25), backward=True).isoformat(),
+            "como_calculado": (
+                f"Débito PIS/COFINS (CST 01 − ICMS Tema 69) = R$ {pis_bruto + cofins_bruto:.2f} "
+                f"− Créditos s/ NF-e de entrada (R$ {compras_com_nfe:.2f} → R$ {credito_pis + credito_cofins:.2f}) "
+                f"= R$ {pis + cofins:.2f}."
+            ),
+        })
+        guias.append({
+            "guia": f"ICMS Estadual ({st.uf})",
+            "valor": icms_liquido,
+            "vencimento": _adjust_business_day(date(next_y, next_m, 15)).isoformat(),
+            "como_calculado": (
+                f"Débito ICMS R$ {icms_debito:.2f} − Crédito est. NF-e entrada R$ {credito_icms_est:.2f} = R$ {icms_liquido:.2f}."
+                + (" ATENÇÃO: Sem NF-e de entrada no mês." if sem_notas_entrada else "")
+            ),
+        })
+        guias.append({
+            "guia": "DARF IRPJ + CSLL (Lucro Real — sobre LAIR)",
+            "valor": irpj_csll_mes,
+            "vencimento": _adjust_business_day(date(next_y, next_m, calendar.monthrange(next_y, next_m)[1]), backward=True).isoformat(),
+            "como_calculado": (
+                f"LAIR do mês = R$ {lair_mes:,.2f}. "
+                + (
+                    "Prejuízo contábil no período: IRPJ e CSLL = R$ 0,00 (saldo compensável até 30% de lucros futuros)."
+                    if lair_mes <= 0
+                    else f"IRPJ (15% + adic. 10% > R$ 20k) = R$ {irpj_mes:,.2f} · CSLL (9%) = R$ {csll_mes:,.2f}."
+                )
+            ),
+        })
+    else:
+        # LUCRO PRESUMIDO — Cumulativo + Tema 69 STF + IRPJ/CSLL Trimestral (com adicional 10% > R$ 20k/mês)
+        icms_sobre_pis_trib = (
+            round(icms_debito * (vendas_tributadas_pis / max(receita_bruta - vendas_icms_st, 1.0)), 2)
+            if (receita_bruta - vendas_icms_st) > 0
+            else 0.0
+        )
+        base_pis_cofins = round(max(0.0, vendas_tributadas_pis - icms_sobre_pis_trib), 2)
+        pis = round(base_pis_cofins * 0.0065, 2)
+        cofins = round(base_pis_cofins * 0.03, 2)
+        aliq_pis_txt = "0,65% / 3,00% (cumulativo)"
+        tributos_sobre_vendas = round(pis + cofins + icms_debito, 2)
 
         guias.append({
             "guia": "DARF PIS/COFINS",
@@ -1075,7 +1192,7 @@ def get_monthly_tax_apuration(db: Session, *, ano: int, mes: int) -> dict[str, A
             ),
         })
 
-        # Apuração Trimestral de IRPJ e CSLL no Lucro Presumido (Erro #7)
+        # Apuração Trimestral de IRPJ e CSLL no Lucro Presumido
         trimestre = ((mes - 1) // 3) + 1
         mes_ini_t = (trimestre - 1) * 3 + 1
         mes_fim_t = mes_ini_t + 2
@@ -1129,10 +1246,12 @@ def get_monthly_tax_apuration(db: Session, *, ano: int, mes: int) -> dict[str, A
                 + (" · Pode dividir em até 3 quotas." if pode_parcelar_3x else " · Quota única.")
             ),
         })
-        # Provisão proporcional de IRPJ/CSLL do mês para o total mensal gerencial
-        irpj_mes_prov = round((receita_bruta * 0.08) * 0.15, 2)
+        # Provisão proporcional de IRPJ/CSLL do mês (incluindo adicional de 10% > R$ 20.000/mês)
+        base_irpj_mes = round(receita_bruta * 0.08, 2)
+        irpj_mes_prov = round(base_irpj_mes * 0.15 + max(0.0, base_irpj_mes - 20_000.0) * 0.10, 2)
         csll_mes_prov = round((receita_bruta * 0.12) * 0.09, 2)
-        total_imposto_mes = round(pis + cofins + icms_debito + irpj_mes_prov + csll_mes_prov, 2)
+        irpj_csll_mes = round(irpj_mes_prov + csll_mes_prov, 2)
+        total_imposto_mes = round(tributos_sobre_vendas + irpj_csll_mes, 2)
 
     return {
         "ano": ano,
@@ -1151,6 +1270,9 @@ def get_monthly_tax_apuration(db: Session, *, ano: int, mes: int) -> dict[str, A
         "compras_nfe_mes": compras_com_nfe,
         "sem_notas_entrada": sem_notas_entrada,
         "total_imposto_mes_estimado": round(total_imposto_mes, 2),
+        "tributos_sobre_vendas": round(tributos_sobre_vendas if regime != "MEI" else total_imposto_mes, 2),
+        "irpj_csll_mes": round(irpj_csll_mes, 2),
+        "creditos_lucro_real": creditos_real_info,
         "das_parcela_irpj": das_parcela_irpj,
         "simples_faixa": simples_faixa,
         "simples_aliquota_efetiva_pct": simples_aliquota_efetiva,

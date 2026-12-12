@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import date
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
 from app.auth import get_current_user, require_permission
@@ -131,12 +131,14 @@ def get_cruzamento_cartao_pix_notas(
 
 
 class AccountingCloseRequest(BaseModel):
-    ano: int
-    mes: int
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    ano: int = Field(..., ge=2000, le=2100)
+    mes: int = Field(..., ge=1, le=12)
     fechado: bool = True
-    comentario_contador: str | None = None
-    ajuste_dre_valor: float | None = None
-    ajuste_dre_descricao: str | None = None
+    comentario_contador: str | None = Field(default=None, max_length=1000)
+    ajuste_dre_valor: float | None = Field(default=None, ge=-1e12, le=1e12)
+    ajuste_dre_descricao: str | None = Field(default=None, max_length=300)
 
 
 @router.get("/fechamentos")

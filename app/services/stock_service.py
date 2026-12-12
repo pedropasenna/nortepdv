@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from fastapi import HTTPException, status
@@ -157,6 +157,9 @@ def create_product(db: Session, data: dict[str, Any]) -> Product:
 
     batch_id = None
     if estoque_inicial > 0:
+        from app.services.payroll_service import assert_period_open
+
+        assert_period_open(db, date.today(), "entrada de estoque inicial no cadastro de produto")
         if data_validade_inicial is not None:
             batch = Batch(
                 produto_id=product.id,
@@ -201,6 +204,23 @@ def add_batch(
     update_weighted_cost: bool = True,
 ) -> Batch:
     """Adiciona um novo lote ao produto, atualiza estoque e custo médio ponderado."""
+    from app.services.payroll_service import assert_period_open
+
+    assert_period_open(db, date.today(), "entrada manual de lote de estoque")
+    # Se o produto possuía saldo inicial sem lote, migra esse saldo para um lote inicial antes de incluir o novo lote
+    existing_batches_count = db.query(Batch).filter(Batch.produto_id == product.id).count()
+    if existing_batches_count == 0 and float(product.estoque_atual or 0.0) > 1e-9:
+        init_batch = Batch(
+            produto_id=product.id,
+            codigo_lote=f"LOTE-INICIAL-{product.id}",
+            quantidade=round(float(product.estoque_atual), 4),
+            data_validade=date.today() + timedelta(days=365),
+            custo_unitario=float(product.custo_atual or 0.0),
+            status=BatchStatus.ATIVO.value,
+        )
+        db.add(init_batch)
+        db.flush()
+
     if update_weighted_cost and (max(product.estoque_atual, 0.0) + quantidade) > 0:
         estoque_base = max(product.estoque_atual, 0.0)
         novo_custo = (estoque_base * product.custo_atual + quantidade * custo_unitario) / (estoque_base + quantidade)
@@ -246,7 +266,10 @@ def adjust_stock(
     username: str | None = None,
     autorizado_por: str | None = None,
 ) -> StockMovement:
-    """Executa ajuste manual de estoque com motivo obrigatório e trilha de auditoria."""
+    """Executa ajuste manual de estoque com motivo obrigatório, trava contábil e sincronia com lotes."""
+    from app.services.payroll_service import assert_period_open
+
+    assert_period_open(db, date.today(), "ajuste de estoque")
     if quantidade == 0:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Quantidade do ajuste deve ser diferente de zero.")
     if not motivo or len(motivo.strip()) < 3:
@@ -259,10 +282,16 @@ def adjust_stock(
             detail=f"Ajuste resultaria em estoque negativo ({novo_estoque}).",
         )
 
+    hoje = date.today()
     if batch_id is not None:
         batch = db.query(Batch).filter(Batch.id == batch_id, Batch.produto_id == product.id).first()
         if batch is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Lote não encontrado para este produto.")
+        if quantidade > 0 and batch.status in (BatchStatus.DESCARTADO.value, BatchStatus.DESCARTAR.value):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Não é permitido adicionar estoque em lote com status {batch.status}. Crie um novo lote válido.",
+            )
         nova_qtd_lote = round(batch.quantidade + quantidade, 4)
         if nova_qtd_lote < 0:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Ajuste resultaria em quantidade negativa no lote.")
@@ -271,21 +300,108 @@ def adjust_stock(
             batch.status = BatchStatus.ESGOTADO.value
             batch.promocao_ativa = False
             batch.data_fim_promocao = datetime.now()
+        elif batch.quantidade > 0 and batch.status == BatchStatus.ESGOTADO.value and batch.data_validade >= hoje:
+            batch.status = BatchStatus.ATIVO.value
+    else:
+        # Se o produto usa lotes, sincroniza o ajuste com os lotes para evitar saldo preso ou fantasma
+        has_any_batches = db.query(Batch).filter(Batch.produto_id == product.id).count() > 0
+        if has_any_batches:
+            if quantidade > 0:
+                target_batch = (
+                    db.query(Batch)
+                    .filter(
+                        Batch.produto_id == product.id,
+                        Batch.status.in_([BatchStatus.ATIVO.value, BatchStatus.PROMOCAO.value, BatchStatus.ESGOTADO.value]),
+                        Batch.data_validade >= hoje,
+                    )
+                    .order_by(Batch.data_validade.desc(), Batch.id.desc())
+                    .first()
+                )
+                if target_batch is None:
+                    target_batch = Batch(
+                        produto_id=product.id,
+                        codigo_lote=f"AJUSTE-{product.id}-{hoje.strftime('%Y%m%d')}",
+                        quantidade=round(quantidade, 4),
+                        data_validade=hoje + timedelta(days=365),
+                        custo_unitario=custo_unitario if custo_unitario is not None else product.custo_atual,
+                        status=BatchStatus.ATIVO.value,
+                    )
+                    db.add(target_batch)
+                    db.flush()
+                else:
+                    target_batch.quantidade = round(target_batch.quantidade + quantidade, 4)
+                    if target_batch.status == BatchStatus.ESGOTADO.value:
+                        target_batch.status = BatchStatus.ATIVO.value
+                batch_id = target_batch.id
+            else:
+                # Ajuste negativo: abate em ordem FEFO dos lotes ativos/em promoção
+                restante_baixa = abs(quantidade)
+                active_batches = (
+                    db.query(Batch)
+                    .filter(
+                        Batch.produto_id == product.id,
+                        Batch.status.in_([BatchStatus.ATIVO.value, BatchStatus.PROMOCAO.value]),
+                        Batch.quantidade > 0,
+                    )
+                    .order_by(Batch.data_validade.asc(), Batch.id.asc())
+                    .all()
+                )
+                total_em_lotes = sum(b.quantidade for b in active_batches)
+                if total_em_lotes + 1e-6 < restante_baixa:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=f"Saldo nos lotes ativos ({round(total_em_lotes, 3)}) insuficiente para ajuste negativo de {restante_baixa}.",
+                    )
+                multi_batch_deductions: list[tuple[int, float]] = []
+                for b in active_batches:
+                    if restante_baixa <= 1e-9:
+                        break
+                    abater = min(b.quantidade, restante_baixa)
+                    b.quantidade = round(b.quantidade - abater, 4)
+                    if b.quantidade <= 1e-9:
+                        b.quantidade = 0.0
+                        b.status = BatchStatus.ESGOTADO.value
+                        b.promocao_ativa = False
+                        b.data_fim_promocao = datetime.now()
+                    multi_batch_deductions.append((b.id, round(abater, 4)))
+                    restante_baixa = round(restante_baixa - abater, 4)
 
     estoque_anterior = product.estoque_atual
     product.estoque_atual = novo_estoque
+    sync_product_promo_price(db, product)
 
-    movement = StockMovement(
-        produto_id=product.id,
-        batch_id=batch_id,
-        tipo=StockMovementType.AJUSTE.value,
-        quantidade=quantidade,
-        custo_unitario=custo_unitario if custo_unitario is not None else product.custo_atual,
-        motivo=motivo.strip(),
-        referencia=f"AJUSTE-{product.id}",
-        data=datetime.now(),
-    )
-    db.add(movement)
+    custo_mov = custo_unitario if custo_unitario is not None else product.custo_atual
+    now_dt = datetime.now()
+    if "multi_batch_deductions" in locals() and len(multi_batch_deductions) > 0:
+        first_mov = None
+        for b_id_ded, qty_ded in multi_batch_deductions:
+            mov_item = StockMovement(
+                produto_id=product.id,
+                batch_id=b_id_ded,
+                tipo=StockMovementType.AJUSTE.value,
+                quantidade=-abs(qty_ded),
+                custo_unitario=custo_mov,
+                motivo=motivo.strip(),
+                referencia=f"AJUSTE-{product.id}",
+                data=now_dt,
+            )
+            db.add(mov_item)
+            if first_mov is None:
+                first_mov = mov_item
+        movement = first_mov
+        batch_id = multi_batch_deductions[0][0]
+    else:
+        movement = StockMovement(
+            produto_id=product.id,
+            batch_id=batch_id,
+            tipo=StockMovementType.AJUSTE.value,
+            quantidade=quantidade,
+            custo_unitario=custo_mov,
+            motivo=motivo.strip(),
+            referencia=f"AJUSTE-{product.id}",
+            data=now_dt,
+        )
+        db.add(movement)
     db.flush()
 
     log_audit(
@@ -313,19 +429,26 @@ def plan_fefo_lot_pricing(
     db: Session,
     product: Product,
     quantidade: float,
+    *,
+    reserved_by_batch: dict[int, float] | None = None,
+    reserved_non_batch: dict[int, float] | None = None,
 ) -> list[dict[str, Any]]:
-    """Planeja a alocação FEFO por lote, mantendo a promoção restrita APENAS às unidades do lote promocional."""
+    """Planeja a alocação FEFO por lote, mantendo a promoção restrita APENAS às unidades do lote promocional e respeitando reservas no mesmo carrinho."""
     if quantidade <= 0:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Quantidade deve ser positiva.")
 
     hoje = date.today()
     total_any_batches = db.query(Batch).filter(Batch.produto_id == product.id).count()
     if total_any_batches == 0:
-        if product.estoque_atual + 1e-6 < quantidade:
+        ja_reservado = (reserved_non_batch or {}).get(product.id, 0.0)
+        disp_sem_lote = round(max(0.0, float(product.estoque_atual or 0.0) - ja_reservado), 4)
+        if disp_sem_lote + 1e-6 < quantidade:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Estoque insuficiente para '{product.nome}'. Disponível: {product.estoque_atual}, solicitado: {quantidade}.",
+                detail=f"Estoque insuficiente para '{product.nome}'. Disponível: {disp_sem_lote}, solicitado: {quantidade}.",
             )
+        if reserved_non_batch is not None:
+            reserved_non_batch[product.id] = round(ja_reservado + quantidade, 4)
         preco_unit, is_promo = get_effective_price(product)
         return [
             {
@@ -348,7 +471,8 @@ def plan_fefo_lot_pricing(
         .order_by(Batch.data_validade.asc(), Batch.id.asc())
         .all()
     )
-    disponivel_lotes = sum(b.quantidade for b in eligible_batches)
+    res_map = reserved_by_batch if reserved_by_batch is not None else {}
+    disponivel_lotes = sum(max(0.0, b.quantidade - res_map.get(b.id, 0.0)) for b in eligible_batches)
     if disponivel_lotes + 1e-6 < quantidade:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -363,7 +487,12 @@ def plan_fefo_lot_pricing(
     for batch in eligible_batches:
         if restante <= 1e-9:
             break
-        consumido = min(batch.quantidade, restante)
+        saldo_lote = round(max(0.0, batch.quantidade - res_map.get(batch.id, 0.0)), 4)
+        if saldo_lote <= 1e-9:
+            continue
+        consumido = min(saldo_lote, restante)
+        if reserved_by_batch is not None:
+            reserved_by_batch[batch.id] = round(reserved_by_batch.get(batch.id, 0.0) + consumido, 4)
         is_promo = (
             bool(batch.promocao_ativa)
             and batch.status == BatchStatus.PROMOCAO.value

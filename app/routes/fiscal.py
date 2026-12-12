@@ -8,8 +8,9 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
-from app.auth import get_current_user, require_any_permission, require_permission
+from app.auth import get_current_user, require_any_permission, require_permission, user_has_permission
 from app.database import get_db
+from app.models.cash import CashSession, CashSessionStatus, Sale
 from app.models.fiscal import FiscalDocument
 from app.models.user import User
 from app.schemas.fiscal import (
@@ -49,6 +50,29 @@ def get_pendentes_inutilizacao(
     return detect_pending_inutilizacao(db)
 
 
+def _assert_operador_owns_sale(db: Session, sale_id: int | None, current_user: User) -> None:
+    if user_has_permission(current_user, "NOTAS_FISCAIS"):
+        return
+    if sale_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Operador só pode acessar documentos fiscais vinculados às vendas da sua sessão de caixa aberta.",
+        )
+    sale = db.query(Sale).filter(Sale.id == sale_id).first()
+    if sale is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Venda não encontrada.")
+    sess = db.query(CashSession).filter(CashSession.id == sale.sessao_id).first()
+    if (
+        sess is None
+        or sess.status != CashSessionStatus.ABERTO.value
+        or sess.operador != current_user.username
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Operador só pode emitir/baixar NFC-e de vendas da sua própria sessão de caixa aberta.",
+        )
+
+
 @router.post("/emitir", response_model=FiscalDocumentOut, status_code=status.HTTP_201_CREATED)
 @require_any_permission("OPERAR_CAIXA", "NOTAS_FISCAIS")
 def post_fiscal_emitir(
@@ -56,6 +80,14 @@ def post_fiscal_emitir(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    if not user_has_permission(current_user, "NOTAS_FISCAIS"):
+        mod_norm = (payload.modelo or "65").strip().lower()
+        if mod_norm not in ("65", "nfce"):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Operador de caixa só pode emitir NFC-e (modelo 65). NF-e modelo 55 requer perfil Gerente/Admin/Contador.",
+            )
+        _assert_operador_owns_sale(db, payload.sale_id, current_user)
     service = FiscalService()
     return service.emitir(
         db,
@@ -137,6 +169,9 @@ def download_danfe(
     current_user: User = Depends(get_current_user),
 ):
     doc = db.query(FiscalDocument).filter(FiscalDocument.id == doc_id).first()
-    if doc is None or not doc.danfe_path or not Path(doc.danfe_path).exists():
+    if doc is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Documento fiscal não encontrado.")
+    _assert_operador_owns_sale(db, doc.sale_id, current_user)
+    if not doc.danfe_path or not Path(doc.danfe_path).exists():
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Arquivo DANFE PDF não encontrado localmente.")
     return FileResponse(path=doc.danfe_path, media_type="application/pdf", filename=Path(doc.danfe_path).name)

@@ -458,8 +458,8 @@ function renderProdutosTable() {
         <td>${sit}</td>
         <td class="btn-row">
           <button type="button" class="btn btn-outline btn-sm" onclick="openEditProductModal(${p.id})">✏️ Editar</button>
-          <button type="button" class="btn btn-outline btn-sm" onclick="openProductBatchModal(${p.id}, '${escapeHtml(p.nome)}')">+ Lote</button>
-          <button type="button" class="btn btn-outline btn-sm" onclick="openAdjustStockModal(${p.id}, '${escapeHtml(p.nome)}')">Ajuste</button>
+          <button type="button" class="btn btn-outline btn-sm" onclick="openProductBatchModal(${p.id})">+ Lote</button>
+          <button type="button" class="btn btn-outline btn-sm" onclick="openAdjustStockModal(${p.id})">Ajuste</button>
           <button type="button" class="btn btn-outline btn-sm" onclick="openKardexModal(${p.id})">Kardex</button>
         </td>
       </tr>`;
@@ -531,7 +531,7 @@ function openNewProductModal() {
           ean: document.getElementById("npEan").value.trim() || null,
           ncm: document.getElementById("npNcm").value.trim() || null,
           cest: document.getElementById("npCest").value.trim() || null,
-          origem_mercadoria: document.getElementById("npOrigem").value || "0",
+          origem: document.getElementById("npOrigem").value || "0",
           c_class_trib: document.getElementById("npCclass").value.trim() || null,
           custo_atual: Number(document.getElementById("npCusto").value || 0),
           preco_venda: Number(document.getElementById("npPreco").value),
@@ -557,9 +557,13 @@ function openNewProductModal() {
 function openEditProductModal(prodId) {
   const p = state.products.find((x) => x.id === prodId);
   if (!p) { toast("Produto não encontrado.", "error"); return; }
+  const canEditFiscalGroup = Array.isArray(state.fiscalGroups) && state.fiscalGroups.length > 0;
   const grpOpts = state.fiscalGroups
     .map((g) => `<option value="${g.id}" ${p.fiscal_group_id === g.id ? "selected" : ""}>${escapeHtml(g.nome)}</option>`)
     .join("");
+  const grpFieldHtml = canEditFiscalGroup
+    ? `<select id="epGrupo"><option value="">Usar grupo padrão da loja</option>${grpOpts}</select>`
+    : `<input type="text" value="${p.fiscal_group_id ? `Grupo #${p.fiscal_group_id} (mantido)` : "Grupo padrão (mantido)"}" disabled /><input type="hidden" id="epGrupoKeep" value="1" />`;
   openModal(
     `Editar Produto — ${p.nome}`,
     `<form id="editProdForm">
@@ -576,13 +580,13 @@ function openEditProductModal(prodId) {
       <div id="epMarginHint" class="muted" style="font-size:12px;margin:-4px 0 10px;">${calcMarginMarkupHint(p.custo_atual, p.preco_venda)}</div>
       <div class="form-row">
         <div class="field"><label>Tipo de Validade</label><select id="epTipo"><option value="CONSUMO_IMEDIATO" ${p.tipo_produto === "CONSUMO_IMEDIATO" ? "selected" : ""}>CONSUMO_IMEDIATO (promoção ≤ 1d)</option><option value="PREPARO" ${p.tipo_produto === "PREPARO" ? "selected" : ""}>PREPARO (descarte ≤ 5d)</option></select></div>
-        <div class="field"><label>Grupo Fiscal</label><select id="epGrupo"><option value="">Usar grupo padrão da loja</option>${grpOpts}</select></div>
+        <div class="field"><label>Grupo Fiscal</label>${grpFieldHtml}</div>
         <div class="field"><label>Categoria</label><input id="epCat" type="text" value="${escapeHtml(p.categoria || "Mercearia")}" /></div>
         <div class="field"><label>Unidade</label><input id="epUn" type="text" value="${escapeHtml(p.unidade || "UN")}" /></div>
       </div>
       <div class="form-row">
         <div class="field"><label>CEST (7 dígitos)</label><input id="epCest" type="text" maxlength="10" value="${escapeHtml(p.cest || "")}" placeholder="Opcional" /></div>
-        <div class="field"><label>Origem Mercadoria</label><select id="epOrigem"><option value="0" ${(p.origem_mercadoria || "0") === "0" ? "selected" : ""}>0 — Nacional</option><option value="1" ${p.origem_mercadoria === "1" ? "selected" : ""}>1 — Estrangeira (Importação direta)</option><option value="2" ${p.origem_mercadoria === "2" ? "selected" : ""}>2 — Estrangeira (Mercado interno)</option><option value="5" ${p.origem_mercadoria === "5" ? "selected" : ""}>5 — Nacional (Imp. ≤ 40%)</option></select></div>
+        <div class="field"><label>Origem Mercadoria</label><select id="epOrigem"><option value="0" ${String(p.origem || "0") === "0" ? "selected" : ""}>0 — Nacional</option><option value="1" ${String(p.origem) === "1" ? "selected" : ""}>1 — Estrangeira (Importação direta)</option><option value="2" ${String(p.origem) === "2" ? "selected" : ""}>2 — Estrangeira (Mercado interno)</option><option value="5" ${String(p.origem) === "5" ? "selected" : ""}>5 — Nacional (Imp. ≤ 40%)</option></select></div>
         <div class="field"><label>cClassTrib (IBS/CBS)</label><input id="epCclass" type="text" maxlength="20" value="${escapeHtml(p.c_class_trib || "")}" placeholder="Opcional" /></div>
         <div class="field"><label>Código Balança / PLU</label><input id="epPlu" type="text" value="${escapeHtml(p.codigo_balanca || "")}" placeholder="Ex.: 00123" /></div>
       </div>
@@ -600,26 +604,30 @@ function openEditProductModal(prodId) {
   document.getElementById("editProdForm").addEventListener("submit", async (e) => {
     e.preventDefault();
     try {
-      const grp = document.getElementById("epGrupo").value;
+      const keepGrp = Boolean(document.getElementById("epGrupoKeep"));
+      const grpEl = document.getElementById("epGrupo");
+      const payload = {
+        nome: document.getElementById("epNome").value.trim(),
+        ean: document.getElementById("epEan").value.trim() || null,
+        ncm: document.getElementById("epNcm").value.trim() || null,
+        cest: document.getElementById("epCest").value.trim() || null,
+        origem: document.getElementById("epOrigem").value || "0",
+        c_class_trib: document.getElementById("epCclass").value.trim() || null,
+        custo_atual: Number(document.getElementById("epCusto").value || 0),
+        preco_venda: Number(document.getElementById("epPreco").value),
+        estoque_minimo: Number(document.getElementById("epMin").value || 0),
+        tipo_produto: document.getElementById("epTipo").value,
+        categoria: document.getElementById("epCat").value.trim() || "Geral",
+        unidade: document.getElementById("epUn").value.trim() || "UN",
+        vendido_por_peso: Boolean(document.getElementById("epPeso").checked),
+        codigo_balanca: document.getElementById("epPlu").value.trim() || null,
+      };
+      if (!keepGrp && grpEl) {
+        payload.fiscal_group_id = grpEl.value ? Number(grpEl.value) : null;
+      }
       await api(`/produtos/${prodId}`, {
         method: "PUT",
-        body: JSON.stringify({
-          nome: document.getElementById("epNome").value.trim(),
-          ean: document.getElementById("epEan").value.trim() || null,
-          ncm: document.getElementById("epNcm").value.trim() || null,
-          cest: document.getElementById("epCest").value.trim() || null,
-          origem_mercadoria: document.getElementById("epOrigem").value || "0",
-          c_class_trib: document.getElementById("epCclass").value.trim() || null,
-          custo_atual: Number(document.getElementById("epCusto").value || 0),
-          preco_venda: Number(document.getElementById("epPreco").value),
-          estoque_minimo: Number(document.getElementById("epMin").value || 0),
-          tipo_produto: document.getElementById("epTipo").value,
-          fiscal_group_id: grp ? Number(grp) : null,
-          categoria: document.getElementById("epCat").value.trim() || "Geral",
-          unidade: document.getElementById("epUn").value.trim() || "UN",
-          vendido_por_peso: Boolean(document.getElementById("epPeso").checked),
-          codigo_balanca: document.getElementById("epPlu").value.trim() || null,
-        }),
+        body: JSON.stringify(payload),
       });
       closeModal();
       await loadProdutosTab();
@@ -628,9 +636,10 @@ function openEditProductModal(prodId) {
   });
 }
 
-function openProductBatchModal(prodId, prodNome) {
+function openProductBatchModal(prodId, prodNome = null) {
+  const nome = prodNome || state.products.find((x) => x.id === prodId)?.nome || `Produto #${prodId}`;
   openModal(
-    `Novo Lote — ${prodNome}`,
+    `Novo Lote — ${nome}`,
     `<form id="newBatchForm">
       <div class="form-row">
         <div class="field"><label>Código do Lote</label><input id="nbCod" type="text" required placeholder="Ex.: L-2026-12" /></div>
@@ -662,9 +671,10 @@ function openProductBatchModal(prodId, prodNome) {
   });
 }
 
-function openAdjustStockModal(prodId, prodNome) {
+function openAdjustStockModal(prodId, prodNome = null) {
+  const nome = prodNome || state.products.find((x) => x.id === prodId)?.nome || `Produto #${prodId}`;
   openModal(
-    `Ajuste Manual de Estoque — ${prodNome}`,
+    `Ajuste Manual de Estoque — ${nome}`,
     `<form id="adjStockForm">
       <div class="field" style="margin-bottom:10px;"><label>Quantidade (+ entrada ou − saída)</label><input id="asQtd" type="number" step="0.01" required placeholder="Ex.: 5 ou -2" /></div>
       <div class="field" style="margin-bottom:12px;"><label>Motivo obrigatório</label><input id="asMotivo" type="text" minlength="3" required placeholder="Ex.: Inventário físico, quebra..." /></div>
@@ -752,6 +762,7 @@ async function loadValidade(win = undefined) {
   try {
     const qs = state.validadeWindow ? `?janela_dias=${state.validadeWindow}` : "";
     const r = await api(`/validade/resumo${qs}`);
+    state.validadeLots = r.lotes || [];
     const k = r.kpis;
     document.getElementById("validadeKpis").innerHTML = `
       <div class="kpi"><div class="kpi-label">Lotes a vencer</div><div class="kpi-val tabular">${k.lotes_a_vencer}</div><div class="kpi-desc">Nos próximos ${r.janela_dias} dias, contando já vencidos.</div></div>
@@ -793,9 +804,9 @@ async function loadValidade(win = undefined) {
         const actionBtn = l.pode_promocao
           ? `<div class="btn-row">
                <button type="button" class="btn btn-warning btn-sm" onclick="applyCustomPromo(${l.batch_id})">Promover</button>
-               <button type="button" class="btn btn-outline btn-sm" onclick="discardBatchPrompt(${l.batch_id}, '${escapeHtml(l.produto_nome)}', ${l.quantidade})">Descartar</button>
+               <button type="button" class="btn btn-outline btn-sm" onclick="discardBatchPrompt(${l.batch_id})">Descartar</button>
              </div>`
-          : `<button type="button" class="btn btn-danger btn-sm" onclick="discardBatchPrompt(${l.batch_id}, '${escapeHtml(l.produto_nome)}', ${l.quantidade})">Descartar</button>`;
+          : `<button type="button" class="btn btn-danger btn-sm" onclick="discardBatchPrompt(${l.batch_id})">Descartar</button>`;
 
         return `<tr title="${escapeHtml(l.alerta_giro || "")}">
           <td>
@@ -804,7 +815,7 @@ async function loadValidade(win = undefined) {
           </td>
           <td>${vencText}<div class="muted" style="font-size:11px;">${fmtShortDate(l.data_validade)}</div></td>
           <td class="tabular"><strong>${l.quantidade}</strong> ${escapeHtml(l.unidade)}</td>
-          <td class="tabular" style="color:var(--danger);"><strong>${fmtBRL(l.dinheiro_em_risco)}</strong></td>
+          <td class="tabular" style="color:var(--danger);"><strong>${fmtBRL(l.valor_em_risco ?? l.dinheiro_em_risco ?? 0)}</strong></td>
           <td class="tabular">${giroCell}</td>
           <td class="tabular">${promoCell}</td>
           <td>${actionBtn}</td>
@@ -835,7 +846,10 @@ async function applyCustomPromo(batchId) {
   } catch (err) { toast(err.message, "error"); }
 }
 
-function discardBatchPrompt(batchId, nome, saldoAtual = null) {
+function discardBatchPrompt(batchId, nomeArg = null, saldoArg = null) {
+  const lot = (state.validadeLots || []).find((x) => x.batch_id === batchId);
+  const nome = nomeArg || lot?.produto_nome || `Lote #${batchId}`;
+  const saldoAtual = saldoArg !== null ? saldoArg : (lot?.quantidade ?? null);
   const maxAttr = saldoAtual ? `max="${saldoAtual}" value="${saldoAtual}"` : `placeholder="Deixe vazio para descartar todo o lote"`;
   openModal(
     `Confirmar Descarte Sanitário — ${nome}`,
@@ -860,7 +874,8 @@ function discardBatchPrompt(batchId, nome, saldoAtual = null) {
       });
       closeModal();
       await loadValidade();
-      const cfopMsg = r.nota_perda_numero ? ` Nota de perda CFOP 5927 #${r.nota_perda_numero} emitida.` : "";
+      const cfopRef = r.nota_perda_numero || r.nota_baixa_cfop_5927_id;
+      const cfopMsg = cfopRef ? ` Nota de perda CFOP 5927 #${cfopRef} emitida.` : "";
       toast(`Descarte registrado (${fmtBRL(r.valor_perda || 0)} em perda).${cfopMsg}`, "ok");
     } catch (err) { toast(err.message, "error"); }
   });
@@ -917,7 +932,7 @@ async function loadNotasFiscais() {
     } else {
       pBody.innerHTML = pend
         .map((p) => {
-          const is539 = p.acao === "CONSULTAR_SEFAZ" || p.codigo_rejeicao === "539";
+          const is539 = Boolean(p.rejeicao_539 || p.acao_recomendada === "CONSULTAR_SEFAZ");
           const btn = is539 && p.doc_id
             ? `<button type="button" class="btn btn-primary btn-sm" onclick="consultarSefazDoc(${p.doc_id})">🔍 Consultar na SEFAZ</button>`
             : `<button type="button" class="btn btn-danger btn-sm" onclick="inutilizarFaixaRapida('${p.modelo}', ${p.serie}, ${p.numero_inicial}, ${p.numero_final})">Inutilizar</button>`;
@@ -960,7 +975,7 @@ async function loadNotasFiscais() {
 async function consultarSefazDoc(docId) {
   try {
     const r = await api(`/fiscal/documentos/${docId}/consultar-sefaz`, { method: "POST" });
-    toast(r.mensagem || "Situação consultada na SEFAZ!", "ok");
+    toast(r.orientacao || r.mensagem || "Situação consultada na SEFAZ!", "ok");
     await loadNotasFiscais();
   } catch (err) { toast(err.message, "error"); }
 }
@@ -1088,6 +1103,17 @@ function setupNfeDropzoneOnce() {
 
 async function loadEntradaNfeTab() {
   setupNfeDropzoneOnce();
+  const isContador = state.user?.role === "CONTADOR";
+  const csvBtn = document.getElementById("btnEntradaCsvTemplate");
+  const fileInp = document.getElementById("nfeFileInput");
+  const dzTitle = document.getElementById("nfeDropzoneTitle");
+  const dzDesc = document.getElementById("nfeDropzoneDesc");
+  if (csvBtn) csvBtn.classList.toggle("hidden", isContador);
+  if (fileInp) fileInp.accept = isContador ? ".xml" : ".xml,.csv";
+  if (dzTitle) dzTitle.textContent = isContador ? "Arraste o XML da NF-e para conferência fiscal" : "Arraste o XML da NF-e ou a planilha CSV para cá";
+  if (dzDesc) dzDesc.textContent = isContador
+    ? "Modo auditoria do Contador: confira NCM, CST e custos do XML. A gravação de estoque e planilhas CSV é restrita a Gerente/Admin."
+    : "O XML carrega conferência prévia antes de gravar. Compra sem nota? Use a planilha CSV com o modelo acima.";
   await loadImportedNfes();
 }
 
@@ -1095,6 +1121,10 @@ async function handleEntradaFile(file) {
   const name = (file.name || "").toLowerCase();
   const text = await file.text();
   if (name.endsWith(".csv")) {
+    if (state.user?.role === "CONTADOR") {
+      toast("Perfil Contador possui acesso somente leitura na Entrada de NF-e (apenas conferência de XML).", "warn");
+      return;
+    }
     try {
       const res = await api("/nfe/importar-planilha", {
         method: "POST",
@@ -1289,8 +1319,10 @@ async function loadDre() {
     }
 
     const despOp = Number(r.despesas_operacionais_total ?? Math.max(0, (r.despesas_total || 0) - (r.custo_folha_total || 0) - (r.perdas_validade || 0)));
+    const recBruta = Number(r.receita_bruta ?? r.receita_total ?? 0);
+    const recLiq = Number(r.receita_liquida ?? (r.receita_total - (r.tributos_sobre_vendas ?? r.impostos ?? 0)));
     document.getElementById("dreKpis").innerHTML = `
-      <div class="kpi"><div class="kpi-label">Receita Bruta</div><div class="kpi-val tabular">${fmtBRL(r.receita_total)}</div><div class="kpi-desc">${r.quantidade_vendas} venda(s) · Líquida: ${fmtBRL(r.receita_liquida ?? (r.receita_total - r.impostos))}</div></div>
+      <div class="kpi"><div class="kpi-label">Receita Realizada</div><div class="kpi-val tabular">${fmtBRL(r.receita_total)}</div><div class="kpi-desc">${r.quantidade_vendas} venda(s) · Bruta: ${fmtBRL(recBruta)} · Líquida: ${fmtBRL(recLiq)}</div></div>
       <div class="kpi"><div class="kpi-label">Lucro Bruto</div><div class="kpi-val tabular">${fmtBRL(r.lucro_bruto)}</div><div class="kpi-desc">CMV: ${fmtBRL(r.cmv)} · Margem bruta: ${r.margem_bruta_pct}%</div></div>
       <div class="kpi"><div class="kpi-label">Desp. + Folha + Perdas</div><div class="kpi-val tabular">${fmtBRL(r.despesas_total)}</div><div class="kpi-desc">Desp. Op.: ${fmtBRL(despOp)} · Folha: ${fmtBRL(r.custo_folha_total || 0)} · Perdas: ${fmtBRL(r.perdas_validade || 0)}</div></div>
       <div class="kpi"><div class="kpi-label">Lucro Líquido ${fech.fechado ? "🔒" : ""}</div><div class="kpi-val tabular" style="color:${r.lucro_liquido >= 0 ? "var(--success)" : "var(--danger)"};">${fmtBRL(r.lucro_liquido)}</div><div class="kpi-desc">Margem líquida: ${r.margem_liquida_pct}% ${r.ajuste_contador ? `· Ajuste cont.: ${fmtBRL(r.ajuste_contador)}` : ""}</div></div>
@@ -1346,24 +1378,54 @@ async function loadDre() {
 async function loadPayables() {
   try {
     const rows = await api("/financeiro/contas-pagar");
-    const aberto = rows.filter((p) => p.status !== "PAGO").reduce((a, b) => a + (b.valor_original - b.valor_pago), 0);
-    const venc = rows.filter((p) => p.status === "VENCIDO").reduce((a, b) => a + (b.valor_original - b.valor_pago), 0);
-    const pagas = rows.filter((p) => p.status === "PAGO").reduce((a, b) => a + b.valor_pago, 0);
+    const aberto = rows.filter((p) => p.status !== "PAGO").reduce((a, b) => a + Math.max(0, Number(b.valor_original || 0) - Number(b.valor_pago || 0)), 0);
+    const venc = rows.filter((p) => p.status === "VENCIDO").reduce((a, b) => a + Math.max(0, Number(b.valor_original || 0) - Number(b.valor_pago || 0)), 0);
+    const pagas = rows.reduce((a, b) => a + Number(b.valor_pago || 0), 0);
     document.getElementById("payablesKpis").innerHTML = `
       <div class="kpi"><div class="kpi-label">Em aberto</div><div class="kpi-val tabular">${fmtBRL(aberto)}</div></div>
       <div class="kpi"><div class="kpi-label">Vencidas</div><div class="kpi-val tabular" style="color:var(--danger);">${fmtBRL(venc)}</div></div>
-      <div class="kpi"><div class="kpi-label">Pagas</div><div class="kpi-val tabular" style="color:var(--success);">${fmtBRL(pagas)}</div></div>
+      <div class="kpi"><div class="kpi-label">Total Pago</div><div class="kpi-val tabular" style="color:var(--success);">${fmtBRL(pagas)}</div></div>
     `;
     document.getElementById("payablesBody").innerHTML = rows.length
-      ? rows.map((p) => `<tr><td><strong>${escapeHtml(p.numero_documento)}</strong></td><td>${fmtShortDate(p.data_vencimento)}</td><td class="tabular">${fmtBRL(p.valor_original)}</td><td class="tabular">${fmtBRL(p.valor_pago)}</td><td><span class="badge ${p.status === "PAGO" ? "badge-green" : p.status === "VENCIDO" ? "badge-red" : "badge-amber"}">${escapeHtml(p.status)}</span></td><td>${p.status !== "PAGO" ? `<button type="button" class="btn btn-success btn-sm" onclick="payPayable(${p.id}, ${p.valor_original})">Baixar pagamento</button>` : "-"}</td></tr>`).join("")
+      ? rows.map((p) => {
+          const restante = Math.max(0, Number((Number(p.valor_original || 0) - Number(p.valor_pago || 0)).toFixed(2)));
+          return `<tr><td><strong>${escapeHtml(p.numero_documento)}</strong></td><td>${fmtShortDate(p.data_vencimento)}</td><td class="tabular">${fmtBRL(p.valor_original)}</td><td class="tabular">${fmtBRL(p.valor_pago)}</td><td><span class="badge ${p.status === "PAGO" ? "badge-green" : p.status === "VENCIDO" ? "badge-red" : "badge-amber"}">${escapeHtml(p.status)}</span></td><td>${p.status !== "PAGO" && restante > 0 ? `<button type="button" class="btn btn-success btn-sm" data-doc="${escapeHtml(p.numero_documento)}" onclick="openPayPayableModal(${p.id}, this.dataset.doc, ${restante})">Baixar (${fmtBRL(restante)})</button>` : "-"}</td></tr>`;
+        }).join("")
       : `<tr><td colspan="6" class="muted">Nenhuma conta a pagar cadastrada.</td></tr>`;
   } catch (err) { toast(err.message, "error"); }
 }
 
-async function payPayable(id, valor) {
+function openPayPayableModal(id, doc, restante) {
+  const hoje = new Date().toISOString().slice(0, 10);
+  openModal(
+    `Baixar Conta — ${doc}`,
+    `<form id="payPayableForm">
+      <div class="alert-box alert-info" style="margin-bottom:10px;">Saldo em aberto: <strong>${fmtBRL(restante)}</strong>. Informe o valor pago hoje (pode ser parcial ou quitação total).</div>
+      <div class="form-row">
+        <div class="field"><label>Valor pago (R$)</label><input id="ppVal" type="number" step="0.01" min="0.01" max="${restante.toFixed(2)}" value="${restante.toFixed(2)}" required /></div>
+        <div class="field"><label>Data do pagamento</label><input id="ppDate" type="date" value="${hoje}" required /></div>
+      </div>
+      <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:10px;">
+        <button type="button" class="btn btn-outline" onclick="closeModal()">Cancelar</button>
+        <button type="submit" class="btn btn-success">Confirmar baixa</button>
+      </div>
+    </form>`
+  );
+  document.getElementById("payPayableForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const val = Number(document.getElementById("ppVal").value);
+    const dt = document.getElementById("ppDate").value;
+    await payPayable(id, val, dt);
+  });
+}
+
+async function payPayable(id, valor, dataPagamento = null) {
   try {
-    await api(`/financeiro/contas-pagar/${id}/baixar`, { method: "POST", body: JSON.stringify({ valor_pago: valor }) });
-    toast("Conta baixada (registrada no Livro Caixa)!", "ok");
+    const body = { valor_pago: valor };
+    if (dataPagamento) body.data_pagamento = dataPagamento;
+    await api(`/financeiro/contas-pagar/${id}/baixar`, { method: "POST", body: JSON.stringify(body) });
+    closeModal();
+    toast("Baixa registrada com sucesso no Livro Caixa!", "ok");
     await loadPayables();
   } catch (err) { toast(err.message, "error"); }
 }
@@ -1663,8 +1725,8 @@ async function runTaxComparison() {
       faturamento_12m: Number(document.getElementById("taxRbt12").value || 0),
       anexo: document.getElementById("taxAnexo").value,
       despesas_dedutiveis: Number(document.getElementById("taxDespesas").value || 0),
-      compras_credito_pis_cofins: Number(document.getElementById("taxCreditos").value || 0),
-      icms_liquido_pct: Number(document.getElementById("taxIcmsPct")?.value || 6),
+      base_compras_creditaveis: Number(document.getElementById("taxCreditos").value || 0),
+      aliquota_icms_liquida_pct: Number(document.getElementById("taxIcmsPct")?.value || 6),
     };
     if (folhaRaw !== undefined && folhaRaw !== "") {
       payload.folha_mensal = Number(folhaRaw);
@@ -2154,7 +2216,7 @@ async function downloadManagerCardPdf(userId, username, cardCode) {
       let msg = `Erro ${res.status}`;
       try {
         const j = await res.json();
-        msg = j.detail || msg;
+        msg = typeof formatApiDetail === "function" ? formatApiDetail(j.detail, msg) : (j.detail || msg);
       } catch { /* ignore */ }
       throw new Error(msg);
     }
@@ -2228,7 +2290,7 @@ function openManagerCardModal(userId, username, nome, currentHint, role = "GEREN
        </div>
        <div class="btn-row" style="margin-bottom:12px;">
          <button type="submit" class="btn btn-primary">Salvar código informado</button>
-         <button type="button" class="btn btn-success" onclick="generateAutoManagerCard(${userId}, '${escapeHtml(nome)}')">⚡ Gerar cartão automático (código de barras)</button>
+         <button type="button" class="btn btn-success" onclick="generateAutoManagerCard(${userId})">⚡ Gerar cartão automático (código de barras)</button>
          <span id="mcRemoveWrap">${currentHint ? `<button type="button" class="btn btn-danger btn-sm" onclick="removeManagerCard(${userId})">Remover cartão</button>` : ""}</span>
        </div>
      </form>
@@ -2296,7 +2358,7 @@ function openManagerCardModal(userId, username, nome, currentHint, role = "GEREN
     });
   };
 
-  window.generateAutoManagerCard = async (uid, labelNome) => {
+  window.generateAutoManagerCard = async (uid, labelNome = nome) => {
     try {
       const r = await api(`/auth/usuarios/${uid}/cartao-gerente`, {
         method: "PUT",

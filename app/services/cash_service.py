@@ -74,7 +74,10 @@ def get_open_session(db: Session, sessao_id: int | None = None) -> CashSession:
 
 
 def open_cash_session(db: Session, *, operador: str, valor_inicial: float, user: User) -> CashSession:
-    """Abre nova sessão de caixa, impedindo duas sessões abertas simultâneas."""
+    """Abre nova sessão de caixa, impedindo duas sessões abertas simultâneas ou abertura em mês fechado."""
+    from app.services.payroll_service import assert_period_open
+
+    assert_period_open(db, date.today(), "abertura de sessão de caixa")
     existing = db.query(CashSession).filter(CashSession.status == CashSessionStatus.ABERTO.value).first()
     if existing is not None:
         raise HTTPException(
@@ -136,6 +139,12 @@ def close_cash_session_blind(
 ) -> dict[str, Any]:
     """Fechamento cego real: operador informa valor contado; diferenças relevantes pedem recontagem e o esperado fica oculto ao operador."""
     session = get_open_session(db, sessao_id=sessao_id)
+    is_manager = user_has_permission(user, "GESTAO_OPERACAO")
+    if not is_manager and session.operador != user.username:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Operador só pode fechar a sua própria sessão de caixa aberta.",
+        )
 
     concluded_sales = (
         db.query(Sale)
@@ -160,9 +169,15 @@ def close_cash_session_blind(
 
     valor_esperado, vendas_dinheiro, total_suprimentos, total_sangrias = compute_session_physical_cash(db, session)
     diferenca = round(valor_contado - valor_esperado, 2)
-    is_manager = user_has_permission(user, "GESTAO_OPERACAO")
 
-    if not is_manager and not confirmar_diferenca and abs(diferenca) > BLIND_CLOSE_RECOUNT_LIMIT:
+    if (
+        not is_manager
+        and not confirmar_diferenca
+        and not bool(getattr(session, "recontagem_solicitada", False))
+        and abs(diferenca) > BLIND_CLOSE_RECOUNT_LIMIT
+    ):
+        session.recontagem_solicitada = True
+        db.commit()
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=(
@@ -199,7 +214,12 @@ def close_cash_session_blind(
     db.commit()
     db.refresh(session)
 
-    # Fechamento cego de verdade: operador não recebe o valor esperado nem a diferença
+    # Fechamento cego de verdade: operador não recebe valor esperado, diferença, DINHEIRO nem total_vendas (evita reconstruir dinheiro por subtração)
+    por_forma_out = (
+        dict(por_forma)
+        if is_manager
+        else {k: v for k, v in por_forma.items() if k != "DINHEIRO"}
+    )
     return {
         "id": session.id,
         "operador": session.operador,
@@ -213,14 +233,14 @@ def close_cash_session_blind(
         "vendas_dinheiro": vendas_dinheiro if is_manager else None,
         "total_suprimentos": total_suprimentos if is_manager else None,
         "total_sangrias": total_sangrias if is_manager else None,
-        "total_vendas": total_vendas,
+        "total_vendas": total_vendas if is_manager else None,
         "quantidade_vendas": len(concluded_sales),
-        "por_forma_pagamento": dict(por_forma),
+        "por_forma_pagamento": por_forma_out,
         "fechamento_cego": not is_manager,
     }
 
 
-def serialize_sale(db: Session, sale: Sale) -> dict[str, Any]:
+def serialize_sale(db: Session, sale: Sale, *, include_cost: bool = True) -> dict[str, Any]:
     prod_ids = [item.produto_id for item in sale.items]
     prod_map = {}
     if prod_ids:
@@ -229,6 +249,9 @@ def serialize_sale(db: Session, sale: Sale) -> dict[str, Any]:
 
     total_pago = sum(p.valor for p in sale.payments)
     troco = max(0.0, round(total_pago - sale.total, 2)) if sale.status == SaleStatus.CONCLUIDA.value else 0.0
+    active_items = [it for it in sale.items if not it.cancelado]
+    bruto_active = round(sum(round(it.preco_unitario * it.quantidade, 2) for it in active_items), 2)
+    desconto_total = round(max(0.0, bruto_active - float(sale.total or 0.0)), 2) if sale.status == SaleStatus.CONCLUIDA.value else 0.0
     customer_nome = None
     if sale.customer_id is not None:
         cust = db.query(Customer).filter(Customer.id == sale.customer_id).first()
@@ -242,6 +265,7 @@ def serialize_sale(db: Session, sale: Sale) -> dict[str, Any]:
         "data": sale.data,
         "subtotal": sale.subtotal,
         "desconto_geral_pct": sale.desconto_geral_pct,
+        "desconto_total": desconto_total,
         "total": sale.total,
         "troco": troco,
         "status": sale.status,
@@ -258,7 +282,7 @@ def serialize_sale(db: Session, sale: Sale) -> dict[str, Any]:
                 "batch_id": it.batch_id,
                 "quantidade": it.quantidade,
                 "preco_unitario": it.preco_unitario,
-                "custo_unitario": it.custo_unitario,
+                "custo_unitario": it.custo_unitario if include_cost else None,
                 "desconto_item": it.desconto_item,
                 "cancelado": it.cancelado,
                 "motivo_cancelamento": it.motivo_cancelamento,
@@ -291,10 +315,18 @@ def create_sale(
     from app.services.settings_service import get_or_create_store_settings
 
     clean_client_id = payload.client_sale_id.strip() if payload.client_sale_id and payload.client_sale_id.strip() else None
+    include_cost = user_has_permission(user, "VISUALIZAR_CUSTO")
+    is_manager_op = user_has_permission(user, "GESTAO_OPERACAO")
     if clean_client_id:
         existing = db.query(Sale).filter(Sale.client_sale_id == clean_client_id).first()
         if existing is not None:
-            return serialize_sale(db, existing)
+            existing_sess = db.query(CashSession).filter(CashSession.id == existing.sessao_id).first()
+            if not is_manager_op and (existing_sess is None or existing_sess.operador != user.username):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Identificador de venda (client_sale_id) já utilizado em outra sessão.",
+                )
+            return serialize_sale(db, existing, include_cost=include_cost)
 
     try:
         session = get_open_session(db, sessao_id=payload.sessao_id)
@@ -303,35 +335,44 @@ def create_sale(
             raise
         session = open_cash_session(db, operador=user.username, valor_inicial=0.0, user=user)
 
+    if not is_manager_op and session.operador != user.username:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"A sessão de caixa aberta (#{session.id}) pertence a outro operador. Apenas o titular ou gerência pode registrar vendas nela.",
+        )
+
     now = datetime.now()
     sale_dt = now
     revisao_pendente = False
     revisao_motivos: list[str] = []
 
     if payload.data_offline is not None:
+        if not from_offline_sync:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="O campo data_offline é permitido exclusivamente na sincronização de vendas offline.",
+            )
         raw_dt = payload.data_offline.replace(tzinfo=None)
+        if raw_dt > now + timedelta(minutes=5):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="A data offline da venda não pode estar no futuro.",
+            )
         if raw_dt < session.abertura - timedelta(minutes=5):
-            if from_offline_sync:
-                revisao_pendente = True
-                revisao_motivos.append(
-                    f"Data offline ({raw_dt.strftime('%d/%m/%Y %H:%M')}) anterior à abertura do caixa atual; registrada na competência corrente."
-                )
-                sale_dt = now
-            else:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=(
-                        f"A data offline ({raw_dt.strftime('%d/%m/%Y %H:%M')}) não pode ser anterior "
-                        f"à abertura do caixa atual ({session.abertura.strftime('%d/%m/%Y %H:%M')})."
-                    ),
-                )
+            revisao_pendente = True
+            revisao_motivos.append(
+                f"Data offline ({raw_dt.strftime('%d/%m/%Y %H:%M')}) anterior à abertura do caixa atual; registrada na competência corrente."
+            )
+            sale_dt = now
         else:
             sale_dt = raw_dt
 
     try:
         assert_period_open(db, sale_dt.date(), "registro de venda")
     except HTTPException:
-        if from_offline_sync:
+        if from_offline_sync and sale_dt.date() != now.date():
+            # Só realoca para a competência corrente se a competência corrente estiver ABERTA
+            assert_period_open(db, now.date(), "registro de venda offline")
             revisao_pendente = True
             revisao_motivos.append(
                 f"Competência original ({sale_dt.strftime('%m/%Y')}) já fechada; venda offline aceita na competência corrente para revisão contábil."
@@ -346,6 +387,8 @@ def create_sale(
     # 1. Pré-valida itens, aplica preço REAL do servidor por lote FEFO (1 linha por lote consumido)
     #    Ignora/bloqueia qualquer manipulação manual de preco_unitario pelo operador
     planned_lines: list[dict[str, Any]] = []
+    reserved_by_batch: dict[int, float] = {}
+    reserved_non_batch: dict[int, float] = {}
     subtotal = 0.0
     bruto_total = 0.0
     max_item_discount_pct = 0.0
@@ -363,6 +406,12 @@ def create_sale(
             product = _get_or_create_diverso_product(db)
             preco_unit = round(float(item_in.preco_unitario), 2)
             desc_avulsa = item_in.descricao_avulsa.strip()
+            can_view_cost = user_has_permission(user, "VISUALIZAR_CUSTO")
+            if item_in.custo_unitario_avulso is not None and not can_view_cost:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Seu perfil não tem permissão para informar custo unitário avulso.",
+                )
             custo_est = (
                 round(float(item_in.custo_unitario_avulso), 4)
                 if item_in.custo_unitario_avulso is not None
@@ -415,6 +464,12 @@ def create_sale(
                     detail="Informe preco_unitario > 0 para Produto Diverso.",
                 )
             preco_unit = round(float(item_in.preco_unitario), 2)
+            can_view_cost = user_has_permission(user, "VISUALIZAR_CUSTO")
+            if item_in.custo_unitario_avulso is not None and not can_view_cost:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Seu perfil não tem permissão para informar custo unitário avulso.",
+                )
             custo_est = (
                 round(float(item_in.custo_unitario_avulso), 4)
                 if item_in.custo_unitario_avulso is not None
@@ -430,7 +485,13 @@ def create_sale(
                 }
             ]
         else:
-            lot_allocs = plan_fefo_lot_pricing(db, product, float(item_in.quantidade))
+            lot_allocs = plan_fefo_lot_pricing(
+                db,
+                product,
+                float(item_in.quantidade),
+                reserved_by_batch=reserved_by_batch,
+                reserved_non_batch=reserved_non_batch,
+            )
             # Bloqueia manipulação manual de preco_unitario pelo operador/API
             if item_in.preco_unitario is not None:
                 sent_p = round(float(item_in.preco_unitario), 2)
@@ -504,22 +565,15 @@ def create_sale(
     auth_methods: list[str] = []
     if has_any_discount and not can_manage_discount:
         if payload.manager_auth_tokens:
-            try:
-                grants = consume_manager_auth_tokens(
-                    db,
-                    requester=user,
-                    permission="DESCONTO_ACIMA_LIMITE",
-                    tokens=payload.manager_auth_tokens,
-                    required_count=max(1, total_discounts_count),
-                )
-                authorized_by = grants[-1].manager_username
-                auth_methods = sorted({g.metodo for g in grants})
-            except HTTPException:
-                if from_offline_sync:
-                    revisao_pendente = True
-                    revisao_motivos.append("Venda offline com desconto requer conferência gerencial posterior.")
-                else:
-                    raise
+            grants = consume_manager_auth_tokens(
+                db,
+                requester=user,
+                permission="DESCONTO_ACIMA_LIMITE",
+                tokens=payload.manager_auth_tokens,
+                required_count=max(1, total_discounts_count),
+            )
+            authorized_by = grants[-1].manager_username
+            auth_methods = sorted({g.metodo for g in grants})
         elif total_discounts_count <= 1 and (
             (payload.manager_card_code and payload.manager_card_code.strip())
             or (payload.manager_username and payload.manager_password)
@@ -533,9 +587,6 @@ def create_sale(
                 payload.manager_card_code,
             )
             auth_methods = ["CARTAO" if (payload.manager_card_code and payload.manager_card_code.strip()) else "SENHA"]
-        elif from_offline_sync:
-            revisao_pendente = True
-            revisao_motivos.append("Venda offline com desconto sem token online; marcada para revisão do gerente.")
         elif total_discounts_count > 1:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -724,7 +775,7 @@ def create_sale(
 
     db.commit()
     db.refresh(sale)
-    return serialize_sale(db, sale)
+    return serialize_sale(db, sale, include_cost=include_cost)
 
 
 def _restore_item_fefo_batches(
@@ -810,10 +861,14 @@ def _assert_can_cancel_sale(db: Session, sale: Sale, user: User) -> None:
     )
     if not user_has_permission(user, "GESTAO_OPERACAO"):
         sess = db.query(CashSession).filter(CashSession.id == sale.sessao_id).first()
-        if sess is None or sess.status != CashSessionStatus.ABERTO.value:
+        if (
+            sess is None
+            or sess.status != CashSessionStatus.ABERTO.value
+            or sess.operador != user.username
+        ):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail="Operador só pode cancelar vendas da sessão de caixa aberta atual. Solicite ao gerente.",
+                detail="Operador só pode cancelar vendas da sua própria sessão de caixa aberta atual. Solicite ao gerente.",
             )
 
 
@@ -824,8 +879,9 @@ def cancel_sale(
     motivo: str,
     user: User,
     autorizado_por: str | None = None,
+    skip_fiscal_check: bool = False,
 ) -> dict[str, Any]:
-    """Cancela venda integral com motivo obrigatório, trava de período/sessão, estorno FEFO e registro no AuditLog."""
+    """Cancela venda integral com motivo obrigatório, trava de período/sessão/fiscal, estorno FEFO e AuditLog."""
     if not motivo or len(motivo.strip()) < 5:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -837,6 +893,40 @@ def cancel_sale(
     if sale.status == SaleStatus.CANCELADA.value:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Venda já está cancelada.")
     _assert_can_cancel_sale(db, sale, user)
+
+    if not skip_fiscal_check:
+        from app.models.fiscal import FiscalDocStatus, FiscalDocument
+
+        auth_doc = (
+            db.query(FiscalDocument)
+            .filter(
+                FiscalDocument.sale_id == sale.id,
+                FiscalDocument.status == FiscalDocStatus.AUTORIZADO.value,
+            )
+            .first()
+        )
+        if auth_doc is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"Esta venda possui documento fiscal autorizado (#{auth_doc.numero}/{auth_doc.serie}). "
+                    "Cancele pela tela de Notas Fiscais para estornar venda e NFC-e/NF-e juntos."
+                ),
+            )
+
+    # Trava atômica condicional contra race condition de duplo cancelamento/estorno
+    updated_sale = (
+        db.query(Sale)
+        .filter(Sale.id == sale.id, Sale.status != SaleStatus.CANCELADA.value)
+        .update(
+            {"status": SaleStatus.CANCELADA.value, "motivo_cancelamento": motivo.strip()},
+            synchronize_session=False,
+        )
+    )
+    if updated_sale != 1:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Venda já está cancelada.")
+    sale.status = SaleStatus.CANCELADA.value
+    sale.motivo_cancelamento = motivo.strip()
 
     itens_cancelados = []
     for item in sale.items:
@@ -868,9 +958,6 @@ def cancel_sale(
         if rec.status in (ReceivableStatus.ABERTO.value, ReceivableStatus.PARCIAL.value):
             rec.status = ReceivableStatus.CANCELADO.value
 
-    sale.status = SaleStatus.CANCELADA.value
-    sale.motivo_cancelamento = motivo.strip()
-
     log_audit(
         db,
         acao="CANCELAR_VENDA",
@@ -886,7 +973,7 @@ def cancel_sale(
     )
     db.commit()
     db.refresh(sale)
-    return serialize_sale(db, sale)
+    return serialize_sale(db, sale, include_cost=user_has_permission(user, "VISUALIZAR_CUSTO"))
 
 
 def cancel_sale_item(
@@ -898,7 +985,7 @@ def cancel_sale_item(
     user: User,
     autorizado_por: str | None = None,
 ) -> dict[str, Any]:
-    """Cancela um item específico da venda com motivo obrigatório, trava de período/sessão e estorno de estoque."""
+    """Cancela um item específico da venda com motivo obrigatório, trava de período/sessão/fiscal e estorno."""
     if not motivo or len(motivo.strip()) < 5:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -911,14 +998,44 @@ def cancel_sale_item(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Venda já foi cancelada integralmente.")
     _assert_can_cancel_sale(db, sale, user)
 
+    from app.models.fiscal import FiscalDocStatus, FiscalDocument
+
+    auth_doc = (
+        db.query(FiscalDocument)
+        .filter(
+            FiscalDocument.sale_id == sale.id,
+            FiscalDocument.status == FiscalDocStatus.AUTORIZADO.value,
+        )
+        .first()
+    )
+    if auth_doc is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"Não é permitido cancelar item isolado de venda com documento fiscal autorizado (#{auth_doc.numero}/{auth_doc.serie}). "
+                "Realize o cancelamento integral da nota fiscal."
+            ),
+        )
+
     item = next((i for i in sale.items if i.id == item_id), None)
     if item is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Item não encontrado nesta venda.")
     if item.cancelado:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Item já está cancelado.")
 
+    # Trava atômica condicional contra duplo estorno de item
+    updated_item = (
+        db.query(SaleItem)
+        .filter(SaleItem.id == item.id, SaleItem.cancelado.is_(False))
+        .update({"cancelado": True, "motivo_cancelamento": motivo.strip()}, synchronize_session=False)
+    )
+    if updated_item != 1:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Item já está cancelado.")
+    item.cancelado = True
+    item.motivo_cancelamento = motivo.strip()
+
     product = db.query(Product).filter(Product.id == item.produto_id).first()
-    if product is not None:
+    if product is not None and product.codigo_interno != "__DIVERSO__":
         _restore_item_fefo_batches(
             db,
             sale,
@@ -928,19 +1045,40 @@ def cancel_sale_item(
             motivo=f"Cancelamento item #{item.id} da venda #{sale.id}: {motivo.strip()}",
         )
 
-    item.cancelado = True
-    item.motivo_cancelamento = motivo.strip()
-
-    # Recalcula subtotal e total dos itens remanescentes
+    # Recalcula subtotal, total e ajusta SalePayment proporcionalmente ao novo total (evita distorção no caixa/Livro Caixa)
+    old_total = float(sale.total or 0.0)
     active_items = [i for i in sale.items if not i.cancelado]
     if not active_items:
         sale.subtotal = 0.0
         sale.total = 0.0
         sale.status = SaleStatus.CANCELADA.value
         sale.motivo_cancelamento = f"Todos os itens cancelados ({motivo.strip()})"
+        for pay in sale.payments:
+            pay.valor = 0.0
     else:
         sale.subtotal = round(sum(i.preco_unitario * i.quantidade - i.desconto_item for i in active_items), 2)
         sale.total = round(sale.subtotal * (1.0 - sale.desconto_geral_pct / 100.0), 2)
+        if old_total > 0 and sale.payments:
+            ratio = max(0.0, sale.total / old_total)
+            total_pago_orig = sum(float(p.valor or 0.0) for p in sale.payments)
+            troco_orig = max(0.0, round(total_pago_orig - old_total, 2))
+            troco_rem = troco_orig
+            net_pays: list[tuple[SalePayment, float]] = []
+            for p in sale.payments:
+                v = float(p.valor or 0.0)
+                if p.forma.upper() == "DINHEIRO" and troco_rem > 0:
+                    abat = min(v, troco_rem)
+                    v = round(v - abat, 2)
+                    troco_rem = round(troco_rem - abat, 2)
+                net_pays.append((p, v))
+            restante_target = sale.total
+            for idx_p, (p, net_v) in enumerate(net_pays):
+                if idx_p == len(net_pays) - 1:
+                    p.valor = round(max(0.0, restante_target), 2)
+                else:
+                    novo_v = round(net_v * ratio, 2)
+                    p.valor = novo_v
+                    restante_target = round(restante_target - novo_v, 2)
 
     valor_item_cancelado = round(item.preco_unitario * item.quantidade - item.desconto_item, 2)
     nome_item_cancelado = item.descricao_avulsa or (product.nome if product else f"Produto #{item.produto_id}")
@@ -964,7 +1102,7 @@ def cancel_sale_item(
     )
     db.commit()
     db.refresh(sale)
-    return serialize_sale(db, sale)
+    return serialize_sale(db, sale, include_cost=user_has_permission(user, "VISUALIZAR_CUSTO"))
 
 
 def register_cash_movement(
@@ -978,9 +1116,17 @@ def register_cash_movement(
     autorizado_por: str | None = None,
 ) -> CashMovement:
     """Registra sangria ou suprimento no caixa aberto com motivo obrigatório."""
+    from app.services.payroll_service import assert_period_open
+
+    assert_period_open(db, date.today(), f"registro de {tipo.value.lower()} no caixa")
     if not motivo or len(motivo.strip()) < 3:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Motivo é obrigatório.")
     session = get_open_session(db, sessao_id=sessao_id)
+    if not user_has_permission(user, "GESTAO_OPERACAO") and session.operador != user.username:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"A sessão de caixa aberta (#{session.id}) pertence a outro operador. Apenas o titular ou gerência pode movimentá-la.",
+        )
     if tipo == CashMovementType.SANGRIA:
         saldo_fisico, _, _, _ = compute_session_physical_cash(db, session)
         if round(valor, 2) > saldo_fisico + 0.01:
@@ -1252,11 +1398,25 @@ def sync_offline_sales(db: Session, payload: Any, user: User) -> dict[str, Any]:
     com_erro = 0
     valor_sincronizado = 0.0
 
+    is_manager_op = user_has_permission(user, "GESTAO_OPERACAO")
     for venda_in in payload.vendas:
         cid = venda_in.client_sale_id.strip() if venda_in.client_sale_id and venda_in.client_sale_id.strip() else None
         if cid:
             existing = db.query(Sale).filter(Sale.client_sale_id == cid).first()
             if existing is not None:
+                existing_sess = db.query(CashSession).filter(CashSession.id == existing.sessao_id).first()
+                if not is_manager_op and (existing_sess is None or existing_sess.operador != user.username):
+                    com_erro += 1
+                    resultados.append(
+                        {
+                            "client_sale_id": cid,
+                            "status": "ERRO",
+                            "sale_id": None,
+                            "total": 0.0,
+                            "erro": "Identificador de venda já utilizado em outra sessão.",
+                        }
+                    )
+                    continue
                 ja_sincronizadas += 1
                 resultados.append(
                     {

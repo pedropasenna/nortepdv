@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import date
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.schemas.auth import ManagerAuthFields
 
@@ -36,5 +36,7 @@ class CheckExpiryResponse(BaseModel):
 
 
 class DiscardBatchRequest(ManagerAuthFields):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     motivo: str = Field(default="Descarte por proximidade/vencimento de validade", min_length=3, max_length=255)
-    quantidade: float | None = Field(default=None, gt=0)
+    quantidade: float | None = Field(default=None, gt=0, le=1e9)

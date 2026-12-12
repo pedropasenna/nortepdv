@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import csv
 import io
+import math
+import re
 import xml.etree.ElementTree as ET
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from fastapi import HTTPException, status
@@ -24,6 +26,7 @@ from app.models.product import (
     StockMovementType,
 )
 from app.models.user import User
+from app.services.payroll_service import assert_period_open
 from app.services.audit_service import log_audit
 from app.services.finance_service import normalize_cnpj
 from app.services.settings_service import get_or_create_store_settings
@@ -72,14 +75,193 @@ def _text(elem: ET.Element | None, child_name: str, default: str = "") -> str:
     return default
 
 
-def parse_nfe_xml(xml_bytes: bytes | str) -> dict[str, Any]:
-    """Faz parse de XML NF-e (com ou sem namespace) via xml.etree.ElementTree."""
+def _safe_xml_float(raw: str | None, field_name: str, *, default: float = 0.0, allow_negative: bool = False) -> float:
+    if raw is None or not str(raw).strip():
+        return default
     try:
-        if isinstance(xml_bytes, str):
-            root = ET.fromstring(xml_bytes.encode("utf-8"))
-        else:
-            root = ET.fromstring(xml_bytes)
-    except ET.ParseError as exc:
+        val = float(str(raw).strip().replace(",", "."))
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Valor numérico inválido no XML da NF-e para o campo '{field_name}': {raw!r}.",
+        ) from exc
+    if not math.isfinite(val):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Valor não finito (NaN/Infinity) rejeitado no campo '{field_name}' da NF-e.",
+        )
+    if not allow_negative and val < 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Valor negativo não permitido no campo '{field_name}' da NF-e ({val}).",
+        )
+    return val
+
+
+def _apply_stock_entry_with_batch_integrity(
+    db: Session,
+    product: Product,
+    *,
+    estoque_ant: float,
+    custo_ant: float,
+    qty_total: float,
+    custo_novo: float,
+    rastros: list[dict[str, Any]],
+    fallback_lot_code: str,
+    motivo: str,
+    referencia: str,
+) -> float:
+    """Garante integridade total entre Product.estoque_atual, Batch e StockMovement nas importações NF-e/CSV."""
+    existing_batches = db.query(Batch).filter(Batch.produto_id == product.id).count()
+    has_rastros = bool(rastros)
+
+    # 1. Se o produto já tinha saldo sem lote e agora entra com lote, migra o saldo pré-existente para LOTE-INICIAL
+    if has_rastros and existing_batches == 0 and estoque_ant > 1e-9:
+        init_batch = Batch(
+            produto_id=product.id,
+            codigo_lote=f"LOTE-INICIAL-{product.id}",
+            quantidade=round(estoque_ant, 4),
+            data_validade=date.today() + timedelta(days=365),
+            custo_unitario=custo_ant,
+            status=BatchStatus.ATIVO.value,
+        )
+        db.add(init_batch)
+        db.flush()
+        existing_batches = 1
+
+    now_dt = datetime.now()
+    if has_rastros:
+        total_rastros = 0.0
+        for idx_r, r in enumerate(rastros, start=1):
+            q_lote = float(r.get("qLote") or 0.0)
+            if q_lote <= 0:
+                continue
+            try:
+                d_val = date.fromisoformat(str(r.get("dVal") or "")[:10]) if r.get("dVal") else date.today() + timedelta(days=365)
+            except ValueError:
+                d_val = date.today() + timedelta(days=365)
+            batch = Batch(
+                produto_id=product.id,
+                codigo_lote=(r.get("nLote") or f"{fallback_lot_code}-L{idx_r}")[:80],
+                quantidade=round(q_lote, 4),
+                data_validade=d_val,
+                custo_unitario=custo_novo,
+                status=BatchStatus.ATIVO.value,
+            )
+            db.add(batch)
+            db.flush()
+            db.add(
+                StockMovement(
+                    produto_id=product.id,
+                    batch_id=batch.id,
+                    tipo=StockMovementType.ENTRADA.value,
+                    quantidade=round(q_lote, 4),
+                    custo_unitario=custo_novo,
+                    motivo=motivo,
+                    referencia=referencia,
+                    data=now_dt,
+                )
+            )
+            total_rastros = round(total_rastros + q_lote, 4)
+
+        if total_rastros + 1e-6 < qty_total:
+            diff = round(qty_total - total_rastros, 4)
+            rem_batch = Batch(
+                produto_id=product.id,
+                codigo_lote=f"{fallback_lot_code}-RESTO"[:80],
+                quantidade=diff,
+                data_validade=date.today() + timedelta(days=365),
+                custo_unitario=custo_novo,
+                status=BatchStatus.ATIVO.value,
+            )
+            db.add(rem_batch)
+            db.flush()
+            db.add(
+                StockMovement(
+                    produto_id=product.id,
+                    batch_id=rem_batch.id,
+                    tipo=StockMovementType.ENTRADA.value,
+                    quantidade=diff,
+                    custo_unitario=custo_novo,
+                    motivo=motivo,
+                    referencia=referencia,
+                    data=now_dt,
+                )
+            )
+            return qty_total
+        return total_rastros if total_rastros > 0 else qty_total
+
+    if existing_batches > 0:
+        auto_batch = Batch(
+            produto_id=product.id,
+            codigo_lote=fallback_lot_code[:80],
+            quantidade=round(qty_total, 4),
+            data_validade=date.today() + timedelta(days=365),
+            custo_unitario=custo_novo,
+            status=BatchStatus.ATIVO.value,
+        )
+        db.add(auto_batch)
+        db.flush()
+        db.add(
+            StockMovement(
+                produto_id=product.id,
+                batch_id=auto_batch.id,
+                tipo=StockMovementType.ENTRADA.value,
+                quantidade=round(qty_total, 4),
+                custo_unitario=custo_novo,
+                motivo=motivo,
+                referencia=referencia,
+                data=now_dt,
+            )
+        )
+        return qty_total
+
+    db.add(
+        StockMovement(
+            produto_id=product.id,
+            batch_id=None,
+            tipo=StockMovementType.ENTRADA.value,
+            quantidade=round(qty_total, 4),
+            custo_unitario=custo_novo,
+            motivo=motivo,
+            referencia=referencia,
+            data=now_dt,
+        )
+    )
+    return qty_total
+
+
+def parse_nfe_xml(xml_bytes: bytes | str) -> dict[str, Any]:
+    """Faz parse seguro de XML NF-e bloqueando DTD/XXE/Billion Laughs e validando chave de 44 dígitos."""
+    raw_bytes = xml_bytes.encode("utf-8") if isinstance(xml_bytes, str) else xml_bytes
+    if len(raw_bytes) > 5 * 1024 * 1024:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail="XML da NF-e excede o tamanho máximo permitido (5 MB).",
+        )
+    decoded_scan = ""
+    for enc in ("utf-8", "utf-16", "latin-1"):
+        try:
+            decoded_scan = raw_bytes.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    upper_scan = decoded_scan.upper()
+    if "<!DOCTYPE" in upper_scan or "<!ENTITY" in upper_scan:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="XML rejeitado por segurança: declarações DTD/ENTITY não são permitidas em NF-e.",
+        )
+    try:
+        try:
+            import defusedxml.ElementTree as SafeET  # type: ignore
+
+            root = SafeET.fromstring(raw_bytes)
+        except ImportError:
+            root = ET.fromstring(raw_bytes)
+    except HTTPException:
+        raise
+    except Exception as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"XML de NF-e inválido: {exc}",
@@ -98,10 +280,10 @@ def parse_nfe_xml(xml_bytes: bytes | str) -> dict[str, Any]:
     if not chave:
         raw_id = inf_nfe.attrib.get("Id", "").strip()
         chave = raw_id[3:] if raw_id.upper().startswith("NFE") else raw_id
-    if not chave:
+    if not chave or not re.fullmatch(r"\d{44}", chave):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Não foi possível extrair a chave de acesso da NF-e.",
+            detail="Chave de acesso da NF-e inválida (deve conter exatamente 44 dígitos numéricos).",
         )
 
     ide = _find_child(inf_nfe, "ide")
@@ -138,12 +320,17 @@ def parse_nfe_xml(xml_bytes: bytes | str) -> dict[str, Any]:
         ncm = _text(prod, "NCM")
         cfop = _text(prod, "CFOP")
         u_com = _text(prod, "uCom") or "UN"
-        q_com = float(_text(prod, "qCom", "0").replace(",", "."))
-        v_un_com = float(_text(prod, "vUnCom", "0").replace(",", "."))
-        v_prod = float(_text(prod, "vProd", str(round(q_com * v_un_com, 2))).replace(",", "."))
-        v_frete = float(_text(prod, "vFrete", "0").replace(",", "."))
-        v_desc = float(_text(prod, "vDesc", "0").replace(",", "."))
-        v_outro = float(_text(prod, "vOutro", "0").replace(",", "."))
+        q_com = _safe_xml_float(_text(prod, "qCom", "0"), "qCom")
+        if q_com <= 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Item '{x_prod or c_prod}' possui quantidade (qCom) inválida ou zerada na NF-e.",
+            )
+        v_un_com = _safe_xml_float(_text(prod, "vUnCom", "0"), "vUnCom")
+        v_prod = _safe_xml_float(_text(prod, "vProd", str(round(q_com * v_un_com, 2))), "vProd")
+        v_frete = _safe_xml_float(_text(prod, "vFrete", "0"), "vFrete")
+        v_desc = _safe_xml_float(_text(prod, "vDesc", "0"), "vDesc")
+        v_outro = _safe_xml_float(_text(prod, "vOutro", "0"), "vOutro")
 
         imposto_el = _find_child(det, "imposto")
         v_ipi = 0.0
@@ -153,13 +340,13 @@ def parse_nfe_xml(xml_bytes: bytes | str) -> dict[str, Any]:
         if imposto_el is not None:
             ipi_val_el = _find_first_descendant(imposto_el, "vIPI")
             if ipi_val_el is not None and ipi_val_el.text:
-                v_ipi = float(ipi_val_el.text.strip().replace(",", "."))
+                v_ipi = _safe_xml_float(ipi_val_el.text, "vIPI")
             st_val_el = _find_first_descendant(imposto_el, "vICMSST")
             if st_val_el is not None and st_val_el.text:
-                v_icms_st = float(st_val_el.text.strip().replace(",", "."))
+                v_icms_st = _safe_xml_float(st_val_el.text, "vICMSST")
             icms_val_el = _find_first_descendant(imposto_el, "vICMS")
             if icms_val_el is not None and icms_val_el.text:
-                v_icms = float(icms_val_el.text.strip().replace(",", "."))
+                v_icms = _safe_xml_float(icms_val_el.text, "vICMS")
             pis_el = _find_child(imposto_el, "PIS")
             if pis_el is not None:
                 cst_el = _find_first_descendant(pis_el, "CST")
@@ -172,7 +359,7 @@ def parse_nfe_xml(xml_bytes: bytes | str) -> dict[str, Any]:
         rastros: list[dict[str, Any]] = []
         for rastro in [c for c in prod if _strip_ns(c.tag) == "rastro"]:
             n_lote = _text(rastro, "nLote")
-            q_lote = float(_text(rastro, "qLote", str(q_com)).replace(",", "."))
+            q_lote = _safe_xml_float(_text(rastro, "qLote", str(q_com)), "qLote")
             d_val = _text(rastro, "dVal")
             if n_lote or d_val:
                 rastros.append({"nLote": n_lote, "qLote": q_lote, "dVal": d_val})
@@ -206,7 +393,7 @@ def parse_nfe_xml(xml_bytes: bytes | str) -> dict[str, Any]:
     icms_tot = _find_first_descendant(inf_nfe, "ICMSTot")
     v_nf_str = _text(icms_tot, "vNF")
     valor_total = (
-        float(v_nf_str.replace(",", "."))
+        _safe_xml_float(v_nf_str, "vNF")
         if v_nf_str
         else round(sum(i["qCom"] * i["vUnCom"] for i in itens), 2)
     )
@@ -217,7 +404,7 @@ def parse_nfe_xml(xml_bytes: bytes | str) -> dict[str, Any]:
         n_dup = _text(dup, "nDup") or f"{numero}-{len(duplicatas) + 1}"
         d_venc_str = _text(dup, "dVenc")
         v_dup_str = _text(dup, "vDup", "0")
-        v_dup = float(v_dup_str.replace(",", "."))
+        v_dup = _safe_xml_float(v_dup_str, "vDup")
         if d_venc_str and v_dup > 0:
             try:
                 d_venc = date.fromisoformat(d_venc_str[:10])
@@ -545,69 +732,38 @@ def import_nfe_xml(
         elif item_ov.get("preco_venda") is not None:
             product.preco_venda = round(float(item_ov["preco_venda"]), 2)
 
-        # Custo médio ponderado: (estoque_atual * custo_atual + qtd_nova * custo_novo) / (estoque_atual + qtd_nova)
+        # Custo médio ponderado + integridade estrita de lotes/Kardex
         estoque_ant = max(0.0, float(product.estoque_atual))
         custo_ant = float(product.custo_atual)
-        novo_estoque = round(estoque_ant + q_nova, 4)
+        q_efetiva = _apply_stock_entry_with_batch_integrity(
+            db,
+            product,
+            estoque_ant=estoque_ant,
+            custo_ant=custo_ant,
+            qty_total=q_nova,
+            custo_novo=custo_novo,
+            rastros=item["rastros"],
+            fallback_lot_code=f"NFE-{parsed['numero']}-{c_prod}",
+            motivo=f"Importação NF-e {parsed['numero']} (CFOP {item['CFOP'] or '-'})",
+            referencia=chave,
+        )
+        novo_estoque = round(estoque_ant + q_efetiva, 4)
         if novo_estoque > 0:
-            novo_custo_medio = round(((estoque_ant * custo_ant) + (q_nova * custo_novo)) / novo_estoque, 4)
+            novo_custo_medio = round(((estoque_ant * custo_ant) + (q_efetiva * custo_novo)) / novo_estoque, 4)
         else:
             novo_custo_medio = custo_novo
 
         product.custo_atual = novo_custo_medio
-        product.estoque_atual = round(product.estoque_atual + q_nova, 4)
+        product.estoque_atual = round(product.estoque_atual + q_efetiva, 4)
         product.margem = calculate_margin(product.preco_venda, product.custo_atual)
         if item["NCM"] and not product.ncm:
             product.ncm = item["NCM"]
-
-        # Cria lotes se houver tags <rastro> com data de validade
-        if item["rastros"]:
-            for r in item["rastros"]:
-                try:
-                    d_val = date.fromisoformat(r["dVal"][:10]) if r["dVal"] else date(date.today().year + 1, 12, 31)
-                except ValueError:
-                    d_val = date(date.today().year + 1, 12, 31)
-                batch = Batch(
-                    produto_id=product.id,
-                    codigo_lote=r["nLote"] or f"NFE-{parsed['numero']}-{c_prod}",
-                    quantidade=r["qLote"],
-                    data_validade=d_val,
-                    custo_unitario=custo_novo,
-                    status=BatchStatus.ATIVO.value,
-                )
-                db.add(batch)
-                db.flush()
-                db.add(
-                    StockMovement(
-                        produto_id=product.id,
-                        batch_id=batch.id,
-                        tipo=StockMovementType.ENTRADA.value,
-                        quantidade=r["qLote"],
-                        custo_unitario=custo_novo,
-                        motivo=f"Importação NF-e {parsed['numero']} (CFOP {item['CFOP'] or '-'})",
-                        referencia=chave,
-                        data=datetime.now(),
-                    )
-                )
-        else:
-            db.add(
-                StockMovement(
-                    produto_id=product.id,
-                    batch_id=None,
-                    tipo=StockMovementType.ENTRADA.value,
-                    quantidade=q_nova,
-                    custo_unitario=custo_novo,
-                    motivo=f"Importação NF-e {parsed['numero']} (CFOP {item['CFOP'] or '-'})",
-                    referencia=chave,
-                    data=datetime.now(),
-                )
-            )
 
         resumo_item = {
             "produto_id": product.id,
             "nome": product.nome,
             "status": product.status,
-            "quantidade_entrada": q_nova,
+            "quantidade_entrada": q_efetiva,
             "custo_unitario_nfe": custo_novo,
             "custo_medio_ponderado": product.custo_atual,
             "estoque_atual": product.estoque_atual,
@@ -617,9 +773,10 @@ def import_nfe_xml(
         else:
             produtos_atualizados.append(resumo_item)
 
-    # 4. Gera contas a pagar a partir das duplicatas
+    # 4. Gera contas a pagar a partir das duplicatas (validando trava mensal em cada vencimento)
     contas_geradas: list[dict[str, Any]] = []
     for dup in parsed["duplicatas"]:
+        assert_period_open(db, dup["dVenc"], f"duplicata NF-e {parsed['numero']}")
         expense = Expense(
             descricao=f"Compra NF-e {parsed['numero']} - {supplier.nome} (Dup {dup['nDup']})",
             categoria="Compras / Mercadorias",
@@ -650,9 +807,11 @@ def import_nfe_xml(
             }
         )
 
-    # 5. Salva cópia local do XML e registra ImportedNFe
+    # 5. Salva cópia local do XML com verificação de path traversal e registra ImportedNFe
     ensure_directories()
-    xml_file = XML_DIR / f"entrada_nfe_{chave}.xml"
+    xml_file = (XML_DIR / f"entrada_nfe_{chave}.xml").resolve()
+    if not xml_file.is_relative_to(XML_DIR.resolve()):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Caminho de arquivo XML inválido.")
     xml_file.write_bytes(xml_bytes)
 
     imported = ImportedNFe(
@@ -716,6 +875,9 @@ def build_spreadsheet_template_csv() -> bytes:
 
 def import_spreadsheet_csv(db: Session, csv_bytes: bytes, user: User) -> dict[str, Any]:
     """Importa entrada de mercadoria via planilha CSV (compra sem nota), atualizando custo médio e estoque."""
+    import math
+
+    assert_period_open(db, date.today(), "importação de planilha CSV")
     try:
         text = csv_bytes.decode("utf-8-sig")
     except UnicodeDecodeError:
@@ -743,14 +905,30 @@ def import_spreadsheet_csv(db: Session, csv_bytes: bytes, user: User) -> dict[st
         ncm = norm.get("ncm") or None
         unidade = norm.get("unidade") or "UN"
         categoria = norm.get("categoria") or "Planilha"
-        qtd = float((norm.get("quantidade") or "0").replace(",", "."))
-        custo = float((norm.get("custo_unitario") or norm.get("custo") or "0").replace(",", "."))
-        preco_str = norm.get("preco_venda") or norm.get("preco") or ""
-        preco = (
-            float(preco_str.replace(",", "."))
-            if preco_str
-            else round(custo * (1.0 + max(0.0, st.margem_padrao_pct) / 100.0), 2)
-        )
+        try:
+            qtd = float((norm.get("quantidade") or "0").replace(",", "."))
+            custo = float((norm.get("custo_unitario") or norm.get("custo") or "0").replace(",", "."))
+            preco_str = norm.get("preco_venda") or norm.get("preco") or ""
+            preco = (
+                float(preco_str.replace(",", "."))
+                if preco_str
+                else round(custo * (1.0 + max(0.0, st.margem_padrao_pct) / 100.0), 2)
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Linha {idx} da planilha contém valor numérico inválido (quantidade, custo ou preço).",
+            ) from exc
+        if any(math.isnan(v) or math.isinf(v) for v in (qtd, custo, preco)):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Linha {idx} da planilha contém número inválido (NaN/Inf).",
+            )
+        if custo < 0 or preco < 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Linha {idx} da planilha possui custo ou preço de venda negativo.",
+            )
         validade_str = norm.get("validade") or ""
         lote_str = norm.get("lote") or ""
 
@@ -790,42 +968,31 @@ def import_spreadsheet_csv(db: Session, csv_bytes: bytes, user: User) -> dict[st
             atualizados += 1
 
         est_ant = max(0.0, float(product.estoque_atual))
-        novo_est = round(est_ant + qtd, 4)
-        if novo_est > 0:
-            product.custo_atual = round(((est_ant * product.custo_atual) + (qtd * custo)) / novo_est, 4)
-        product.estoque_atual = round(product.estoque_atual + qtd, 4)
-        product.margem = calculate_margin(product.preco_venda, product.custo_atual)
-
-        batch_id = None
+        custo_ant = float(product.custo_atual)
+        rastros_csv: list[dict[str, Any]] = []
         if validade_str:
             try:
-                d_val = date.fromisoformat(validade_str[:10])
-                batch = Batch(
-                    produto_id=product.id,
-                    codigo_lote=lote_str or f"PLAN-{idx}",
-                    quantidade=qtd,
-                    data_validade=d_val,
-                    custo_unitario=custo,
-                    status=BatchStatus.ATIVO.value,
-                )
-                db.add(batch)
-                db.flush()
-                batch_id = batch.id
+                d_val_ok = date.fromisoformat(validade_str[:10])
+                rastros_csv.append({"nLote": lote_str or f"PLAN-{idx}", "qLote": qtd, "dVal": d_val_ok.isoformat()})
             except ValueError:
                 pass
-
-        db.add(
-            StockMovement(
-                produto_id=product.id,
-                batch_id=batch_id,
-                tipo=StockMovementType.ENTRADA.value,
-                quantidade=qtd,
-                custo_unitario=custo,
-                motivo="Entrada via Planilha CSV (compra sem NF-e)",
-                referencia=f"PLANILHA-{datetime.now().strftime('%Y%m%d%H%M')}",
-                data=datetime.now(),
-            )
+        q_efetiva = _apply_stock_entry_with_batch_integrity(
+            db,
+            product,
+            estoque_ant=est_ant,
+            custo_ant=custo_ant,
+            qty_total=qtd,
+            custo_novo=custo,
+            rastros=rastros_csv,
+            fallback_lot_code=lote_str or f"PLAN-{idx}",
+            motivo="Entrada via Planilha CSV (compra sem NF-e)",
+            referencia=f"PLANILHA-{datetime.now().strftime('%Y%m%d%H%M')}",
         )
+        novo_est = round(est_ant + q_efetiva, 4)
+        if novo_est > 0:
+            product.custo_atual = round(((est_ant * custo_ant) + (q_efetiva * custo)) / novo_est, 4)
+        product.estoque_atual = round(product.estoque_atual + q_efetiva, 4)
+        product.margem = calculate_margin(product.preco_venda, product.custo_atual)
         itens_resumo.append(
             {
                 "produto_id": product.id,

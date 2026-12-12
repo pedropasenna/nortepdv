@@ -206,6 +206,9 @@ def confirm_batch_discard(
     autorizado_por: str | None = None,
 ) -> dict[str, Any]:
     """Confirma descarte total ou parcial de um lote, gerando StockMovement PERDA e nota fiscal de baixa (CFOP 5927)."""
+    from app.services.payroll_service import assert_period_open
+
+    assert_period_open(db, date.today(), "descarte de lote")
     batch = db.query(Batch).filter(Batch.id == batch_id).first()
     if batch is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Lote não encontrado.")
@@ -251,23 +254,27 @@ def confirm_batch_discard(
     db.add(movement)
     db.flush()
 
-    # Emite registro de nota fiscal de baixa de estoque por perda/deterioração (CFOP 5927) no simulador
+    # Emite registro de nota fiscal de baixa de estoque por perda/deterioração (CFOP 5927) em savepoint isolado
     nota_baixa_id = None
+    nota_perda_numero = None
     try:
         from app.services.fiscal_service import FiscalService
 
-        f_doc = FiscalService().emitir_baixa_perda(
-            db,
-            product=product,
-            batch=batch,
-            quantidade=qtd_descartada,
-            custo_unitario=custo_perda,
-            motivo=motivo.strip(),
-            username=username or "sistema",
-        )
-        nota_baixa_id = f_doc.id
+        with db.begin_nested():
+            f_doc = FiscalService().emitir_baixa_perda(
+                db,
+                product=product,
+                batch=batch,
+                quantidade=qtd_descartada,
+                custo_unitario=custo_perda,
+                motivo=motivo.strip(),
+                username=username or "sistema",
+            )
+            nota_baixa_id = f_doc.id
+            nota_perda_numero = f_doc.numero
     except Exception:
         nota_baixa_id = None
+        nota_perda_numero = None
 
     log_audit(
         db,
@@ -302,6 +309,7 @@ def confirm_batch_discard(
         "valor_perda": round(qtd_descartada * custo_perda, 2),
         "movement_id": movement.id,
         "nota_baixa_cfop_5927_id": nota_baixa_id,
+        "nota_perda_numero": nota_perda_numero,
         "estoque_atual_produto": product.estoque_atual,
     }
 
@@ -312,9 +320,8 @@ def get_expiry_summary(
     janela_dias: int | None = None,
     referencia_data: date | None = None,
 ) -> dict[str, Any]:
-    """Retorna visão gerencial da validade com 4 KPIs financeiros e lotes ordenados por vencimento."""
+    """Retorna visão gerencial somente leitura da validade com 4 KPIs financeiros e lotes ordenados por vencimento."""
     hoje = referencia_data or date.today()
-    check_expiry(db, referencia_data=hoje)
     st = get_or_create_store_settings(db)
     janela = janela_dias if (janela_dias is not None and janela_dias > 0) else st.dias_aviso_validade
     limite = hoje + timedelta(days=janela)
@@ -494,6 +501,11 @@ def apply_batch_promotion(
     novo_preco = round(float(preco_promocional), 2)
     if novo_preco <= 0:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Preço promocional deve ser maior que zero.")
+    if product.preco_venda > 0 and novo_preco >= product.preco_venda:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Preço promocional (R$ {novo_preco:.2f}) deve ser menor que o preço normal (R$ {product.preco_venda:.2f}).",
+        )
 
     batch.preco_promocional = novo_preco
     batch.promocao_ativa = True

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import secrets
 from pathlib import Path
 
 BASE_DIR: Path = Path(__file__).resolve().parent.parent
@@ -16,9 +17,51 @@ DB_PATH: Path = Path(os.getenv("PDV_DB_PATH", str(DATA_DIR / "pdv.db")))
 DATABASE_URL: str = os.getenv("PDV_DATABASE_URL", f"sqlite:///{DB_PATH.as_posix()}")
 
 # Segurança e permissões
+_DEFAULT_INSECURE_SECRET = "pdv-offline-first-local-secret-key-v1"
 ENVIRONMENT: str = os.getenv("PDV_ENV", "development").strip().lower()
 IS_PRODUCTION: bool = ENVIRONMENT in ("prod", "production")
-SECRET_KEY: str = os.getenv("PDV_SECRET_KEY", "pdv-offline-first-local-secret-key-v1")
+
+
+def _load_or_generate_secret_key() -> str:
+    env_key = os.getenv("PDV_SECRET_KEY", "").strip()
+    if IS_PRODUCTION:
+        if not env_key or env_key == _DEFAULT_INSECURE_SECRET or len(env_key) < 32:
+            raise RuntimeError(
+                "PDV_SECRET_KEY obrigatória em produção (mínimo 32 caracteres aleatórios e diferente da chave padrão)."
+            )
+        return env_key
+    if env_key:
+        return env_key
+    # Em instalação local offline, gera chave aleatória única por máquina e persiste em data/.secret_key
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        key_file = DATA_DIR / ".secret_key"
+        if key_file.exists():
+            stored = key_file.read_text(encoding="utf-8").strip()
+            if len(stored) >= 32:
+                return stored
+        generated = secrets.token_hex(32)
+        key_file.write_text(generated, encoding="utf-8")
+        try:
+            os.chmod(key_file, 0o600)
+        except OSError:
+            pass
+        return generated
+    except OSError:
+        return secrets.token_hex(32)
+
+
+SECRET_KEY: str = _load_or_generate_secret_key()
+SEED_DEFAULT_USERS: bool = os.getenv(
+    "PDV_SEED_DEFAULT_USERS", "false" if IS_PRODUCTION else "true"
+).strip().lower() in ("1", "true", "yes")
+_raw_cors = os.getenv(
+    "PDV_CORS_ORIGINS", "http://127.0.0.1:8000,http://localhost:8000"
+).strip()
+CORS_ORIGINS: list[str] = [o.strip() for o in _raw_cors.split(",") if o.strip() and o.strip() != "*"] or [
+    "http://127.0.0.1:8000",
+    "http://localhost:8000",
+]
 TOKEN_TTL_HOURS: int = int(os.getenv("PDV_TOKEN_TTL_HOURS", "24"))
 MAX_OPERATOR_DISCOUNT_PCT: float = float(os.getenv("PDV_MAX_OPERATOR_DISCOUNT_PCT", "10.0"))
 LOGIN_MAX_ATTEMPTS: int = int(os.getenv("PDV_LOGIN_MAX_ATTEMPTS", "5"))

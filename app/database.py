@@ -80,6 +80,7 @@ def ensure_schema_migrations(target_engine=None) -> None:
         ("fiscal_documents", "tp_emis", "VARCHAR(4) NOT NULL DEFAULT '1'"),
         ("fiscal_documents", "prazo_contingencia", "DATETIME"),
         ("fiscal_documents", "cfop_operacao", "VARCHAR(10)"),
+        ("cash_sessions", "recontagem_solicitada", "BOOLEAN NOT NULL DEFAULT 0"),
     ]
     with eng.begin() as conn:
         for table, column, col_def in migrations:

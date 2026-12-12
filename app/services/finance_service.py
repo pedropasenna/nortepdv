@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 from app.config import EMPRESA_ANEXO_PADRAO
 from app.models.cash import CashMovement, CashMovementType, Sale, SaleStatus
 from app.models.customer import CreditPayment
-from app.models.finance import Expense, Payable, PayableStatus, Supplier
+from app.models.finance import Expense, Payable, PayablePayment, PayableStatus, Supplier
 from app.models.payroll import AccountingPeriodClose
 from app.models.product import StockMovement, StockMovementType
 from app.services.payroll_service import get_payroll_summary, serialize_period_close
@@ -26,11 +26,18 @@ def normalize_cnpj(cnpj: str) -> str:
 
 
 _PURCHASE_EXPENSE_KEYWORDS = ("fornecedor", "compra", "mercadoria", "estoque", "nf-e", "nfe")
+_PAYROLL_OR_LOSS_EXPENSE_KEYWORDS = ("folha", "salário", "salario", "pró-labore", "pro-labore", "perda", "descarte")
 
 
 def _is_inventory_purchase_category(categoria: str | None) -> bool:
     low = (categoria or "").strip().lower()
     return any(kw in low for kw in _PURCHASE_EXPENSE_KEYWORDS)
+
+
+def is_excluded_from_operational_expenses(categoria: str | None) -> bool:
+    """Exclui categorias já contabilizadas em CMV, Folha Individual ou Perdas por Validade (evita dupla contagem no DRE e no LAIR)."""
+    low = (categoria or "").strip().lower()
+    return any(kw in low for kw in _PURCHASE_EXPENSE_KEYWORDS) or any(kw in low for kw in _PAYROLL_OR_LOSS_EXPENSE_KEYWORDS)
 
 
 def get_dre(db: Session, ano: int, mes: int) -> dict[str, Any]:
@@ -81,14 +88,16 @@ def get_dre(db: Session, ano: int, mes: int) -> dict[str, Any]:
         if _is_inventory_purchase_category(exp.categoria):
             compras_excluidas_dre = round(compras_excluidas_dre + float(exp.valor or 0.0), 2)
             continue
+        if is_excluded_from_operational_expenses(exp.categoria):
+            continue
         despesas_operacionais_por_categoria[exp.categoria] = round(
             despesas_operacionais_por_categoria[exp.categoria] + float(exp.valor or 0.0), 2
         )
 
     despesas_operacionais_total = round(sum(despesas_operacionais_por_categoria.values()), 2)
 
-    # Folha individual + encargos + provisões (férias, 1/3 e 13º) — somada UMA ÚNICA VEZ
-    payroll = get_payroll_summary(db, include_inactive=False)
+    # Folha individual + encargos + provisões (férias, 1/3 e 13º) filtrada pela competência — somada UMA ÚNICA VEZ
+    payroll = get_payroll_summary(db, include_inactive=False, competencia_ano=ano, competencia_mes=mes)
     custo_folha_total = round(float(payroll["custo_total_folha"]), 2)
 
     # Perdas de estoque por descarte/validade no mês — somada UMA ÚNICA VEZ
@@ -111,23 +120,28 @@ def get_dre(db: Session, ano: int, mes: int) -> dict[str, Any]:
         despesas_por_categoria["Perdas por Vencimento / Descarte"] = perdas_validade
     despesas_total = round(despesas_operacionais_total + custo_folha_total + perdas_validade, 2)
 
-    # Apuração de impostos sobre vendas respeitando o regime da loja
+    # Apuração de impostos separando tributos sobre vendas (antes da Receita Líquida) e IRPJ/CSLL (após LAIR)
     st = get_or_create_store_settings(db)
     regime = (st.regime_tributario or "SIMPLES").strip().upper()
     das_parcela_irpj = 0.0
+    tributos_sobre_vendas = 0.0
+    irpj_csll_sobre_lucro = 0.0
     if receita_total > 0:
         from app.services.tax_intelligence_service import get_monthly_tax_apuration
 
         apur = get_monthly_tax_apuration(db, ano=ano, mes=mes)
         impostos = round(float(apur["total_imposto_mes_estimado"]), 2)
+        tributos_sobre_vendas = round(float(apur.get("tributos_sobre_vendas", impostos)), 2)
+        irpj_csll_sobre_lucro = round(float(apur.get("irpj_csll_mes", 0.0)), 2)
         das_parcela_irpj = round(float(apur.get("das_parcela_irpj") or 0.0), 2)
     else:
         impostos = 0.0
 
     # Formato legal em cascata (1 único cálculo):
-    # Receita Bruta -> (-) Cancelamentos -> (-) Descontos -> (-) Impostos sobre vendas -> (=) Receita Líquida
-    # -> (-) CMV -> (=) Lucro Bruto -> (-) Despesas Operacionais -> (-) Folha -> (-) Perdas -> (+/-) Ajuste -> (=) Lucro Líquido
-    receita_liquida = round(receita_total - impostos, 2)
+    # Receita Bruta -> (-) Cancelamentos -> (-) Descontos -> (-) Tributos sobre vendas -> (=) Receita Líquida
+    # -> (-) CMV -> (=) Lucro Bruto -> (-) Despesas Operacionais -> (-) Folha -> (-) Perdas -> (=) LAIR
+    # -> (-) IRPJ/CSLL (Presumido/Real) -> (+/-) Ajuste -> (=) Lucro Líquido
+    receita_liquida = round(receita_total - tributos_sobre_vendas, 2)
     lucro_bruto = round(receita_liquida - cmv, 2)
 
     close_rec = (
@@ -137,7 +151,8 @@ def get_dre(db: Session, ano: int, mes: int) -> dict[str, Any]:
     )
     ajuste_contador = round(float(close_rec.ajuste_dre_valor), 2) if close_rec else 0.0
 
-    lucro_liquido = round(lucro_bruto - despesas_total + ajuste_contador, 2)
+    lair = round(lucro_bruto - despesas_total, 2)
+    lucro_liquido = round(lair - irpj_csll_sobre_lucro + ajuste_contador, 2)
     margem_bruta_pct = round((lucro_bruto / receita_liquida) * 100.0, 2) if receita_liquida > 0 else 0.0
     margem_liquida_pct = round((lucro_liquido / receita_liquida) * 100.0, 2) if receita_liquida > 0 else 0.0
 
@@ -176,7 +191,7 @@ def get_dre(db: Session, ano: int, mes: int) -> dict[str, Any]:
         {"linha": "(-) Cancelamentos no período", "valor": -deducao_cancelamentos, "tipo": "deducao"},
         {"linha": "(-) Descontos concedidos", "valor": -deducao_descontos, "tipo": "deducao"},
         {"linha": "(=) Receita de Vendas Realizada", "valor": receita_total, "tipo": "subtotal"},
-        {"linha": f"(-) Impostos sobre vendas ({regime})", "valor": -impostos, "tipo": "deducao"},
+        {"linha": f"(-) Tributos sobre vendas ({regime})", "valor": -tributos_sobre_vendas, "tipo": "deducao"},
         {"linha": "(=) Receita Líquida", "valor": receita_liquida, "tipo": "subtotal"},
         {"linha": "(-) CMV (Custo das Mercadorias Vendidas)", "valor": -cmv, "tipo": "custo"},
         {"linha": "(=) Lucro Bruto", "valor": lucro_bruto, "tipo": "subtotal"},
@@ -184,6 +199,9 @@ def get_dre(db: Session, ano: int, mes: int) -> dict[str, Any]:
         {"linha": "(-) Folha de Pagamento + Encargos + Provisões", "valor": -custo_folha_total, "tipo": "despesa"},
         {"linha": "(-) Perdas por Vencimento / Descarte", "valor": -perdas_validade, "tipo": "despesa"},
     ]
+    if irpj_csll_sobre_lucro > 0 or regime in ("PRESUMIDO", "REAL"):
+        cascata_dre.append({"linha": "(=) Resultado Operacional antes de IRPJ/CSLL (LAIR)", "valor": lair, "tipo": "subtotal"})
+        cascata_dre.append({"linha": "(-) IRPJ + CSLL sobre o Lucro", "valor": -irpj_csll_sobre_lucro, "tipo": "deducao"})
     if ajuste_contador != 0:
         cascata_dre.append({"linha": "(+/-) Ajuste Contábil do Contador", "valor": ajuste_contador, "tipo": "ajuste"})
     cascata_dre.append({"linha": "(=) Lucro Líquido do Período", "valor": lucro_liquido, "tipo": "resultado"})
@@ -201,6 +219,9 @@ def get_dre(db: Session, ano: int, mes: int) -> dict[str, Any]:
         "deducao_descontos": deducao_descontos,
         "receita_total": receita_total,
         "impostos": impostos,
+        "tributos_sobre_vendas": tributos_sobre_vendas,
+        "irpj_csll_sobre_lucro": irpj_csll_sobre_lucro,
+        "lair": lair,
         "receita_liquida": receita_liquida,
         "cmv": cmv,
         "lucro_bruto": lucro_bruto,
@@ -277,13 +298,26 @@ def _compute_prior_cash_balance(db: Session, d_ini: date) -> tuple[float, float,
             saldo_caixa = round(saldo_caixa - m.valor, 2)
             saldo_bancos = round(saldo_bancos + m.valor, 2)
 
+    # Contas a pagar baixadas antes do período: prioriza histórico individual (PayablePayment), com fallback legado
+    payables_with_history = {
+        row[0] for row in db.query(PayablePayment.payable_id).distinct().all()
+    }
+    prev_pp = (
+        db.query(PayablePayment)
+        .filter(PayablePayment.data_pagamento < d_ini, PayablePayment.valor_pago > 0)
+        .all()
+    )
+    for pp in prev_pp:
+        saldo_bancos = round(saldo_bancos - pp.valor_pago, 2)
+
     prev_payables = (
         db.query(Payable)
         .filter(Payable.data_pagamento.is_not(None), Payable.data_pagamento < d_ini, Payable.valor_pago > 0)
         .all()
     )
     for pay in prev_payables:
-        saldo_bancos = round(saldo_bancos - pay.valor_pago, 2)
+        if pay.id not in payables_with_history:
+            saldo_bancos = round(saldo_bancos - pay.valor_pago, 2)
 
     prev_exps = (
         db.query(Expense)
@@ -385,7 +419,38 @@ def get_livro_caixa(
                 }
             )
 
-    # 3. Contas a pagar baixadas no período (saída bancária)
+    # 3. Contas a pagar baixadas no período (saída bancária — respeita baixas parciais individuais em PayablePayment)
+    payables_with_history = {
+        row[0] for row in db.query(PayablePayment.payable_id).distinct().all()
+    }
+    period_pp = (
+        db.query(PayablePayment)
+        .filter(
+            PayablePayment.data_pagamento >= d_ini,
+            PayablePayment.data_pagamento <= d_fim,
+            PayablePayment.valor_pago > 0,
+        )
+        .all()
+    )
+    for pp in period_pp:
+        pay = pp.payable
+        desc = f"Pgto Doc {pay.numero_documento}" if pay else f"Pgto Conta #{pp.payable_id}"
+        if pay is not None and pay.expense is not None:
+            desc += f" - {pay.expense.descricao}"
+        lancamentos.append(
+            {
+                "data": datetime.combine(pp.data_pagamento, time(12, 0)).isoformat(),
+                "tipo": "SAIDA",
+                "conta": "BANCOS_RECEBIVEIS",
+                "origem": "CONTA_PAGAR",
+                "descricao": desc,
+                "valor": round(pp.valor_pago, 2),
+                "signed_total": round(-pp.valor_pago, 2),
+                "signed_caixa": 0.0,
+                "signed_banco": round(-pp.valor_pago, 2),
+            }
+        )
+
     paid_payables = (
         db.query(Payable)
         .filter(
@@ -397,6 +462,8 @@ def get_livro_caixa(
         .all()
     )
     for pay in paid_payables:
+        if pay.id in payables_with_history:
+            continue
         desc = f"Pgto Doc {pay.numero_documento}"
         if pay.expense is not None:
             desc += f" - {pay.expense.descricao}"

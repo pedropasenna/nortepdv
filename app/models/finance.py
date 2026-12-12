@@ -63,3 +63,20 @@ class Payable(Base):
     status: Mapped[str] = mapped_column(String(20), nullable=False, default=PayableStatus.ABERTO.value, index=True)
 
     expense: Mapped["Expense | None"] = relationship("Expense", back_populates="payables")
+    payments: Mapped[list["PayablePayment"]] = relationship(
+        "PayablePayment", back_populates="payable", cascade="all, delete-orphan"
+    )
+
+
+class PayablePayment(Base):
+    """Registro individual de cada baixa (parcial ou integral) de uma conta a pagar."""
+
+    __tablename__ = "payable_payments"
+
+    id: Mapped[int] = mapped_column(primary_key=True, index=True)
+    payable_id: Mapped[int] = mapped_column(Integer, ForeignKey("payables.id"), nullable=False, index=True)
+    valor_pago: Mapped[float] = mapped_column(Float, nullable=False)
+    data_pagamento: Mapped[date] = mapped_column(Date, nullable=False, index=True)
+    criado_em: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=datetime.now)
+
+    payable: Mapped["Payable"] = relationship("Payable", back_populates="payments")

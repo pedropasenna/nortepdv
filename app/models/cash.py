@@ -37,6 +37,7 @@ class CashSession(Base):
     valor_contado: Mapped[float | None] = mapped_column(Float, nullable=True)
     valor_esperado: Mapped[float | None] = mapped_column(Float, nullable=True)
     diferenca: Mapped[float | None] = mapped_column(Float, nullable=True)
+    recontagem_solicitada: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     status: Mapped[str] = mapped_column(String(20), nullable=False, default=CashSessionStatus.ABERTO.value, index=True)
 
     sales: Mapped[list["Sale"]] = relationship("Sale", back_populates="session")

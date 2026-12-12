@@ -19,6 +19,7 @@ from app.auth import (
     get_current_user,
     hash_manager_card,
     hash_password,
+    invalidate_manager_grants,
     mask_card_hint,
     require_permission,
     verify_password,
@@ -49,20 +50,24 @@ def login(payload: LoginRequest, db: Session = Depends(get_db)):
     clean_user = payload.username.strip()
     candidate = db.query(User).filter(User.username == clean_user).first()
 
-    if candidate is not None and candidate.locked_until and candidate.locked_until > now:
-        remaining = max(1, int((candidate.locked_until - now).total_seconds() // 60) + 1)
-        log_audit(
-            db,
-            acao="LOGIN_FALHO",
-            detalhes={"username": clean_user, "motivo": "Conta temporariamente bloqueada por excesso de tentativas"},
-            user_id=candidate.id,
-            username=candidate.username,
-        )
-        db.commit()
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail=f"Muitas tentativas inválidas. Aguarde {remaining} minuto(s) ou peça ao administrador para desbloquear.",
-        )
+    if candidate is not None and candidate.locked_until:
+        if candidate.locked_until > now:
+            remaining = max(1, int((candidate.locked_until - now).total_seconds() // 60) + 1)
+            log_audit(
+                db,
+                acao="LOGIN_FALHO",
+                detalhes={"username": clean_user, "motivo": "Conta temporariamente bloqueada por excesso de tentativas"},
+                user_id=candidate.id,
+                username=candidate.username,
+            )
+            db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=f"Muitas tentativas inválidas. Aguarde {remaining} minuto(s) ou peça ao administrador para desbloquear.",
+            )
+        # Lockout expirou: reinicia contador para não bloquear de novo na 1ª tentativa
+        candidate.failed_login_attempts = 0
+        candidate.locked_until = None
 
     if candidate is None or not candidate.ativo or not verify_password(payload.password, candidate.password_hash):
         motivo = "Usuário inexistente" if candidate is None else ("Conta inativa" if not candidate.ativo else "Senha incorreta")
@@ -310,6 +315,8 @@ def update_user(
         senha_alterada = True
         campos_alterados.append("senha")
 
+    if "role" in campos_alterados or ("ativo" in campos_alterados and not user.ativo) or senha_alterada:
+        invalidate_manager_grants(db, user.id)
     if "role" in campos_alterados or ("ativo" in campos_alterados and not user.ativo):
         user.token_version = int(getattr(user, "token_version", 1) or 1) + 1
     if "ativo" in campos_alterados and user.ativo:
@@ -380,6 +387,7 @@ def update_user_manager_card(
         user.manager_card_hint = None
         acao_detalhe = "REMOVIDO"
 
+    invalidate_manager_grants(db, user.id)
     log_audit(
         db,
         acao="ATUALIZAR_CARTAO_GERENTE",

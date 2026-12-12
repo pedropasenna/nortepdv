@@ -5,10 +5,11 @@ from __future__ import annotations
 from datetime import date
 
 from fastapi import APIRouter, Depends, Query
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
 from app.auth import get_current_user, require_permission
+from app.config import IS_PRODUCTION
 from app.database import get_db
 from app.models.user import User
 from app.schemas.expiry import CheckExpiryResponse, DiscardBatchRequest, ExpiryAlertOut
@@ -24,7 +25,9 @@ router = APIRouter(prefix="/validade", tags=["Validade & Promoções (FEFO)"])
 
 
 class ApplyPromoRequest(BaseModel):
-    preco_promocional: float = Field(..., gt=0)
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    preco_promocional: float = Field(..., gt=0, le=1e9)
 
 
 @router.get("/resumo")
@@ -62,7 +65,7 @@ def validade_alertas(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    return get_expiry_alerts(db, referencia_data=data_referencia, auto_check=True)
+    return get_expiry_alerts(db, referencia_data=data_referencia, auto_check=False)
 
 
 @router.post("/verificar", response_model=CheckExpiryResponse)
@@ -72,7 +75,8 @@ def validade_verificar(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    return check_expiry(db, referencia_data=data_referencia)
+    ref = date.today() if IS_PRODUCTION else data_referencia
+    return check_expiry(db, referencia_data=ref)
 
 
 @router.post("/lotes/{batch_id}/descartar")

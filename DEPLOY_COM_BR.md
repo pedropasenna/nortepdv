@@ -27,7 +27,11 @@ O repositório já vem pronto com `Dockerfile` para rodar em qualquer plataforma
    - Clique em **New Project → Deploy from GitHub repo** e selecione `pdv-proprio`.
    - Ele detectará automaticamente o **`Dockerfile`**.
    - **Importante:** anexe um **Volume Persistente** montado em **`/app/data`** para que o banco `pdv.db`, backups, XMLs e DANFEs nunca se percam em atualizações.
-   - Defina a variável de ambiente **`PDV_SECRET_KEY`** com uma chave longa e única (ex.: 64 caracteres aleatórios).
+   - **Variáveis de ambiente obrigatórias em produção:**
+     - `PDV_ENV=production` *(já vem ativo no `Dockerfile` — desativa `/docs`, `/openapi.json` e contas padrão)*
+     - `PDV_SECRET_KEY=<64-caracteres-aleatorios>` *(obrigatória em produção; o servidor recusa iniciar sem ela)*
+     - `PDV_CORS_ORIGINS=https://app.seudominio.com.br` *(restringe CORS exclusivamente ao seu domínio)*
+   - **Primeiro acesso em produção:** para criar o primeiro usuário administrador com segurança, habilite temporariamente `PDV_SEED_DEFAULT_USERS=true` no primeiro boot, faça login como `admin`, **altere imediatamente todas as senhas (mín. 8 caracteres) e regenere/remova os cartões padrão** em *A Loja → Equipe & Usuários*, e volte `PDV_SEED_DEFAULT_USERS=false`.
 3. Em **Settings → Custom Domain**, informe seu domínio (ex.: `app.seudominio.com.br`) e copie o registro `CNAME` gerado para o painel DNS (Cloudflare ou Registro.br).
 4. Em poucos minutos o NortePDV estará no ar em **`https://app.seudominio.com.br`** com cadeado HTTPS.
 

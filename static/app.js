@@ -137,15 +137,6 @@ function isNetworkFailure(err) {
   return /Failed to fetch|NetworkError|Load failed|ERR_INTERNET_DISCONNECTED|Network request failed/i.test(msg);
 }
 
-function readLocalJson(key, fallback) {
-  try {
-    const raw = localStorage.getItem(key);
-    return raw ? JSON.parse(raw) : fallback;
-  } catch {
-    return fallback;
-  }
-}
-
 /* Espelho IndexedDB para fila offline e catálogo (suporta catálogos grandes além dos 5 MB do localStorage) */
 const IDB_NAME = "nortepdv_offline_db";
 const IDB_STORE = "kv";
@@ -200,18 +191,94 @@ async function idbRead(key) {
   });
 }
 
+const _memCache = {};
+
+async function idbDelete(key) {
+  const db = await openOfflineDb();
+  if (!db) return;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, "readwrite");
+      tx.objectStore(IDB_STORE).delete(key);
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => resolve(false);
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
+function removeLocalJson(key) {
+  delete _memCache[key];
+  idbDelete(key).catch(() => null);
+  try {
+    localStorage.removeItem(key);
+  } catch {
+    // ignore
+  }
+}
+
+async function hydrateOfflineStorage() {
+  const keys = [
+    OFFLINE_KEYS.queue,
+    OFFLINE_KEYS.products,
+    OFFLINE_KEYS.bestsellers,
+    OFFLINE_KEYS.user,
+    "nortepdv_cache_cash_session_v1",
+  ];
+  for (const k of keys) {
+    try {
+      const idbVal = await idbRead(k);
+      if (idbVal !== null && idbVal !== undefined) {
+        _memCache[k] = idbVal;
+        try {
+          localStorage.setItem(k, JSON.stringify(idbVal));
+        } catch {
+          // localStorage cheio: _memCache + IndexedDB continuam íntegros
+        }
+      } else {
+        const lsVal = readLocalJson(k, null);
+        if (lsVal !== null) {
+          _memCache[k] = lsVal;
+          idbWrite(k, lsVal).catch(() => null);
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function readLocalJson(key, fallback) {
+  if (Object.prototype.hasOwnProperty.call(_memCache, key) && _memCache[key] !== undefined) {
+    return _memCache[key];
+  }
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? JSON.parse(raw) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
 function writeLocalJson(key, val) {
+  _memCache[key] = val;
   idbWrite(key, val).catch(() => null);
   try {
     localStorage.setItem(key, JSON.stringify(val));
   } catch {
-    // fallback silencioso: dados preservados no IndexedDB
+    // fallback seguro: dados preservados em _memCache e IndexedDB
   }
 }
 
 function getOfflineQueue() {
   const q = readLocalJson(OFFLINE_KEYS.queue, []);
   return Array.isArray(q) ? q : [];
+}
+
+function getUserOfflineQueue() {
+  const uname = state.user?.username || null;
+  return getOfflineQueue().filter((q) => !q.owner_username || !uname || q.owner_username === uname);
 }
 
 function saveOfflineQueue(queue) {
@@ -251,7 +318,7 @@ function updateConnectivityUI(online) {
     txt.textContent = isOnline ? (isLocalHost ? "Online (Local)" : "Online") : "Offline (Contingência)";
   }
 
-  const queue = getOfflineQueue();
+  const queue = canAccessBalcao() ? getUserOfflineQueue() : [];
   const qPill = document.getElementById("balcaoOfflineQueuePill");
   const qText = document.getElementById("balcaoOfflineQueueText");
   const dBadge = document.getElementById("drawerOfflineCountBadge");
@@ -275,6 +342,27 @@ function updateConnectivityUI(online) {
       dBanner.innerHTML = "";
     }
   }
+}
+
+function formatApiDetail(detail, fallback) {
+  if (!detail) return fallback;
+  if (typeof detail === "string") return detail;
+  if (Array.isArray(detail)) {
+    const msgs = detail
+      .map((item) => {
+        if (typeof item === "string") return item;
+        if (item && typeof item === "object") {
+          const loc = Array.isArray(item.loc) ? item.loc.slice(1).join(".") : "";
+          const msg = item.msg || JSON.stringify(item);
+          return loc ? `${loc}: ${msg}` : msg;
+        }
+        return String(item);
+      })
+      .filter(Boolean);
+    return msgs.join("; ") || fallback;
+  }
+  if (typeof detail === "object") return detail.message || JSON.stringify(detail);
+  return String(detail);
 }
 
 async function api(path, options = {}) {
@@ -306,7 +394,7 @@ async function api(path, options = {}) {
     let detail = `Erro HTTP ${resp.status}`;
     try {
       const errData = await resp.json();
-      detail = errData.detail || JSON.stringify(errData);
+      detail = formatApiDetail(errData.detail, detail);
     } catch {
       detail = (await resp.text()) || detail;
     }
@@ -721,13 +809,51 @@ document.getElementById("loginForm").addEventListener("submit", async (e) => {
 });
 
 function logout(silent = false) {
+  const pendingOwn = state.user ? getUserOfflineQueue().length : 0;
   state.token = null;
   state.user = null;
   state.module = "login";
+  state.cart = [];
+  state.selectedCartKey = null;
+  state.checkoutGeneralDiscountPct = 0;
+  state.checkoutGeneralDiscountAuth = null;
+  state.checkoutPayments = [];
+  state.cashSession = null;
+  state.customers = [];
+  state.products = [];
+  state.bestsellers = [];
+  state.fiscalGroups = [];
+  state.storeSettings = null;
+  state.pendingNfeXml = null;
+  state.pendingNfePreview = null;
+  state.lastSaleReceipt = null;
   localStorage.removeItem("pdv_token");
-  localStorage.removeItem(OFFLINE_KEYS.user);
+  removeLocalJson(OFFLINE_KEYS.user);
+  removeLocalJson(OFFLINE_KEYS.customers);
+  removeLocalJson(OFFLINE_KEYS.store);
+  removeLocalJson(OFFLINE_KEYS.products);
+  removeLocalJson(OFFLINE_KEYS.bestsellers);
+  removeLocalJson("nortepdv_cache_cash_session_v1");
+  try {
+    closeModal();
+    closeCmdK();
+    closeCaixaDrawer();
+    const modalBody = document.getElementById("modalBody");
+    if (modalBody) modalBody.innerHTML = "";
+    const recentBody = document.getElementById("drawerRecentSalesBody");
+    if (recentBody) recentBody.innerHTML = "";
+    document.getElementById("nfePreviewCard")?.classList.add("hidden");
+    renderBalcaoCart();
+    updateConnectivityUI(state.isOnline !== false);
+  } catch { /* ignore */ }
   showOnlyView("loginView");
-  if (!silent) toast("Sessão encerrada.", "info");
+  if (!silent) {
+    if (pendingOwn > 0) {
+      toast(`Sessão encerrada. Atenção: há ${pendingOwn} venda(s) offline sua(s) aguardando sincronização no próximo login.`, "warn");
+    } else {
+      toast("Sessão encerrada.", "info");
+    }
+  }
 }
 
 const ROLE_ALLOWED_TABS = {
@@ -797,6 +923,10 @@ function applyRoleNavigation() {
   const usersCard = document.getElementById("lojaUsersCard");
   if (usersCard) {
     usersCard.classList.toggle("hidden", role !== "ADMIN");
+  }
+  const btnDailyRep = document.getElementById("btnDrawerRelatorioDia");
+  if (btnDailyRep) {
+    btnDailyRep.classList.toggle("hidden", !["ADMIN", "GERENTE"].includes(role || ""));
   }
 }
 
@@ -968,7 +1098,11 @@ document.addEventListener("keydown", (e) => {
 async function loadCatalogProducts() {
   try {
     const prods = await api("/produtos");
-    writeLocalJson(OFFLINE_KEYS.products, prods);
+    const safeOfflineProds = (prods || []).map((p) => {
+      const { custo_atual, margem, markup, batches, ...publicFields } = p;
+      return publicFields;
+    });
+    writeLocalJson(OFFLINE_KEYS.products, safeOfflineProds);
     state.products = applyOfflineStockToProducts(prods);
   } catch (err) {
     const cached = readLocalJson(OFFLINE_KEYS.products, []);
@@ -1111,7 +1245,7 @@ function setupScannerInput() {
     _scannerHighlightIdx = matches.length === 1 ? 0 : -1;
 
     if (!matches.length) {
-      dd.innerHTML = `<div class="scanner-item"><span class="muted">Nenhum produto encontrado para "${escapeHtml(inp.value)}".</span><button type="button" class="btn btn-outline btn-sm" onclick="openDiverseItemModal('${escapeHtml(inp.value)}')">Vender como diverso</button></div>`;
+      dd.innerHTML = `<div class="scanner-item"><span class="muted">Nenhum produto encontrado para "${escapeHtml(inp.value)}".</span><button type="button" class="btn btn-outline btn-sm" onclick="openDiverseItemModal(document.getElementById('balcaoScannerInput')?.value || '')">Vender como diverso</button></div>`;
       dd.classList.remove("hidden");
       return;
     }
@@ -2252,8 +2386,17 @@ function updateCheckoutPayStatus() {
   if (!statusEl) return;
   const total = getCheckoutTotal();
   const paid = Number(state.checkoutPayments.reduce((a, p) => a + Number(p.valor || 0), 0).toFixed(2));
+  const paidCash = Number(
+    state.checkoutPayments
+      .filter((p) => (p.forma || "").toUpperCase() === "DINHEIRO")
+      .reduce((a, p) => a + Number(p.valor || 0), 0)
+      .toFixed(2)
+  );
   const diff = Number((paid - total).toFixed(2));
-  if (diff >= 0) {
+  if (diff > 0 && diff > paidCash + 0.01) {
+    statusEl.innerHTML = `Recebido: <strong>${fmtBRL(paid)}</strong> · <strong style="color:var(--danger);">Troco (${fmtBRL(diff)}) excede o valor em DINHEIRO (${fmtBRL(paidCash)})!</strong>`;
+    if (breakdownEl) breakdownEl.classList.add("hidden");
+  } else if (diff >= 0) {
     statusEl.innerHTML = `Recebido: <strong>${fmtBRL(paid)}</strong> · Troco: <strong style="color:var(--success);font-size:15px;">${fmtBRL(diff)}</strong>`;
     if (breakdownEl) {
       if (diff > 0) {
@@ -2281,13 +2424,15 @@ function generateClientSaleId() {
   return `OFF-${ts}-${rnd}`;
 }
 
-function enqueueOfflineSale(salePayload, meta, emitNfce) {
+function enqueueOfflineSale(salePayload, meta, emitNfce, cpfNota = null) {
   const queue = getOfflineQueue();
   const entry = {
     client_sale_id: salePayload.client_sale_id,
     data_offline: salePayload.data_offline,
+    owner_username: state.user?.username || meta?.operador || null,
     payload: salePayload,
     emit_nfce: Boolean(emitNfce),
+    cpf_cnpj: cpfNota || null,
     resumo: meta,
     status: "PENDENTE",
     erro: null,
@@ -2304,13 +2449,22 @@ function enqueueOfflineSale(salePayload, meta, emitNfce) {
 }
 
 async function syncOfflineSalesQueue(manual = false) {
-  const queue = getOfflineQueue();
-  if (!queue.length) {
-    if (manual) toast("Nenhuma venda pendente na fila offline.", "info");
+  if (!state.token || !canAccessBalcao()) return { synced: 0, errors: 0 };
+  const allQueue = getOfflineQueue();
+  const myQueue = getUserOfflineQueue();
+  if (!myQueue.length) {
+    if (manual) {
+      const otherCount = allQueue.length - myQueue.length;
+      toast(
+        otherCount > 0
+          ? `Nenhuma venda offline sua pendente (${otherCount} pertence(m) a outro operador).`
+          : "Nenhuma venda pendente na fila offline.",
+        "info"
+      );
+    }
     return { synced: 0, errors: 0 };
   }
   if (state.isSyncingOffline) return { synced: 0, errors: 0 };
-  if (!state.token) return { synced: 0, errors: 0 };
 
   state.isSyncingOffline = true;
   try {
@@ -2323,7 +2477,7 @@ async function syncOfflineSalesQueue(manual = false) {
       method: "POST",
       body: JSON.stringify({
         abrir_caixa_se_fechado: true,
-        vendas: queue.map((q) => q.payload),
+        vendas: myQueue.map((q) => q.payload),
       }),
     });
 
@@ -2332,9 +2486,10 @@ async function syncOfflineSalesQueue(manual = false) {
       if (r.client_sale_id) resultById.set(r.client_sale_id, r);
     }
 
-    const remaining = [];
+    const myIds = new Set(myQueue.map((q) => q.client_sale_id));
+    const remaining = allQueue.filter((q) => !myIds.has(q.client_sale_id));
     let nfceOk = 0;
-    for (const entry of queue) {
+    for (const entry of myQueue) {
       const r = resultById.get(entry.client_sale_id);
       if (!r || r.status === "ERRO") {
         remaining.push({
@@ -2346,7 +2501,11 @@ async function syncOfflineSalesQueue(manual = false) {
         try {
           await api("/fiscal/emitir", {
             method: "POST",
-            body: JSON.stringify({ sale_id: r.sale_id, modelo: "65" }),
+            body: JSON.stringify({
+              sale_id: r.sale_id,
+              modelo: "65",
+              cpf_cnpj: entry.cpf_cnpj || null,
+            }),
           });
           nfceOk += 1;
         } catch {
@@ -2369,27 +2528,40 @@ async function syncOfflineSalesQueue(manual = false) {
     }
     return { synced: totalSynced, errors: res.com_erro || 0 };
   } catch (err) {
-    updateConnectivityUI(false);
-    if (manual) toast("Ainda sem conexão com o servidor. As vendas continuam protegidas na fila offline.", "warn");
-    return { synced: 0, errors: queue.length };
+    if (isNetworkFailure(err)) {
+      updateConnectivityUI(false);
+      if (manual) toast("Ainda sem conexão com o servidor. As vendas continuam protegidas na fila offline.", "warn");
+    } else if (manual) {
+      toast(`Falha ao sincronizar fila offline: ${err.message}`, "error");
+    }
+    return { synced: 0, errors: myQueue.length };
   } finally {
     state.isSyncingOffline = false;
   }
 }
 
-function removeOfflineQueueItem(clientSaleId) {
-  const queue = getOfflineQueue().filter((q) => q.client_sale_id !== clientSaleId);
-  saveOfflineQueue(queue);
+function removeOfflineQueueItemById(clientSaleId) {
+  const queue = getOfflineQueue();
+  const uname = state.user?.username || "";
+  const isMgr = ["ADMIN", "GERENTE"].includes(state.user?.role || "");
+  const next = queue.filter((q) => {
+    if (q.client_sale_id !== clientSaleId) return true;
+    if (!isMgr && q.owner_username && uname && q.owner_username !== uname) return true;
+    return false;
+  });
+  if (next.length === queue.length) return;
+  saveOfflineQueue(next);
   openOfflineQueueModal();
   toast("Registro removido da fila local.", "info");
 }
 
 function openOfflineQueueModal() {
-  const queue = getOfflineQueue();
+  const isMgr = ["ADMIN", "GERENTE"].includes(state.user?.role || "");
+  const queue = isMgr ? getOfflineQueue() : getUserOfflineQueue();
   const rows = queue
     .map(
       (q) => `<tr>
-      <td><code>${escapeHtml(q.client_sale_id)}</code></td>
+      <td><code>${escapeHtml(q.client_sale_id)}</code><div class="muted" style="font-size:10.5px;">@${escapeHtml(q.owner_username || q.resumo?.operador || "-")}</div></td>
       <td>${fmtDate(q.data_offline)}</td>
       <td class="tabular"><strong>${fmtBRL(q.resumo?.total || 0)}</strong></td>
       <td>${escapeHtml(q.resumo?.formas || "-")}</td>
@@ -2399,7 +2571,7 @@ function openOfflineQueueModal() {
           : `<span class="badge badge-amber">Aguardando rede</span>`}
       </td>
       <td>
-        <button type="button" class="btn btn-outline btn-sm" onclick="removeOfflineQueueItem('${escapeHtml(q.client_sale_id)}')" title="Descartar da fila local">Remover</button>
+        <button type="button" class="btn btn-outline btn-sm" data-sale-id="${escapeHtml(q.client_sale_id)}" onclick="removeOfflineQueueItemById(this.dataset.saleId)" title="Descartar da fila local">Remover</button>
       </td>
     </tr>`
     )
@@ -2438,8 +2610,8 @@ function startConnectivityMonitor() {
     toast("Sem internet: Caixa entrou em modo contingência offline.", "warn");
   });
   setInterval(async () => {
-    if (!state.token) return;
-    const hasPending = getOfflineQueue().length > 0;
+    if (!state.token || !canAccessBalcao()) return;
+    const hasPending = getUserOfflineQueue().length > 0;
     if (!hasPending && state.isOnline !== false) return;
     try {
       const r = await fetch("/health", { cache: "no-store" });
@@ -2472,17 +2644,26 @@ async function submitCheckoutSale(e) {
 
   const totalVenda = getCheckoutTotal();
   const totalPago = Number(state.checkoutPayments.reduce((a, p) => a + Number(p.valor || 0), 0).toFixed(2));
+  const totalDinheiro = Number(
+    state.checkoutPayments
+      .filter((p) => (p.forma || "").toUpperCase() === "DINHEIRO")
+      .reduce((a, p) => a + Number(p.valor || 0), 0)
+      .toFixed(2)
+  );
   const trocoCalc = Math.max(0, Number((totalPago - totalVenda).toFixed(2)));
   if (totalPago + 0.01 < totalVenda) {
     toast(`Pagamento insuficiente. Falta ${fmtBRL(totalVenda - totalPago)}.`, "error");
     return;
   }
+  if (trocoCalc > totalDinheiro + 0.01) {
+    toast(`Troco (${fmtBRL(trocoCalc)}) excede o valor pago em DINHEIRO (${fmtBRL(totalDinheiro)}). Ajuste o valor do PIX/Cartão.`, "error");
+    return;
+  }
 
   const clientSaleId = generateClientSaleId();
   const nowIso = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 19);
-  const salePayload = {
+  const basePayload = {
     client_sale_id: clientSaleId,
-    data_offline: nowIso,
     customer_id,
     desconto_geral_pct,
     manager_auth_tokens,
@@ -2490,7 +2671,7 @@ async function submitCheckoutSale(e) {
       produto_id: it.produto_id,
       descricao_avulsa: it.descricao_avulsa,
       quantidade: it.quantidade,
-      preco_unitario: it.preco_unitario,
+      ...(it.produto_id === null ? { preco_unitario: it.preco_unitario } : {}),
       desconto_item: it.desconto_item,
     })),
     pagamentos: state.checkoutPayments.map((p) => ({
@@ -2505,7 +2686,7 @@ async function submitCheckoutSale(e) {
   try {
     const sale = await api("/venda", {
       method: "POST",
-      body: JSON.stringify(salePayload),
+      body: JSON.stringify(basePayload),
     });
 
     let doc = null;
@@ -2529,9 +2710,15 @@ async function submitCheckoutSale(e) {
     await Promise.all([loadCatalogProducts(), loadBestsellers(), loadCustomersCache()]);
   } catch (err) {
     if (isNetworkFailure(err)) {
+      const hasDiscount = desconto_geral_pct > 0 || state.cart.some((it) => Number(it.desconto_item || 0) > 0);
+      const isOperator = state.user?.role === "OPERADOR";
+      if (isOperator && hasDiscount && manager_auth_tokens.length === 0) {
+        toast("Em modo offline, descontos de operador exigem autorização prévia do gerente. Remova o desconto ou reconecte.", "error");
+        return;
+      }
       const formasTxt = state.checkoutPayments.map((p) => p.forma).join(" + ");
       enqueueOfflineSale(
-        salePayload,
+        { ...basePayload, data_offline: nowIso },
         {
           total: totalVenda,
           troco: trocoCalc,
@@ -2539,7 +2726,8 @@ async function submitCheckoutSale(e) {
           formas: formasTxt,
           operador: state.user?.username || "operador",
         },
-        emitirNfce
+        emitirNfce,
+        cpfNota
       );
       toast(
         `Sem internet: venda ${clientSaleId} (${fmtBRL(totalVenda)}) salva offline${trocoCalc > 0 ? ` · Troco: ${fmtBRL(trocoCalc)}` : ""}! Será sincronizada ao reconectar.`,
@@ -2787,13 +2975,13 @@ function openCloseCashModal() {
         openModal(
           `Caixa #${res.id} Encerrado (Fechamento Cego)`,
           `<div class="alert-box alert-info" style="margin-bottom:12px;">
-            Fechamento registrado com sucesso! O valor contado foi gravado e a conferência de eventual quebra de caixa fica disponível exclusivamente para o <strong>Gerente</strong> e o <strong>Administrador</strong> em <em>Gestão → Caixas</em>.
+            Fechamento registrado com sucesso! O valor contado foi gravado e a conferência de dinheiro/quebra de caixa fica disponível exclusivamente para o <strong>Gerente</strong> e o <strong>Administrador</strong> em <em>Gestão → Caixas</em>.
           </div>
           <div class="grid-2" style="margin-bottom:12px;">
             <div class="kpi"><div class="kpi-label">Valor Contado Informado</div><div class="kpi-val tabular">${fmtBRL(res.valor_contado)}</div></div>
-            <div class="kpi"><div class="kpi-label">Total de Vendas (${res.quantidade_vendas})</div><div class="kpi-val tabular">${fmtBRL(res.total_vendas)}</div></div>
+            <div class="kpi"><div class="kpi-label">Vendas na Sessão</div><div class="kpi-val tabular">${res.quantidade_vendas} venda(s)</div><div class="kpi-desc">Total geral e dinheiro ocultos no fechamento cego</div></div>
           </div>
-          <table><thead><tr><th>Forma de Pagamento</th><th class="text-right">Total</th></tr></thead><tbody>${payRows || '<tr><td colspan="2" class="muted">Sem vendas nesta sessão.</td></tr>'}</tbody></table>`
+          <table><thead><tr><th>Formas Eletrônicas (Conferência)</th><th class="text-right">Total</th></tr></thead><tbody>${payRows || '<tr><td colspan="2" class="muted">Sem vendas eletrônicas nesta sessão.</td></tr>'}</tbody></table>`
         );
       } else {
         openModal(
@@ -2871,8 +3059,8 @@ async function openCancelSaleModal(saleId) {
         Não precisa de autorização do gerente — informe apenas o motivo obrigatório. O estoque FEFO é estornado automaticamente e tudo fica registrado na Auditoria.
       </div>
       <div class="field">
-        <label>Motivo obrigatório</label>
-        <input id="csMotivo" type="text" minlength="3" required placeholder="Ex.: Cliente desistiu / produto com defeito" />
+        <label>Motivo obrigatório (mín. 5 caracteres)</label>
+        <input id="csMotivo" type="text" minlength="5" required placeholder="Ex.: Cliente desistiu / produto com defeito" />
       </div>
       <div class="reason-chips">
         ${CANCEL_REASON_PRESETS.map(
@@ -2897,8 +3085,8 @@ async function openCancelSaleModal(saleId) {
 
   window.submitCancelSingleSaleItem = async (sId, itemId) => {
     const motivo = document.getElementById("csMotivo")?.value.trim() || "";
-    if (motivo.length < 3) {
-      toast("Informe o motivo do cancelamento (mín. 3 caracteres) antes de cancelar o item.", "error");
+    if (motivo.length < 5) {
+      toast("Informe o motivo do cancelamento (mín. 5 caracteres) antes de cancelar o item.", "error");
       document.getElementById("csMotivo")?.focus();
       return;
     }
@@ -2977,7 +3165,7 @@ function renderCmdKResults(q, remote = null) {
     ...(canAccessTab("clientes") ? [{ label: "⚡ Cadastrar Novo Cliente", sub: "Clientes", action: "goToGestaoTab('clientes');setTimeout(()=>openNewCustomerModal(),120);" }] : []),
     ...(canAccessTab("entrada") ? [{ label: "⚡ Importar NF-e XML ou Planilha CSV", sub: "Entrada de NF-e", action: "goToGestaoTab('entrada');" }] : []),
     ...(canAccessTab("contador") ? [{ label: "⚡ Baixar Pacote ZIP do Contador", sub: "Contador", action: "goToGestaoTab('contador');setTimeout(()=>downloadAccountantZip(),200);" }] : []),
-    ...(canAccessTab("loja") ? [{ label: "⚡ Gerar Backup Agora", sub: "A Loja", action: "goToGestaoTab('loja');setTimeout(()=>runBackupNow(),200);" }] : []),
+    ...(canAccessTab("loja") ? [{ label: "⚡ Gerar Backup Agora", sub: "A Loja", action: "goToGestaoTab('loja');setTimeout(()=>runSqliteBackup(),200);" }] : []),
   ].filter((a) => !ql || a.label.toLowerCase().includes(ql) || a.sub.toLowerCase().includes(ql));
 
   let html = "";
@@ -3002,10 +3190,11 @@ function renderCmdKResults(q, remote = null) {
 
   if (remote) {
     if (remote.produtos?.length && canAccessTab("produtos")) {
+      window._cmdkProducts = remote.produtos;
       html += `<div class="cmdk-group-title">Produtos</div>`;
       html += remote.produtos
         .map(
-          (p) => `<button type="button" class="cmdk-item" onclick="goToGestaoTab('produtos');document.getElementById('produtosSearch').value='${escapeHtml(p.nome)}';resetProdPageAndRender();"><span><strong>${escapeHtml(p.nome)}</strong> <span class="muted">${escapeHtml(p.ean || "")}</span></span><span class="tabular">${fmtBRL(p.preco_venda)}</span></button>`
+          (p, idx) => `<button type="button" class="cmdk-item" onclick="selectCmdkProduct(${idx})"><span><strong>${escapeHtml(p.nome)}</strong> <span class="muted">${escapeHtml(p.ean || "")}</span></span><span class="tabular">${fmtBRL(p.preco_venda)}</span></button>`
         )
         .join("");
     }
@@ -3029,6 +3218,15 @@ function renderCmdKResults(q, remote = null) {
 
   if (!html) html = `<div class="muted" style="padding:16px;text-align:center;">Nenhum resultado para "${escapeHtml(q)}".</div>`;
   box.innerHTML = html;
+}
+
+function selectCmdkProduct(idx) {
+  const list = window._cmdkProducts || [];
+  const p = list[idx];
+  goToGestaoTab("produtos");
+  const inp = document.getElementById("produtosSearch");
+  if (inp && p) inp.value = p.nome || "";
+  if (typeof resetProdPageAndRender === "function") resetProdPageAndRender();
 }
 
 function goToGestaoTab(tabId) {
@@ -3091,6 +3289,7 @@ document.querySelectorAll("#gestaoNav .nav-item").forEach((btn) => {
 });
 
 async function initApp() {
+  await hydrateOfflineStorage();
   document.getElementById("loginGreeting").textContent = `${greetingText()}. Vamos abrir o caixa?`;
   initThemeSwitchers();
   initLoginPhotoGallery();
@@ -3106,7 +3305,7 @@ async function initApp() {
       state.user = await api("/auth/me");
       writeLocalJson(OFFLINE_KEYS.user, state.user);
       await bootstrapAfterLogin();
-      if (getOfflineQueue().length > 0) {
+      if (canAccessBalcao() && getUserOfflineQueue().length > 0) {
         syncOfflineSalesQueue(false);
       }
     } catch (err) {

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
 from app.auth import get_current_user, require_any_permission, require_permission, user_has_permission
@@ -22,23 +22,27 @@ router = APIRouter(prefix="/clientes", tags=["Clientes"])
 
 
 class CustomerCreate(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     nome: str = Field(..., min_length=2, max_length=200)
     cpf_cnpj: str | None = Field(default=None, max_length=20)
     telefone: str | None = Field(default=None, max_length=40)
     email: str | None = Field(default=None, max_length=120)
     endereco: str | None = Field(default=None, max_length=255)
-    limite_credito: float = Field(default=0.0, ge=0)
+    limite_credito: float = Field(default=0.0, ge=0, le=1e12)
     prazo_dias: int = Field(default=0, ge=0, le=365)
     observacoes: str | None = Field(default=None, max_length=400)
 
 
 class CustomerUpdate(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     nome: str | None = Field(default=None, min_length=2, max_length=200)
     cpf_cnpj: str | None = Field(default=None, max_length=20)
     telefone: str | None = Field(default=None, max_length=40)
     email: str | None = Field(default=None, max_length=120)
     endereco: str | None = Field(default=None, max_length=255)
-    limite_credito: float | None = Field(default=None, ge=0)
+    limite_credito: float | None = Field(default=None, ge=0, le=1e12)
     prazo_dias: int | None = Field(default=None, ge=0, le=365)
     ativo: bool | None = None
     observacoes: str | None = Field(default=None, max_length=400)

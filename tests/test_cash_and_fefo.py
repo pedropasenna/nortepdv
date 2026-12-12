@@ -11,7 +11,7 @@ def test_health_and_frontend_served(test_env):
     client = test_env["client"]
     r = client.get("/health")
     assert r.status_code == 200
-    assert r.json() == {"status": "ok"}
+    assert r.json() == {"status": "ok", "app": "NortePDV"}
 
     r_idx = client.get("/")
     assert r_idx.status_code == 200
@@ -128,8 +128,9 @@ def test_cash_flow_split_payment_fefo_and_blind_close(test_env):
     )
     assert san_r.status_code == 201
 
-    # 6. Relatório diário agrupado por forma de pagamento
-    rel = client.get("/caixa/relatorio-dia", headers=operador).json()
+    # 6. Relatório diário agrupado por forma de pagamento (fechamento cego: bloqueado para OPERADOR, liberado para GERENTE)
+    assert client.get("/caixa/relatorio-dia", headers=operador).status_code == 403
+    rel = client.get("/caixa/relatorio-dia", headers=gerente).json()
     assert rel["total_vendas"] == 30.0
     assert rel["por_forma_mapa"]["PIX"] == 10.0
     assert rel["por_forma_mapa"]["CREDITO"] == 10.0

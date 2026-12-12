@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
 from app.auth import get_current_user, require_permission
@@ -23,9 +23,24 @@ from app.services.nfe_service import (
 router = APIRouter(prefix="/nfe", tags=["Importação de NF-e (XML)"])
 
 
+class NFeItemOverride(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    vincular_produto_id: int | None = Field(default=None, ge=1)
+    preco_venda: float | None = Field(default=None, gt=0, le=1e9)
+    nome: str | None = Field(default=None, max_length=200)
+    categoria: str | None = Field(default=None, max_length=120)
+    tipo_produto: Literal["CONSUMO_IMEDIATO", "PREPARO"] | None = None
+
+
 class NFeConfirmRequest(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     xml_content: str
-    overrides: dict[str, dict[str, Any]] = {}
+    overrides: dict[str, NFeItemOverride] = {}
+
+
+MAX_NFE_UPLOAD_BYTES = 5 * 1024 * 1024  # 5 MB
 
 
 async def _extract_upload_bytes(request: Request) -> bytes:
@@ -36,13 +51,21 @@ async def _extract_upload_bytes(request: Request) -> bytes:
         if upload is None:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Envie o arquivo no campo 'file'.")
         if hasattr(upload, "read"):
-            return await upload.read()
-        return str(upload).encode("utf-8")
-    if "application/json" in content_type:
+            data = await upload.read(MAX_NFE_UPLOAD_BYTES + 1)
+        else:
+            data = str(upload).encode("utf-8")
+    elif "application/json" in content_type:
         body = await request.json()
         raw = body.get("xml_content") or body.get("xml") or body.get("csv_content") or ""
-        return raw.encode("utf-8")
-    return await request.body()
+        data = raw.encode("utf-8")
+    else:
+        data = await request.body()
+    if len(data) > MAX_NFE_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail="Arquivo excede o limite máximo permitido (5 MB).",
+        )
+    return data
 
 
 @router.post("/preview")
@@ -69,7 +92,11 @@ def post_confirmar_nfe(
     """Confirma a importação da NF-e aplicando os ajustes de preço/nome/tipo feitos na tela de conferência."""
     if not payload.xml_content.strip():
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Conteúdo XML vazio.")
-    return import_nfe_xml(db, payload.xml_content.encode("utf-8"), current_user, overrides=payload.overrides)
+    raw_bytes = payload.xml_content.encode("utf-8")
+    if len(raw_bytes) > MAX_NFE_UPLOAD_BYTES:
+        raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="XML excede o limite de 5 MB.")
+    raw_overrides = {k: v.model_dump(exclude_none=True) for k, v in payload.overrides.items()}
+    return import_nfe_xml(db, raw_bytes, current_user, overrides=raw_overrides)
 
 
 @router.get("/modelo-planilha")
@@ -111,25 +138,7 @@ async def post_importar_nfe(
     current_user: User = Depends(get_current_user),
 ):
     """Importa XML da NF-e aceitando multipart/form-data (campo 'file'), JSON {xml_content} ou XML bruto."""
-    content_type = (request.headers.get("content-type") or "").lower()
-    xml_bytes: bytes = b""
-
-    if "multipart/form-data" in content_type:
-        form = await request.form()
-        upload = form.get("file") or form.get("xml")
-        if upload is None:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Envie o arquivo XML no campo 'file'.")
-        if hasattr(upload, "read"):
-            xml_bytes = await upload.read()
-        else:
-            xml_bytes = str(upload).encode("utf-8")
-    elif "application/json" in content_type:
-        body = await request.json()
-        raw = body.get("xml_content") or body.get("xml") or ""
-        xml_bytes = raw.encode("utf-8")
-    else:
-        xml_bytes = await request.body()
-
+    xml_bytes = await _extract_upload_bytes(request)
     if not xml_bytes or not xml_bytes.strip():
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Conteúdo XML vazio.")
 
