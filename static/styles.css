@@ -78,9 +78,9 @@
   --primary: #050606;
   --primary-hover: #1D2020;
   --primary-fg: #C8FF00;
-  --primary-soft: #ECFFB0;
-  --primary-soft-text: #1B2900;
-  --accent: #658A00;
+  --primary-soft: #E5F5A8;
+  --primary-soft-text: #1B2B00;
+  --accent: #3F6212;
   --success: #0F766E;
   --success-hover: #0B5E57;
   --success-fg: #FFFFFF;
@@ -97,11 +97,11 @@
   --badge-gray-text: #3E403C;
   --banner-bg: #050606;
   --banner-text: #F5F3EF;
-  --banner-muted: #A3A6A0;
+  --banner-muted: #B8BBB4;
   --banner-val: #C8FF00;
-  --focus-ring: rgba(154, 205, 0, 0.35);
+  --focus-ring: rgba(63, 98, 18, 0.35);
   --chart-bar: #050606;
-  --chart-bar-2: #7AA600;
+  --chart-bar-2: #4D7C0F;
   --chart-grid: rgba(5, 6, 6, 0.08);
   --shadow: 0 1px 3px rgba(5, 6, 6, 0.07), 0 1px 2px rgba(5, 6, 6, 0.04);
   --shadow-lg: 0 14px 36px rgba(5, 6, 6, 0.15);
@@ -1372,6 +1372,73 @@ tbody tr:hover { background: var(--surface-hover); }
   border-color: var(--primary);
   background: var(--primary-soft);
   color: var(--primary-soft-text);
+}
+
+/* Modal de cobrança (F4) com rolagem interna e rodapé fixo */
+.ck-scroll-body {
+  max-height: 54vh;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+.ck-sticky-footer {
+  position: sticky;
+  bottom: 0;
+  background: var(--surface);
+  border-top: 1px solid var(--border);
+  padding-top: 12px;
+  margin-top: 12px;
+  z-index: 4;
+}
+
+/* Cascata DRE contábil */
+.dre-cascade-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--border);
+  font-size: 13.5px;
+}
+.dre-cascade-row.subtotal {
+  background: var(--surface-alt);
+  font-weight: 700;
+}
+.dre-cascade-row.resultado {
+  background: var(--primary-soft);
+  color: var(--primary-soft-text);
+  font-weight: 800;
+  font-size: 15px;
+  border-radius: 8px;
+  border-bottom: none;
+  margin-top: 6px;
+}
+
+/* Destaque de navegação por setas na busca do Caixa */
+.scanner-item.kbd-active {
+  background: var(--primary-soft);
+  color: var(--primary-soft-text);
+  outline: 1px solid var(--primary);
+}
+
+/* Comprovante pós-venda */
+.receipt-box {
+  background: var(--surface-alt);
+  border: 1px dashed var(--border);
+  border-radius: 12px;
+  padding: 16px;
+}
+.receipt-troco-hero {
+  background: var(--success-soft);
+  color: var(--success);
+  border-radius: 10px;
+  padding: 12px 16px;
+  text-align: center;
+  margin-bottom: 12px;
+}
+.receipt-troco-hero strong {
+  display: block;
+  font-size: 28px;
+  line-height: 1.1;
 }
 
 @media (max-width: 1024px) {

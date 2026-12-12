@@ -10,7 +10,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.auth import seed_default_users
-from app.config import STATIC_DIR, ensure_directories
+from app.config import IS_PRODUCTION, STATIC_DIR, ensure_directories
 from app.database import SessionLocal, init_db
 from app.routes import (
     accountant,
@@ -49,6 +49,9 @@ app = FastAPI(
     description="NortePDV: Sistema completo de Frente de Caixa, Estoque FEFO, Validade, Financeiro/DRE, NF-e XML, Impostos, Fiscal Focus NFe e Auditoria.",
     version="1.0.0",
     lifespan=lifespan,
+    docs_url=None if IS_PRODUCTION else "/docs",
+    redoc_url=None if IS_PRODUCTION else "/redoc",
+    openapi_url=None if IS_PRODUCTION else "/openapi.json",
 )
 
 app.add_middleware(
@@ -84,6 +87,16 @@ app.include_router(traceability.router)
 # Frontend HTML/CSS/JS puro servido em / e /static
 STATIC_DIR.mkdir(parents=True, exist_ok=True)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+@app.get("/sw.js", include_in_schema=False)
+def serve_service_worker():
+    sw_file = STATIC_DIR / "sw.js"
+    return FileResponse(
+        str(sw_file),
+        media_type="application/javascript",
+        headers={"Service-Worker-Allowed": "/", "Cache-Control": "no-cache"},
+    )
 
 
 @app.get("/", include_in_schema=False)

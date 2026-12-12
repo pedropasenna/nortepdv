@@ -16,9 +16,14 @@ DB_PATH: Path = Path(os.getenv("PDV_DB_PATH", str(DATA_DIR / "pdv.db")))
 DATABASE_URL: str = os.getenv("PDV_DATABASE_URL", f"sqlite:///{DB_PATH.as_posix()}")
 
 # Segurança e permissões
+ENVIRONMENT: str = os.getenv("PDV_ENV", "development").strip().lower()
+IS_PRODUCTION: bool = ENVIRONMENT in ("prod", "production")
 SECRET_KEY: str = os.getenv("PDV_SECRET_KEY", "pdv-offline-first-local-secret-key-v1")
 TOKEN_TTL_HOURS: int = int(os.getenv("PDV_TOKEN_TTL_HOURS", "24"))
 MAX_OPERATOR_DISCOUNT_PCT: float = float(os.getenv("PDV_MAX_OPERATOR_DISCOUNT_PCT", "10.0"))
+LOGIN_MAX_ATTEMPTS: int = int(os.getenv("PDV_LOGIN_MAX_ATTEMPTS", "5"))
+LOGIN_LOCKOUT_MINUTES: int = int(os.getenv("PDV_LOGIN_LOCKOUT_MINUTES", "5"))
+BLIND_CLOSE_RECOUNT_LIMIT: float = float(os.getenv("PDV_BLIND_CLOSE_RECOUNT_LIMIT", "50.0"))
 
 # Regras de validade e promoções
 DEFAULT_FATOR_PISO: float = 0.7

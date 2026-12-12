@@ -36,4 +36,7 @@ class FiscalDocument(Base):
     danfe_path: Mapped[str | None] = mapped_column(String(300), nullable=True)
     justificativa_cancelamento: Mapped[str | None] = mapped_column(String(255), nullable=True)
     motivo_recusa: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    tp_emis: Mapped[str] = mapped_column(String(4), nullable=False, default="1")  # 1=Normal, 9=Contingência offline
+    prazo_contingencia: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    cfop_operacao: Mapped[str | None] = mapped_column(String(10), nullable=True)
     criado_em: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=datetime.now, index=True)

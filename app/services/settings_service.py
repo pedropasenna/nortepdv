@@ -21,6 +21,7 @@ from app.config import (
 from app.models.fiscal import FiscalDocStatus, FiscalDocument
 from app.models.product import Product, ProductStatus
 from app.models.settings import FiscalGroup, StoreSettings
+from app.validators import is_valid_cest, is_valid_cnpj, is_valid_ncm
 
 DEFAULT_FISCAL_GROUPS: list[dict[str, Any]] = [
     {
@@ -178,6 +179,8 @@ def detect_pending_inutilizacao(db: Session) -> list[dict[str, Any]]:
     for doc in docs:
         by_series.setdefault((doc.modelo, doc.serie), []).append(doc)
         if doc.status == FiscalDocStatus.ERRO.value:
+            motivo_txt = doc.motivo_recusa or "Rejeição SEFAZ"
+            is_539 = "539" in motivo_txt
             pending.append(
                 {
                     "doc_id": doc.id,
@@ -186,8 +189,14 @@ def detect_pending_inutilizacao(db: Session) -> list[dict[str, Any]]:
                     "serie": doc.serie,
                     "numero_inicial": doc.numero,
                     "numero_final": doc.numero,
-                    "situacao": "recusada, pode reenviar ou inutilizar",
-                    "motivo": doc.motivo_recusa or "Rejeição SEFAZ",
+                    "acao_recomendada": "CONSULTAR_SEFAZ" if is_539 else "INUTILIZAR",
+                    "rejeicao_539": is_539,
+                    "situacao": (
+                        "Rejeição 539 (duplicidade): consulte a situação na SEFAZ — NÃO inutilize"
+                        if is_539
+                        else "recusada, pode reenviar ou inutilizar"
+                    ),
+                    "motivo": motivo_txt,
                 }
             )
 
@@ -229,8 +238,13 @@ def get_fiscal_health_checklist(db: Session) -> dict[str, Any]:
         )
         .all()
     )
-    sem_ncm = sum(1 for p in active_products if not (p.ncm and p.ncm.strip()))
+    sem_ncm = sum(1 for p in active_products if not is_valid_ncm(p.ncm))
     sem_grupo = sum(1 for p in active_products if p.fiscal_group_id is None)
+    st_group_ids = {g.id for g in db.query(FiscalGroup).filter(FiscalGroup.st_recolhida.is_(True)).all()}
+    sem_cest_st = sum(1 for p in active_products if p.fiscal_group_id in st_group_ids and not is_valid_cest(p.cest))
+    cnpj_ok = is_valid_cnpj(cnpj_digits)
+    has_cert_config = bool(st.certificado_arquivo and st.certificado_senha_definida)
+    has_csc = bool(st.csc_id and st.csc_token)
 
     last_nfce = (
         db.query(FiscalDocument)
@@ -250,7 +264,9 @@ def get_fiscal_health_checklist(db: Session) -> dict[str, Any]:
             "titulo": "Dados obrigatórios da empresa",
             "status": "OK" if (len(cnpj_digits) == 14 and st.razao_social and st.endereco) else "CRITICO",
             "detalhe": (
-                f"CNPJ {cnpj_digits} · Próxima NFC-e: nº {prox_nfce}, série {st.serie_nfce} ({st.focus_ambiente})."
+                f"CNPJ {cnpj_digits}"
+                + ("" if cnpj_ok else " (atenção: CNPJ de demonstração — troque pelo CNPJ real antes de emitir na SEFAZ)")
+                + f" · Próxima NFC-e: nº {prox_nfce}, série {st.serie_nfce} ({st.focus_ambiente})."
                 if len(cnpj_digits) == 14
                 else "Preencha um CNPJ válido de 14 dígitos, razão social e endereço completo."
             ),
@@ -267,22 +283,29 @@ def get_fiscal_health_checklist(db: Session) -> dict[str, Any]:
         },
         {
             "id": "certificado_sefaz",
-            "titulo": "Certificado digital e envio SEFAZ (Focus NFe)",
-            "status": "OK" if is_prod else "ATENCAO",
+            "titulo": "Certificado digital A1, CSC e envio SEFAZ",
+            "status": "OK" if (is_prod and has_cert_config and has_csc) else "ATENCAO",
             "detalhe": (
-                "Focus NFe conectado em produção com token ativo."
-                if is_prod
-                else "Modo simulador local ligado (sem valor fiscal). Configure FOCUS_NFE_TOKEN e certificado A1 para emitir na SEFAZ."
+                "Integração SEFAZ ativa em produção com certificado A1 e CSC configurados."
+                if (is_prod and has_cert_config and has_csc)
+                else (
+                    "Modo simulador local ativo (sem valor fiscal). "
+                    + ("Certificado A1 anexado. " if has_cert_config else "Envie o certificado A1 (.pfx) nesta tela. ")
+                    + ("CSC configurado." if has_csc else "Informe o ID CSC e o Token CSC (QR Code NFC-e).")
+                )
             ),
         },
         {
             "id": "ncm_produtos",
-            "titulo": "Classificação NCM dos produtos",
-            "status": "OK" if sem_ncm == 0 else "ATENCAO",
+            "titulo": "Classificação NCM e CEST dos produtos",
+            "status": "OK" if (sem_ncm == 0 and sem_cest_st == 0) else "ATENCAO",
             "detalhe": (
-                f"Todos os {len(active_products)} produtos ativos possuem NCM preenchido."
-                if sem_ncm == 0
-                else f"{sem_ncm} produto(s) ativo(s) estão sem NCM. A SEFAZ pode rejeitar a NFC-e sem NCM válido."
+                f"Todos os {len(active_products)} produtos ativos têm NCM válido (8 dígitos) e CEST nos itens com ST."
+                if (sem_ncm == 0 and sem_cest_st == 0)
+                else (
+                    (f"{sem_ncm} produto(s) sem NCM válido (8 dígitos). " if sem_ncm else "")
+                    + (f"{sem_cest_st} produto(s) com ST sem CEST (obrigatório pelo Convênio ICMS 142/2018)." if sem_cest_st else "")
+                ).strip()
             ),
         },
         {

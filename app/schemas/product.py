@@ -38,6 +38,10 @@ class ProductCreate(BaseModel):
     ean: str | None = Field(default=None, max_length=32)
     codigo_interno: str | None = Field(default=None, max_length=50)
     ncm: str | None = Field(default=None, max_length=20)
+    cest: str | None = Field(default=None, max_length=12)
+    origem: str = Field(default="0", max_length=2)
+    ibs_cbs_cst: str | None = Field(default=None, max_length=10)
+    c_class_trib: str | None = Field(default=None, max_length=20)
     custo_atual: float = Field(default=0.0, ge=0)
     preco_venda: float = Field(..., ge=0)
     preco_promocional: float | None = Field(default=None, ge=0)
@@ -47,7 +51,7 @@ class ProductCreate(BaseModel):
     estoque_minimo: float = Field(default=0.0, ge=0)
     estoque_atual: float = Field(default=0.0, ge=0)
     tipo_produto: Literal["CONSUMO_IMEDIATO", "PREPARO"] = "CONSUMO_IMEDIATO"
-    status: Literal["ATIVO", "PENDENTE_REVISAO"] = "ATIVO"
+    status: Literal["ATIVO", "PENDENTE_REVISAO", "INATIVO"] = "ATIVO"
     fiscal_group_id: int | None = None
     vendido_por_peso: bool = False
     codigo_balanca: str | None = Field(default=None, max_length=10)
@@ -60,6 +64,10 @@ class ProductUpdate(BaseModel):
     ean: str | None = Field(default=None, max_length=32)
     codigo_interno: str | None = Field(default=None, max_length=50)
     ncm: str | None = Field(default=None, max_length=20)
+    cest: str | None = Field(default=None, max_length=12)
+    origem: str | None = Field(default=None, max_length=2)
+    ibs_cbs_cst: str | None = Field(default=None, max_length=10)
+    c_class_trib: str | None = Field(default=None, max_length=20)
     custo_atual: float | None = Field(default=None, ge=0)
     preco_venda: float | None = Field(default=None, ge=0)
     preco_promocional: float | None = Field(default=None, ge=0)
@@ -68,7 +76,7 @@ class ProductUpdate(BaseModel):
     unidade: str | None = Field(default=None, max_length=20)
     estoque_minimo: float | None = Field(default=None, ge=0)
     tipo_produto: Literal["CONSUMO_IMEDIATO", "PREPARO"] | None = None
-    status: Literal["ATIVO", "PENDENTE_REVISAO"] | None = None
+    status: Literal["ATIVO", "PENDENTE_REVISAO", "INATIVO"] | None = None
     fiscal_group_id: int | None = None
     vendido_por_peso: bool | None = None
     codigo_balanca: str | None = Field(default=None, max_length=10)
@@ -82,16 +90,23 @@ class ProductOut(BaseModel):
     ean: str | None
     codigo_interno: str | None
     ncm: str | None
+    cest: str | None = None
+    origem: str = "0"
+    ibs_cbs_cst: str | None = None
+    c_class_trib: str | None = None
     custo_atual: float | None
     preco_venda: float
     preco_promocional: float | None
     preco_efetivo: float = 0.0
     fator_piso: float
     margem: float | None
+    markup: float | None = None
     categoria: str
     unidade: str
     estoque_minimo: float
     estoque_atual: float
+    estoque_disponivel: float = 0.0
+    estoque_vencido: float = 0.0
     tipo_produto: str
     status: str
     fiscal_group_id: int | None = None

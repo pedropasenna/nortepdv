@@ -159,15 +159,16 @@ def test_finance_dre_and_livro_caixa(test_env):
     assert baixar.status_code == 200
     assert baixar.json()["status"] == "PAGO"
 
-    # DRE do mês corrente
+    # DRE em cascata legal (Receita Bruta 100 - Impostos 4 = Receita Líquida 96 - CMV 40 = Lucro Bruto 56 - Despesas 20 = Lucro Líquido 36)
     dre = client.get(f"/financeiro/dre?ano={hoje.year}&mes={hoje.month}", headers=contador).json()
     assert dre["receita_total"] == 100.0
+    assert dre["impostos"] == 4.0  # Simples Anexo I Faixa 1 = 4% de 100
+    assert dre["receita_liquida"] == 96.0
     assert dre["cmv"] == 40.0
-    assert dre["lucro_bruto"] == 60.0
+    assert dre["lucro_bruto"] == 56.0  # 96 - 40 (cascata contábil CPC 26)
     assert dre["despesas_total"] == 20.0
     assert dre["despesas_por_categoria"]["Utilidades"] == 20.0
-    assert dre["impostos"] == 4.0  # Simples Anexo I Faixa 1 = 4% de 100
-    assert dre["lucro_liquido"] == 36.0  # 60 - 20 - 4
+    assert dre["lucro_liquido"] == 36.0  # 56 - 20
 
     # Livro Caixa
     lc = client.get(

@@ -63,6 +63,23 @@ def ensure_schema_migrations(target_engine=None) -> None:
         ("fiscal_groups", "ibs_cbs_beneficio", "VARCHAR(40) NOT NULL DEFAULT 'PADRAO'"),
         ("users", "manager_card_hash", "VARCHAR(128)"),
         ("users", "manager_card_hint", "VARCHAR(32)"),
+        ("users", "token_version", "INTEGER NOT NULL DEFAULT 1"),
+        ("users", "failed_login_attempts", "INTEGER NOT NULL DEFAULT 0"),
+        ("users", "locked_until", "DATETIME"),
+        ("products", "cest", "VARCHAR(12)"),
+        ("products", "origem", "VARCHAR(2) NOT NULL DEFAULT '0'"),
+        ("products", "ibs_cbs_cst", "VARCHAR(10)"),
+        ("products", "c_class_trib", "VARCHAR(20)"),
+        ("store_settings", "certificado_arquivo", "VARCHAR(255)"),
+        ("store_settings", "certificado_senha_definida", "BOOLEAN NOT NULL DEFAULT 0"),
+        ("store_settings", "csc_id", "VARCHAR(20)"),
+        ("store_settings", "csc_token", "VARCHAR(120)"),
+        ("store_settings", "opcao_ibs_cbs_2027", "VARCHAR(30) NOT NULL DEFAULT 'NAO_OPTANTE'"),
+        ("sales", "revisao_pendente", "BOOLEAN NOT NULL DEFAULT 0"),
+        ("sales", "revisao_motivo", "VARCHAR(255)"),
+        ("fiscal_documents", "tp_emis", "VARCHAR(4) NOT NULL DEFAULT '1'"),
+        ("fiscal_documents", "prazo_contingencia", "DATETIME"),
+        ("fiscal_documents", "cfop_operacao", "VARCHAR(10)"),
     ]
     with eng.begin() as conn:
         for table, column, col_def in migrations:

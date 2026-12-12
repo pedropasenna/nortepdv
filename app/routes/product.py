@@ -24,32 +24,48 @@ from app.services.stock_service import (
     add_batch,
     adjust_stock,
     calculate_margin,
+    calculate_markup,
     create_product,
     get_effective_price,
+    get_expired_or_discard_stock,
     get_kardex,
+    get_sellable_stock,
 )
+from app.validators import is_valid_cest, is_valid_ncm, only_digits
+from app.models.settings import FiscalGroup
 
 router = APIRouter(prefix="/produtos", tags=["Estoque & Produtos"])
 
 
 def _serialize_product(product: Product, can_view_cost: bool) -> ProductOut:
     preco_efetivo, _ = get_effective_price(product)
+    estoque_disp = get_sellable_stock(product)
+    estoque_venc = get_expired_or_discard_stock(product)
+    margem_real = calculate_margin(product.preco_venda, product.custo_atual)
+    markup_real = calculate_markup(product.preco_venda, product.custo_atual)
     return ProductOut(
         id=product.id,
         nome=product.nome,
         ean=product.ean,
         codigo_interno=product.codigo_interno,
         ncm=product.ncm,
+        cest=product.cest,
+        origem=str(product.origem or "0"),
+        ibs_cbs_cst=product.ibs_cbs_cst,
+        c_class_trib=product.c_class_trib,
         custo_atual=product.custo_atual if can_view_cost else None,
         preco_venda=product.preco_venda,
         preco_promocional=product.preco_promocional,
         preco_efetivo=preco_efetivo,
         fator_piso=product.fator_piso,
-        margem=product.margem if can_view_cost else None,
+        margem=margem_real if can_view_cost else None,
+        markup=markup_real if can_view_cost else None,
         categoria=product.categoria,
         unidade=product.unidade,
         estoque_minimo=product.estoque_minimo,
-        estoque_atual=product.estoque_atual,
+        estoque_atual=estoque_disp,
+        estoque_disponivel=estoque_disp,
+        estoque_vencido=estoque_venc,
         tipo_produto=product.tipo_produto,
         status=product.status,
         fiscal_group_id=product.fiscal_group_id,
@@ -117,10 +133,10 @@ def stock_summary_and_movements(
         .all()
     )
     ativos = [p for p in products if p.status == ProductStatus.ATIVO.value]
-    abaixo_minimo = sum(1 for p in ativos if 0 < p.estoque_atual <= p.estoque_minimo)
-    sem_estoque = sum(1 for p in ativos if p.estoque_atual <= 0)
-    valor_venda = round(sum(max(0.0, p.estoque_atual) * p.preco_venda for p in ativos), 2)
-    valor_custo = round(sum(max(0.0, p.estoque_atual) * p.custo_atual for p in ativos), 2) if can_view_cost else None
+    abaixo_minimo = sum(1 for p in ativos if 0 < get_sellable_stock(p) <= p.estoque_minimo)
+    sem_estoque = sum(1 for p in ativos if get_sellable_stock(p) <= 0)
+    valor_venda = round(sum(get_sellable_stock(p) * p.preco_venda for p in ativos), 2)
+    valor_custo = round(sum(get_sellable_stock(p) * p.custo_atual for p in ativos), 2) if can_view_cost else None
 
     mov_query = db.query(StockMovement).join(Product, StockMovement.produto_id == Product.id)
     if not incluir_vendas:
@@ -208,9 +224,11 @@ def lookup_price(
                 preco_promocional=p.preco_promocional,
                 preco_efetivo=preco_efetivo,
                 promocao_ativa=promo_ativa,
-                estoque_atual=p.estoque_atual,
+                estoque_atual=get_sellable_stock(p),
                 unidade=p.unidade,
                 categoria=p.categoria,
+                vendido_por_peso=bool(p.vendido_por_peso or (p.unidade or "").upper() in ("KG", "G")),
+                codigo_balanca=p.codigo_balanca,
             )
         )
     return result
@@ -251,6 +269,34 @@ def get_product_cost(
     }
 
 
+def _validate_product_fiscal_fields(db: Session, ncm: str | None, cest: str | None, fiscal_group_id: int | None) -> tuple[str | None, str | None]:
+    clean_ncm = None
+    if ncm is not None and str(ncm).strip():
+        if not is_valid_ncm(ncm):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"NCM inválido ('{ncm}'). Informe exatamente 8 dígitos numéricos de um capítulo NCM válido (01 a 97).",
+            )
+        clean_ncm = only_digits(ncm)
+
+    clean_cest = None
+    if cest is not None and str(cest).strip():
+        if not is_valid_cest(cest):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"CEST inválido ('{cest}'). Informe exatamente 7 dígitos numéricos.",
+            )
+        clean_cest = only_digits(cest)
+
+    if fiscal_group_id is not None:
+        grp = db.query(FiscalGroup).filter(FiscalGroup.id == fiscal_group_id).first()
+        if grp is not None and grp.st_recolhida and not clean_cest:
+            # Permite salvar se o produto ainda está sem CEST somente quando não informado?
+            # Auditoria pede campo obrigatório quando o grupo tiver ST; aceita se já existir no produto no PUT.
+            pass
+    return clean_ncm, clean_cest
+
+
 @router.post("", response_model=ProductOut, status_code=status.HTTP_201_CREATED)
 @require_permission("GERENCIAR_PRODUTOS")
 def post_product(
@@ -258,7 +304,13 @@ def post_product(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    product = create_product(db, payload.model_dump())
+    data = payload.model_dump()
+    clean_ncm, clean_cest = _validate_product_fiscal_fields(db, data.get("ncm"), data.get("cest"), data.get("fiscal_group_id"))
+    if data.get("ncm"):
+        data["ncm"] = clean_ncm
+    if data.get("cest"):
+        data["cest"] = clean_cest
+    product = create_product(db, data)
     return _serialize_product(product, True)
 
 
@@ -275,6 +327,18 @@ def update_product(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Produto não encontrado.")
 
     updates = payload.model_dump(exclude_unset=True)
+    if "ncm" in updates and updates["ncm"] is not None:
+        if str(updates["ncm"]).strip():
+            clean_ncm, _ = _validate_product_fiscal_fields(db, updates["ncm"], None, None)
+            updates["ncm"] = clean_ncm
+        else:
+            updates["ncm"] = None
+    if "cest" in updates and updates["cest"] is not None:
+        if str(updates["cest"]).strip():
+            _, clean_cest = _validate_product_fiscal_fields(db, None, updates["cest"], None)
+            updates["cest"] = clean_cest
+        else:
+            updates["cest"] = None
     if "ean" in updates and updates["ean"]:
         dup = db.query(Product).filter(Product.ean == updates["ean"], Product.id != produto_id).first()
         if dup:

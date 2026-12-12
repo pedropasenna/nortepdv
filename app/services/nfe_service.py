@@ -30,6 +30,15 @@ from app.services.settings_service import get_or_create_store_settings
 from app.services.stock_service import calculate_margin
 
 
+CUF_TO_UF: dict[str, str] = {
+    "11": "RO", "12": "AC", "13": "AM", "14": "RR", "15": "PA", "16": "AP", "17": "TO",
+    "21": "MA", "22": "PI", "23": "CE", "24": "RN", "25": "PB", "26": "PE", "27": "AL", "28": "SE", "29": "BA",
+    "31": "MG", "32": "ES", "33": "RJ", "35": "SP",
+    "41": "PR", "42": "SC", "43": "RS",
+    "50": "MS", "51": "MT", "52": "GO", "53": "DF",
+}
+
+
 def _strip_ns(tag: str) -> str:
     if "}" in tag:
         return tag.split("}", 1)[1]
@@ -106,6 +115,9 @@ def parse_nfe_xml(xml_bytes: bytes | str) -> dict[str, Any]:
     ender_emit = _find_child(emit, "enderEmit")
     contato_emitente = _text(ender_emit, "fone") or _text(ender_emit, "xMun")
     uf_emitente = _text(ender_emit, "UF").upper()
+    if not uf_emitente:
+        c_uf = _text(ide, "cUF") or (chave[:2] if len(chave) >= 2 else "")
+        uf_emitente = CUF_TO_UF.get(c_uf, "")
     if not cnpj_emitente or not nome_emitente:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

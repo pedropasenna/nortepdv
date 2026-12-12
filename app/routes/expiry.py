@@ -87,6 +87,7 @@ def validade_descartar_lote(
         db,
         batch_id,
         motivo=payload.motivo,
+        quantidade=payload.quantidade,
         user_id=current_user.id,
         username=current_user.username,
         autorizado_por=getattr(current_user, "_authorized_by", None),

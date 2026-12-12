@@ -200,11 +200,12 @@ def confirm_batch_discard(
     batch_id: int,
     *,
     motivo: str,
+    quantidade: float | None = None,
     user_id: int | None = None,
     username: str | None = None,
     autorizado_por: str | None = None,
 ) -> dict[str, Any]:
-    """Confirma o descarte de um lote, zerando seu saldo e gerando StockMovement tipo PERDA."""
+    """Confirma descarte total ou parcial de um lote, gerando StockMovement PERDA e nota fiscal de baixa (CFOP 5927)."""
     batch = db.query(Batch).filter(Batch.id == batch_id).first()
     if batch is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Lote não encontrado.")
@@ -214,14 +215,25 @@ def confirm_batch_discard(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Lote não possui saldo para descarte.")
 
     product = batch.product
-    qtd_descartada = batch.quantidade
-    custo_perda = batch.custo_unitario if batch.custo_unitario > 0 else product.custo_atual
+    if quantidade is not None:
+        qtd_descartada = round(float(quantidade), 4)
+        if qtd_descartada <= 0 or qtd_descartada > batch.quantidade + 1e-6:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Quantidade para descarte ({qtd_descartada}) deve estar entre 0 e o saldo do lote ({batch.quantidade}).",
+            )
+    else:
+        qtd_descartada = round(float(batch.quantidade), 4)
 
-    batch.quantidade = 0.0
-    batch.status = BatchStatus.DESCARTADO.value
-    batch.promocao_ativa = False
-    batch.preco_promocional = None
-    batch.data_fim_promocao = datetime.now()
+    custo_perda = batch.custo_unitario if batch.custo_unitario > 0 else product.custo_atual
+    saldo_restante = round(max(0.0, batch.quantidade - qtd_descartada), 4)
+    batch.quantidade = saldo_restante
+    if saldo_restante <= 1e-9:
+        batch.quantidade = 0.0
+        batch.status = BatchStatus.DESCARTADO.value
+        batch.promocao_ativa = False
+        batch.preco_promocional = None
+        batch.data_fim_promocao = datetime.now()
 
     product.estoque_atual = round(max(0.0, product.estoque_atual - qtd_descartada), 4)
     sync_product_promo_price(db, product)
@@ -239,6 +251,24 @@ def confirm_batch_discard(
     db.add(movement)
     db.flush()
 
+    # Emite registro de nota fiscal de baixa de estoque por perda/deterioração (CFOP 5927) no simulador
+    nota_baixa_id = None
+    try:
+        from app.services.fiscal_service import FiscalService
+
+        f_doc = FiscalService().emitir_baixa_perda(
+            db,
+            product=product,
+            batch=batch,
+            quantidade=qtd_descartada,
+            custo_unitario=custo_perda,
+            motivo=motivo.strip(),
+            username=username or "sistema",
+        )
+        nota_baixa_id = f_doc.id
+    except Exception:
+        nota_baixa_id = None
+
     log_audit(
         db,
         acao="DESCARTE_LOTE",
@@ -248,6 +278,9 @@ def confirm_batch_discard(
             "produto_id": product.id,
             "produto_nome": product.nome,
             "quantidade_descartada": qtd_descartada,
+            "saldo_restante_lote": batch.quantidade,
+            "parcial": saldo_restante > 1e-9,
+            "nota_baixa_cfop_5927_id": nota_baixa_id,
             "valor_perda_custo": round(qtd_descartada * custo_perda, 2),
             "motivo": motivo.strip(),
         },
@@ -264,8 +297,11 @@ def confirm_batch_discard(
         "codigo_lote": batch.codigo_lote,
         "status": batch.status,
         "quantidade_descartada": qtd_descartada,
+        "saldo_restante_lote": batch.quantidade,
+        "parcial": saldo_restante > 1e-9,
         "valor_perda": round(qtd_descartada * custo_perda, 2),
         "movement_id": movement.id,
+        "nota_baixa_cfop_5927_id": nota_baixa_id,
         "estoque_atual_produto": product.estoque_atual,
     }
 
@@ -338,20 +374,33 @@ def get_expiry_summary(
         ultimo_dia = dias_rest == 0
 
         pode_promo = (not vencido) and (prod.tipo_produto == ProductType.CONSUMO_IMEDIATO.value) and (b.status != BatchStatus.DESCARTAR.value)
+        sobra_pct = (qtd_sobra_est / b.quantidade) if b.quantidade > 0 else 0.0
+        precisa_promocao = pode_promo and (
+            b.promocao_ativa
+            or (venda_media_dia <= 0 and dias_rest <= 5)
+            or (qtd_sobra_est > 0 and sobra_pct >= 0.15)
+        )
         if pode_promo:
-            if b.preco_promocional is not None:
+            if b.preco_promocional is not None and b.promocao_ativa:
                 preco_sugerido = round(b.preco_promocional, 2)
-            else:
-                piso = calculate_promo_price(custo_unit, prod.fator_piso)
-                if ultimo_dia and qtd_sobra_est > 0:
-                    # Último dia com sobra projetada: sugere queima agressiva abaixo do custo para recuperar caixa
-                    preco_sugerido = round(max(0.01, custo_unit * 0.5), 2)
+                acao = "PROMOCAO"
+            elif precisa_promocao:
+                # Só sugere desconto proporcional à sobra, com piso no custo (exceto último dia com sobra relevante)
+                piso_custo = round(max(custo_unit, calculate_promo_price(custo_unit, prod.fator_piso)), 2)
+                if ultimo_dia and sobra_pct >= 0.25:
+                    preco_sugerido = round(max(custo_unit * 0.7, calculate_promo_price(custo_unit, prod.fator_piso)), 2)
                 else:
-                    fator_prox = max(0.0, min(1.0, dias_rest / max(janela, 1)))
-                    preco_sugerido = round(max(piso, piso + (prod.preco_venda - piso) * (fator_prox * 0.65)), 2)
+                    # Desconto suave proporcional à fração que vai sobrar, sem dar prejuízo desnecessário
+                    desconto_frac = min(0.30, max(0.05, sobra_pct * 0.35))
+                    preco_sugerido = round(max(piso_custo, prod.preco_venda * (1.0 - desconto_frac)), 2)
+                acao = "PROMOCAO"
+            else:
+                # Tende a escoar normalmente (ou sobra irrisória < 15%): não sugerir queima!
+                preco_sugerido = round(prod.preco_venda, 2)
+                acao = "ACOMPANHAR"
             volta_lote = round(b.quantidade * preco_sugerido, 2)
-            volta_com_promocao = round(volta_com_promocao + volta_lote, 2)
-            acao = "PROMOCAO"
+            if acao == "PROMOCAO":
+                volta_com_promocao = round(volta_com_promocao + volta_lote, 2)
         else:
             preco_sugerido = None
             volta_lote = 0.0

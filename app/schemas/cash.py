@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.schemas.auth import ManagerAuthFields
+
+ALLOWED_PAYMENT_FORMS = {"DINHEIRO", "PIX", "DEBITO", "CREDITO", "VALE"}
 
 
 class OpenCashRequest(BaseModel):
@@ -17,6 +20,7 @@ class OpenCashRequest(BaseModel):
 class CloseCashRequest(BaseModel):
     valor_contado: float = Field(..., ge=0)
     sessao_id: int | None = None
+    confirmar_diferenca: bool = False
 
 
 class CashSessionOut(BaseModel):
@@ -34,17 +38,20 @@ class CashSessionOut(BaseModel):
 
 
 class CloseCashResponse(CashSessionOut):
-    vendas_dinheiro: float
-    total_suprimentos: float
-    total_sangrias: float
+    vendas_dinheiro: float | None = None
+    total_suprimentos: float | None = None
+    total_sangrias: float | None = None
     total_vendas: float
     quantidade_vendas: int
     por_forma_pagamento: dict[str, float]
+    fechamento_cego: bool = False
 
 
 class SaleItemIn(BaseModel):
     produto_id: int | None = None
     descricao_avulsa: str | None = Field(default=None, max_length=200)
+    ncm_avulso: str | None = Field(default=None, max_length=20)
+    custo_unitario_avulso: float | None = Field(default=None, ge=0)
     quantidade: float = Field(..., gt=0)
     preco_unitario: float | None = Field(default=None, ge=0)
     desconto_item: float = Field(default=0.0, ge=0)
@@ -54,6 +61,18 @@ class SalePaymentIn(BaseModel):
     forma: str = Field(..., min_length=1, max_length=30)
     valor: float = Field(..., gt=0)
     parcelas: int = Field(default=1, ge=1, le=24)
+
+    @field_validator("forma")
+    @classmethod
+    def validate_forma(cls, v: str) -> str:
+        clean = (v or "").strip().upper()
+        if clean == "FIADO":
+            raise ValueError("Venda no FIADO está desabilitada. Utilize PIX, DINHEIRO, DEBITO, CREDITO ou VALE.")
+        if clean not in ALLOWED_PAYMENT_FORMS:
+            raise ValueError(
+                f"Forma de pagamento inválida ('{v}'). Permitidas: {', '.join(sorted(ALLOWED_PAYMENT_FORMS))}."
+            )
+        return clean
 
 
 class SaleCreateRequest(ManagerAuthFields):
@@ -107,6 +126,8 @@ class SaleOut(BaseModel):
     status: str
     motivo_cancelamento: str | None
     client_sale_id: str | None = None
+    revisao_pendente: bool = False
+    revisao_motivo: str | None = None
     itens: list[SaleItemOut] = []
     pagamentos: list[SalePaymentOut] = []
 
@@ -133,7 +154,7 @@ class OfflineSyncBatchResponse(BaseModel):
 
 
 class CancelReasonRequest(ManagerAuthFields):
-    motivo: str = Field(..., min_length=3, max_length=255)
+    motivo: str = Field(..., min_length=5, max_length=255)
 
 
 class CartCancelItemIn(BaseModel):

@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from typing import Any
 
 from fastapi import HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.auth import consume_manager_auth_tokens, user_has_permission, verify_permission
-from app.config import MAX_OPERATOR_DISCOUNT_PCT
+from app.config import BLIND_CLOSE_RECOUNT_LIMIT, MAX_OPERATOR_DISCOUNT_PCT
 from app.models.cash import (
     CashMovement,
     CashMovementType,
@@ -29,8 +29,12 @@ from app.services.audit_service import log_audit
 from app.services.stock_service import (
     consume_stock_fefo,
     get_effective_price,
+    get_sellable_stock,
+    plan_fefo_lot_pricing,
     restore_stock_return,
+    sync_product_promo_price,
 )
+from app.schemas.cash import ALLOWED_PAYMENT_FORMS
 
 
 def _get_or_create_diverso_product(db: Session) -> Product:
@@ -107,14 +111,30 @@ def _net_cash_for_sale(sale: Sale) -> float:
     return max(0.0, round(dinheiro_bruto - troco, 2))
 
 
+def compute_session_physical_cash(db: Session, session: CashSession) -> tuple[float, float, float, float]:
+    """Calcula dinheiro físico disponível na sessão: (saldo_disponivel, vendas_dinheiro, suprimentos, sangrias)."""
+    concluded_sales = (
+        db.query(Sale)
+        .filter(Sale.sessao_id == session.id, Sale.status == SaleStatus.CONCLUIDA.value)
+        .all()
+    )
+    vendas_dinheiro = round(sum(_net_cash_for_sale(s) for s in concluded_sales), 2)
+    movements = db.query(CashMovement).filter(CashMovement.sessao_id == session.id).all()
+    total_suprimentos = round(sum(m.valor for m in movements if m.tipo == CashMovementType.SUPRIMENTO.value), 2)
+    total_sangrias = round(sum(m.valor for m in movements if m.tipo == CashMovementType.SANGRIA.value), 2)
+    saldo_disponivel = round(session.valor_inicial + vendas_dinheiro + total_suprimentos - total_sangrias, 2)
+    return saldo_disponivel, vendas_dinheiro, total_suprimentos, total_sangrias
+
+
 def close_cash_session_blind(
     db: Session,
     *,
     valor_contado: float,
     user: User,
     sessao_id: int | None = None,
+    confirmar_diferenca: bool = False,
 ) -> dict[str, Any]:
-    """Fechamento cego: operador informa valor contado e o sistema calcula esperado e diferença."""
+    """Fechamento cego real: operador informa valor contado; diferenças relevantes pedem recontagem e o esperado fica oculto ao operador."""
     session = get_open_session(db, sessao_id=sessao_id)
 
     concluded_sales = (
@@ -122,7 +142,6 @@ def close_cash_session_blind(
         .filter(Sale.sessao_id == session.id, Sale.status == SaleStatus.CONCLUIDA.value)
         .all()
     )
-    vendas_dinheiro = round(sum(_net_cash_for_sale(s) for s in concluded_sales), 2)
     total_vendas = round(sum(s.total for s in concluded_sales), 2)
 
     por_forma: dict[str, float] = defaultdict(float)
@@ -139,12 +158,18 @@ def close_cash_session_blind(
                 troco_restante = round(troco_restante - abatido, 2)
             por_forma[forma] = round(por_forma[forma] + val, 2)
 
-    movements = db.query(CashMovement).filter(CashMovement.sessao_id == session.id).all()
-    total_suprimentos = round(sum(m.valor for m in movements if m.tipo == CashMovementType.SUPRIMENTO.value), 2)
-    total_sangrias = round(sum(m.valor for m in movements if m.tipo == CashMovementType.SANGRIA.value), 2)
-
-    valor_esperado = round(session.valor_inicial + vendas_dinheiro + total_suprimentos - total_sangrias, 2)
+    valor_esperado, vendas_dinheiro, total_suprimentos, total_sangrias = compute_session_physical_cash(db, session)
     diferenca = round(valor_contado - valor_esperado, 2)
+    is_manager = user_has_permission(user, "GESTAO_OPERACAO")
+
+    if not is_manager and not confirmar_diferenca and abs(diferenca) > BLIND_CLOSE_RECOUNT_LIMIT:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "Divergência relevante detectada na conferência do caixa. "
+                "Reconte o dinheiro físico e confirme novamente o fechamento."
+            ),
+        )
 
     session.fechamento = datetime.now()
     session.valor_contado = round(valor_contado, 2)
@@ -174,6 +199,7 @@ def close_cash_session_blind(
     db.commit()
     db.refresh(session)
 
+    # Fechamento cego de verdade: operador não recebe o valor esperado nem a diferença
     return {
         "id": session.id,
         "operador": session.operador,
@@ -181,15 +207,16 @@ def close_cash_session_blind(
         "fechamento": session.fechamento,
         "valor_inicial": session.valor_inicial,
         "valor_contado": session.valor_contado,
-        "valor_esperado": session.valor_esperado,
-        "diferenca": session.diferenca,
+        "valor_esperado": session.valor_esperado if is_manager else None,
+        "diferenca": session.diferenca if is_manager else None,
         "status": session.status,
-        "vendas_dinheiro": vendas_dinheiro,
-        "total_suprimentos": total_suprimentos,
-        "total_sangrias": total_sangrias,
+        "vendas_dinheiro": vendas_dinheiro if is_manager else None,
+        "total_suprimentos": total_suprimentos if is_manager else None,
+        "total_sangrias": total_sangrias if is_manager else None,
         "total_vendas": total_vendas,
         "quantidade_vendas": len(concluded_sales),
         "por_forma_pagamento": dict(por_forma),
+        "fechamento_cego": not is_manager,
     }
 
 
@@ -220,6 +247,8 @@ def serialize_sale(db: Session, sale: Sale) -> dict[str, Any]:
         "status": sale.status,
         "motivo_cancelamento": sale.motivo_cancelamento,
         "client_sale_id": sale.client_sale_id,
+        "revisao_pendente": bool(getattr(sale, "revisao_pendente", False)),
+        "revisao_motivo": getattr(sale, "revisao_motivo", None),
         "itens": [
             {
                 "id": it.id,
@@ -255,9 +284,11 @@ def create_sale(
     user: User,
     *,
     allow_auto_open_session: bool = False,
+    from_offline_sync: bool = False,
 ) -> dict[str, Any]:
-    """Registra venda no caixa com pagamento dividido, controle de desconto, idempotência offline e baixa FEFO."""
+    """Registra venda no caixa com preço controlado pelo servidor, promoção presa ao lote FEFO, pagamento validado e auditoria."""
     from app.services.payroll_service import assert_period_open
+    from app.services.settings_service import get_or_create_store_settings
 
     clean_client_id = payload.client_sale_id.strip() if payload.client_sale_id and payload.client_sale_id.strip() else None
     if clean_client_id:
@@ -265,11 +296,6 @@ def create_sale(
         if existing is not None:
             return serialize_sale(db, existing)
 
-    sale_dt = datetime.now()
-    if payload.data_offline is not None:
-        sale_dt = payload.data_offline.replace(tzinfo=None)
-
-    assert_period_open(db, sale_dt.date(), "registro de venda")
     try:
         session = get_open_session(db, sessao_id=payload.sessao_id)
     except HTTPException:
@@ -277,11 +303,54 @@ def create_sale(
             raise
         session = open_cash_session(db, operador=user.username, valor_inicial=0.0, user=user)
 
-    # 1. Pré-valida itens e calcula subtotal
-    prepared_items: list[tuple[Product, float, float, float, str | None, bool]] = []
+    now = datetime.now()
+    sale_dt = now
+    revisao_pendente = False
+    revisao_motivos: list[str] = []
+
+    if payload.data_offline is not None:
+        raw_dt = payload.data_offline.replace(tzinfo=None)
+        if raw_dt < session.abertura - timedelta(minutes=5):
+            if from_offline_sync:
+                revisao_pendente = True
+                revisao_motivos.append(
+                    f"Data offline ({raw_dt.strftime('%d/%m/%Y %H:%M')}) anterior à abertura do caixa atual; registrada na competência corrente."
+                )
+                sale_dt = now
+            else:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=(
+                        f"A data offline ({raw_dt.strftime('%d/%m/%Y %H:%M')}) não pode ser anterior "
+                        f"à abertura do caixa atual ({session.abertura.strftime('%d/%m/%Y %H:%M')})."
+                    ),
+                )
+        else:
+            sale_dt = raw_dt
+
+    try:
+        assert_period_open(db, sale_dt.date(), "registro de venda")
+    except HTTPException:
+        if from_offline_sync:
+            revisao_pendente = True
+            revisao_motivos.append(
+                f"Competência original ({sale_dt.strftime('%m/%Y')}) já fechada; venda offline aceita na competência corrente para revisão contábil."
+            )
+            sale_dt = now
+        else:
+            raise
+
+    store_cfg = get_or_create_store_settings(db)
+    margem_padrao_fator = max(0.05, min(0.95, 1.0 - (float(store_cfg.margem_padrao_pct or 35.0) / 100.0)))
+
+    # 1. Pré-valida itens, aplica preço REAL do servidor por lote FEFO (1 linha por lote consumido)
+    #    Ignora/bloqueia qualquer manipulação manual de preco_unitario pelo operador
+    planned_lines: list[dict[str, Any]] = []
     subtotal = 0.0
     bruto_total = 0.0
     max_item_discount_pct = 0.0
+    any_below_cost = False
+    can_manage_discount = user_has_permission(user, "DESCONTO_ACIMA_LIMITE")
 
     for item_in in payload.itens:
         is_avulso = item_in.produto_id is None
@@ -294,33 +363,131 @@ def create_sale(
             product = _get_or_create_diverso_product(db)
             preco_unit = round(float(item_in.preco_unitario), 2)
             desc_avulsa = item_in.descricao_avulsa.strip()
-        else:
-            product = db.query(Product).filter(Product.id == item_in.produto_id).first()
-            if product is None:
+            custo_est = (
+                round(float(item_in.custo_unitario_avulso), 4)
+                if item_in.custo_unitario_avulso is not None
+                else round(preco_unit * margem_padrao_fator, 4)
+            )
+            bruto_item = round(preco_unit * item_in.quantidade, 2)
+            if item_in.desconto_item > bruto_item:
                 raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail=f"Produto ID {item_in.produto_id} não encontrado.",
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Desconto do item '{desc_avulsa}' excede o valor do item.",
                 )
-            preco_efetivo, _ = get_effective_price(product)
-            preco_unit = item_in.preco_unitario if item_in.preco_unitario is not None else preco_efetivo
-            desc_avulsa = item_in.descricao_avulsa.strip() if item_in.descricao_avulsa else None
+            if bruto_item > 0 and item_in.desconto_item > 0:
+                max_item_discount_pct = max(max_item_discount_pct, (item_in.desconto_item / bruto_item) * 100.0)
+            liquido_item = round(bruto_item - item_in.desconto_item, 2)
+            bruto_total = round(bruto_total + bruto_item, 2)
+            subtotal = round(subtotal + liquido_item, 2)
+            planned_lines.append(
+                {
+                    "product": product,
+                    "batch_id": None,
+                    "quantidade": float(item_in.quantidade),
+                    "preco_unitario": preco_unit,
+                    "custo_unitario": custo_est,
+                    "desconto_item": round(float(item_in.desconto_item), 2),
+                    "descricao_avulsa": desc_avulsa,
+                    "skip_stock": True,
+                }
+            )
+            continue
 
-        bruto_item = round(preco_unit * item_in.quantidade, 2)
-        if item_in.desconto_item > bruto_item:
+        product = db.query(Product).filter(Product.id == item_in.produto_id).first()
+        if product is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Produto ID {item_in.produto_id} não encontrado.",
+            )
+        if product.status == "INATIVO":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Produto '{product.nome}' está inativo e não pode ser vendido.",
+            )
+
+        skip_stock = product.codigo_interno == "__DIVERSO__"
+        desc_avulsa = item_in.descricao_avulsa.strip() if item_in.descricao_avulsa else None
+
+        if skip_stock:
+            if item_in.preco_unitario is None or item_in.preco_unitario <= 0:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Informe preco_unitario > 0 para Produto Diverso.",
+                )
+            preco_unit = round(float(item_in.preco_unitario), 2)
+            custo_est = (
+                round(float(item_in.custo_unitario_avulso), 4)
+                if item_in.custo_unitario_avulso is not None
+                else round(preco_unit * margem_padrao_fator, 4)
+            )
+            lot_allocs = [
+                {
+                    "batch_id": None,
+                    "quantidade": float(item_in.quantidade),
+                    "preco_unitario": preco_unit,
+                    "custo_unitario": custo_est,
+                    "promocao_lote": False,
+                }
+            ]
+        else:
+            lot_allocs = plan_fefo_lot_pricing(db, product, float(item_in.quantidade))
+            # Bloqueia manipulação manual de preco_unitario pelo operador/API
+            if item_in.preco_unitario is not None:
+                sent_p = round(float(item_in.preco_unitario), 2)
+                allowed_prices = {round(a["preco_unitario"], 2) for a in lot_allocs} | {round(product.preco_venda, 2)}
+                eff_p, _ = get_effective_price(product)
+                allowed_prices.add(round(eff_p, 2))
+                if not any(abs(sent_p - ap) <= 0.02 for ap in allowed_prices):
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail=(
+                            f"Alteração manual de preço unitário não é permitida para '{product.nome}' "
+                            f"(enviado R$ {sent_p:.2f}, preço oficial R$ {lot_allocs[0]['preco_unitario']:.2f}). "
+                            "Aplique desconto com autorização do gerente."
+                        ),
+                    )
+
+        total_bruto_produto = round(sum(round(a["preco_unitario"] * a["quantidade"], 2) for a in lot_allocs), 2)
+        if item_in.desconto_item > total_bruto_produto + 0.01:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"Desconto do item '{desc_avulsa or product.nome}' excede o valor do item.",
             )
-        if bruto_item > 0 and item_in.desconto_item > 0:
-            pct = (item_in.desconto_item / bruto_item) * 100.0
-            max_item_discount_pct = max(max_item_discount_pct, pct)
+        if total_bruto_produto > 0 and item_in.desconto_item > 0:
+            max_item_discount_pct = max(max_item_discount_pct, (item_in.desconto_item / total_bruto_produto) * 100.0)
 
-        liquido_item = round(bruto_item - item_in.desconto_item, 2)
-        bruto_total = round(bruto_total + bruto_item, 2)
-        subtotal = round(subtotal + liquido_item, 2)
-        prepared_items.append(
-            (product, item_in.quantidade, preco_unit, item_in.desconto_item, desc_avulsa, is_avulso or product.codigo_interno == "__DIVERSO__")
-        )
+        # Rateia desconto do item proporcionalmente entre os lotes alocados (sem vazar promoção de um lote ao outro!)
+        desc_restante = round(float(item_in.desconto_item), 2)
+        for idx_l, alloc in enumerate(lot_allocs):
+            bruto_lote = round(alloc["preco_unitario"] * alloc["quantidade"], 2)
+            if desc_restante <= 0 or total_bruto_produto <= 0:
+                desc_lote = 0.0
+            elif idx_l == len(lot_allocs) - 1:
+                desc_lote = min(desc_restante, bruto_lote)
+            else:
+                desc_lote = min(round(item_in.desconto_item * (bruto_lote / total_bruto_produto), 2), desc_restante, bruto_lote)
+            desc_restante = round(desc_restante - desc_lote, 2)
+
+            liquido_lote = round(bruto_lote - desc_lote, 2)
+            unit_liq = (liquido_lote / alloc["quantidade"]) if alloc["quantidade"] > 0 else 0.0
+            if alloc["custo_unitario"] > 0 and unit_liq + 0.005 < alloc["custo_unitario"]:
+                any_below_cost = True
+
+            bruto_total = round(bruto_total + bruto_lote, 2)
+            subtotal = round(subtotal + liquido_lote, 2)
+            planned_lines.append(
+                {
+                    "product": product,
+                    "batch_id": alloc["batch_id"],
+                    "quantidade": alloc["quantidade"],
+                    "preco_unitario": alloc["preco_unitario"],
+                    "custo_unitario": alloc["custo_unitario"],
+                    "desconto_item": round(desc_lote, 2),
+                    "descricao_avulsa": desc_avulsa,
+                    "skip_stock": skip_stock,
+                    "promocao_lote": alloc.get("promocao_lote", False),
+                }
+            )
 
     total = round(subtotal * (1.0 - payload.desconto_geral_pct / 100.0), 2)
     effective_total_discount_pct = (
@@ -335,17 +502,24 @@ def create_sale(
 
     authorized_by: str | None = None
     auth_methods: list[str] = []
-    if has_any_discount and not user_has_permission(user, "DESCONTO_ACIMA_LIMITE"):
+    if has_any_discount and not can_manage_discount:
         if payload.manager_auth_tokens:
-            grants = consume_manager_auth_tokens(
-                db,
-                requester=user,
-                permission="DESCONTO_ACIMA_LIMITE",
-                tokens=payload.manager_auth_tokens,
-                required_count=max(1, total_discounts_count),
-            )
-            authorized_by = grants[-1].manager_username
-            auth_methods = sorted({g.metodo for g in grants})
+            try:
+                grants = consume_manager_auth_tokens(
+                    db,
+                    requester=user,
+                    permission="DESCONTO_ACIMA_LIMITE",
+                    tokens=payload.manager_auth_tokens,
+                    required_count=max(1, total_discounts_count),
+                )
+                authorized_by = grants[-1].manager_username
+                auth_methods = sorted({g.metodo for g in grants})
+            except HTTPException:
+                if from_offline_sync:
+                    revisao_pendente = True
+                    revisao_motivos.append("Venda offline com desconto requer conferência gerencial posterior.")
+                else:
+                    raise
         elif total_discounts_count <= 1 and (
             (payload.manager_card_code and payload.manager_card_code.strip())
             or (payload.manager_username and payload.manager_password)
@@ -359,6 +533,9 @@ def create_sale(
                 payload.manager_card_code,
             )
             auth_methods = ["CARTAO" if (payload.manager_card_code and payload.manager_card_code.strip()) else "SENHA"]
+        elif from_offline_sync:
+            revisao_pendente = True
+            revisao_motivos.append("Venda offline com desconto sem token online; marcada para revisão do gerente.")
         elif total_discounts_count > 1:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -373,7 +550,20 @@ def create_sale(
                 detail="Desconto exige autorização do gerente (login e senha ou cartão do gerente).",
             )
 
-    # 3. Valida pagamentos divididos
+    # 3. Valida pagamentos divididos (lista fechada)
+    for pay in payload.pagamentos:
+        f_up = (pay.forma or "").strip().upper()
+        if f_up == "FIADO":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Venda no FIADO está desabilitada. Utilize PIX, DINHEIRO, DEBITO, CREDITO ou VALE.",
+            )
+        if f_up not in ALLOWED_PAYMENT_FORMS:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Forma de pagamento inválida: '{pay.forma}'. Permitidas: DINHEIRO, PIX, DEBITO, CREDITO, VALE.",
+            )
+
     total_pago = round(sum(p.valor for p in payload.pagamentos), 2)
     if total_pago + 0.01 < total:
         raise HTTPException(
@@ -391,18 +581,12 @@ def create_sale(
             ),
         )
 
-    total_fiado = round(sum(p.valor for p in payload.pagamentos if p.forma.upper() == "FIADO"), 2)
-    if total_fiado > 0:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Venda no FIADO está desabilitada. Utilize PIX, DINHEIRO, DEBITO, CREDITO ou VALE.",
-        )
     if payload.customer_id is not None:
         cust = db.query(Customer).filter(Customer.id == payload.customer_id, Customer.ativo.is_(True)).first()
         if cust is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Cliente ativo não encontrado.")
 
-    # 4. Cria venda, executa baixa FEFO e persiste itens e pagamentos
+    # 4. Cria venda, executa baixa FEFO por lote e persiste um SaleItem por lote consumido
     sale = Sale(
         sessao_id=session.id,
         customer_id=payload.customer_id,
@@ -412,34 +596,78 @@ def create_sale(
         total=total,
         status=SaleStatus.CONCLUIDA.value,
         client_sale_id=clean_client_id,
+        revisao_pendente=revisao_pendente,
+        revisao_motivo=" ".join(revisao_motivos)[:255] if revisao_motivos else None,
     )
     db.add(sale)
     db.flush()
 
-    for product, qty, preco_unit, desc_item, desc_avulsa, skip_stock in prepared_items:
-        if skip_stock:
-            batch_id, custo_unit = None, 0.0
-        else:
-            batch_id, custo_unit, _ = consume_stock_fefo(
-                db,
-                product,
-                qty,
-                referencia=f"VENDA-{sale.id}",
-                motivo=f"Venda #{sale.id} (FEFO)",
-            )
+    # Agrupa quantidade total por produto para consumir FEFO em ordem e gravar cada lote como SaleItem próprio
+    consumed_products: set[int] = set()
+    from app.models.product import Batch, BatchStatus
+
+    for line in planned_lines:
+        product = line["product"]
+        qty = line["quantidade"]
+        batch_id = line["batch_id"]
+        custo_unit = line["custo_unitario"]
+
+        if not line["skip_stock"]:
+            if batch_id is not None:
+                batch = db.query(Batch).filter(Batch.id == batch_id).first()
+                if batch is None or batch.quantidade + 1e-6 < qty:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail=f"Saldo do lote alterado durante a venda de '{product.nome}'. Tente novamente.",
+                    )
+                batch.quantidade = round(batch.quantidade - qty, 4)
+                if batch.quantidade <= 1e-9:
+                    batch.quantidade = 0.0
+                    batch.status = BatchStatus.ESGOTADO.value
+                    if batch.promocao_ativa:
+                        batch.promocao_ativa = False
+                        batch.data_fim_promocao = datetime.now()
+                product.estoque_atual = round(max(0.0, product.estoque_atual - qty), 4)
+                db.add(
+                    StockMovement(
+                        produto_id=product.id,
+                        batch_id=batch.id,
+                        tipo=StockMovementType.SAIDA_VENDA.value,
+                        quantidade=round(qty, 4),
+                        custo_unitario=custo_unit,
+                        motivo=f"Venda #{sale.id} (FEFO)",
+                        referencia=f"VENDA-{sale.id}",
+                        data=sale_dt,
+                    )
+                )
+                consumed_products.add(product.id)
+            else:
+                consume_stock_fefo(
+                    db,
+                    product,
+                    qty,
+                    referencia=f"VENDA-{sale.id}",
+                    motivo=f"Venda #{sale.id}",
+                )
+
         db.add(
             SaleItem(
                 sale_id=sale.id,
                 produto_id=product.id,
-                descricao_avulsa=desc_avulsa,
+                descricao_avulsa=line["descricao_avulsa"],
                 batch_id=batch_id,
                 quantidade=qty,
-                preco_unitario=preco_unit,
+                preco_unitario=line["preco_unitario"],
                 custo_unitario=custo_unit,
-                desconto_item=desc_item,
+                desconto_item=line["desconto_item"],
                 cancelado=False,
             )
         )
+
+    for pid in consumed_products:
+        prod_obj = db.query(Product).filter(Product.id == pid).first()
+        if prod_obj is not None:
+            sync_product_promo_price(db, prod_obj)
 
     for pay in payload.pagamentos:
         db.add(
@@ -454,19 +682,21 @@ def create_sale(
     if has_any_discount:
         itens_com_desconto = []
         itens_resumo = []
-        for product, qty, preco_unit, desc_item, desc_avulsa, _skip in prepared_items:
-            nome_item = desc_avulsa or product.nome
-            itens_resumo.append(nome_item)
-            if desc_item > 0:
-                bruto_item = round(preco_unit * qty, 2)
-                pct_item = round((desc_item / bruto_item) * 100.0, 2) if bruto_item > 0 else 0.0
+        for line in planned_lines:
+            product = line["product"]
+            nome_item = line["descricao_avulsa"] or product.nome
+            if nome_item not in itens_resumo:
+                itens_resumo.append(nome_item)
+            if line["desconto_item"] > 0:
+                bruto_item = round(line["preco_unitario"] * line["quantidade"], 2)
+                pct_item = round((line["desconto_item"] / bruto_item) * 100.0, 2) if bruto_item > 0 else 0.0
                 itens_com_desconto.append(
                     {
                         "produto_id": product.id,
                         "produto_nome": nome_item,
-                        "quantidade": qty,
+                        "quantidade": line["quantidade"],
                         "valor_bruto": bruto_item,
-                        "desconto_valor": round(desc_item, 2),
+                        "desconto_valor": round(line["desconto_item"], 2),
                         "desconto_pct": pct_item,
                     }
                 )
@@ -485,6 +715,7 @@ def create_sale(
                 "total": total,
                 "qtd_descontos": total_discounts_count,
                 "metodos_autorizacao": auth_methods,
+                "abaixo_do_custo": any_below_cost,
             },
             user_id=user.id,
             username=user.username,
@@ -505,7 +736,20 @@ def _restore_item_fefo_batches(
     referencia: str,
     motivo: str,
 ) -> None:
-    """Estorna exatamente os lotes consumidos na venda (suporta consumo FEFO multi-lote)."""
+    """Estorna exatamente os lotes consumidos na venda (suporta 1 item por lote e legado multi-lote)."""
+    # Novo padrão: 1 SaleItem por lote consumido -> estorna direto no lote do item
+    if item.batch_id is not None:
+        restore_stock_return(
+            db,
+            product,
+            item.quantidade,
+            batch_id=item.batch_id,
+            custo_unitario=item.custo_unitario,
+            referencia=referencia,
+            motivo=motivo,
+        )
+        return
+
     sale_movs = (
         db.query(StockMovement)
         .filter(
@@ -555,6 +799,24 @@ def _restore_item_fefo_batches(
     )
 
 
+def _assert_can_cancel_sale(db: Session, sale: Sale, user: User) -> None:
+    """Valida trava de período contábil e restrição de sessão aberta para operador."""
+    from app.services.payroll_service import assert_period_open
+
+    assert_period_open(
+        db,
+        sale.data.date(),
+        "cancelamento retroativo de venda (registre estorno/devolução na competência corrente)",
+    )
+    if not user_has_permission(user, "GESTAO_OPERACAO"):
+        sess = db.query(CashSession).filter(CashSession.id == sale.sessao_id).first()
+        if sess is None or sess.status != CashSessionStatus.ABERTO.value:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Operador só pode cancelar vendas da sessão de caixa aberta atual. Solicite ao gerente.",
+            )
+
+
 def cancel_sale(
     db: Session,
     sale_id: int,
@@ -563,14 +825,18 @@ def cancel_sale(
     user: User,
     autorizado_por: str | None = None,
 ) -> dict[str, Any]:
-    """Cancela venda integral com motivo obrigatório, estorno FEFO e registro no AuditLog."""
-    if not motivo or len(motivo.strip()) < 3:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Motivo do cancelamento é obrigatório.")
+    """Cancela venda integral com motivo obrigatório, trava de período/sessão, estorno FEFO e registro no AuditLog."""
+    if not motivo or len(motivo.strip()) < 5:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Motivo do cancelamento é obrigatório (mínimo 5 caracteres).",
+        )
     sale = db.query(Sale).filter(Sale.id == sale_id).first()
     if sale is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Venda não encontrada.")
     if sale.status == SaleStatus.CANCELADA.value:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Venda já está cancelada.")
+    _assert_can_cancel_sale(db, sale, user)
 
     itens_cancelados = []
     for item in sale.items:
@@ -632,14 +898,18 @@ def cancel_sale_item(
     user: User,
     autorizado_por: str | None = None,
 ) -> dict[str, Any]:
-    """Cancela um item específico da venda com motivo obrigatório e estorno de estoque."""
-    if not motivo or len(motivo.strip()) < 3:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Motivo do cancelamento é obrigatório.")
+    """Cancela um item específico da venda com motivo obrigatório, trava de período/sessão e estorno de estoque."""
+    if not motivo or len(motivo.strip()) < 5:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Motivo do cancelamento é obrigatório (mínimo 5 caracteres).",
+        )
     sale = db.query(Sale).filter(Sale.id == sale_id).first()
     if sale is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Venda não encontrada.")
     if sale.status == SaleStatus.CANCELADA.value:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Venda já foi cancelada integralmente.")
+    _assert_can_cancel_sale(db, sale, user)
 
     item = next((i for i in sale.items if i.id == item_id), None)
     if item is None:
@@ -711,6 +981,16 @@ def register_cash_movement(
     if not motivo or len(motivo.strip()) < 3:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Motivo é obrigatório.")
     session = get_open_session(db, sessao_id=sessao_id)
+    if tipo == CashMovementType.SANGRIA:
+        saldo_fisico, _, _, _ = compute_session_physical_cash(db, session)
+        if round(valor, 2) > saldo_fisico + 0.01:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"Sangria de R$ {valor:.2f} excede o dinheiro físico disponível no caixa "
+                    f"(saldo disponível: R$ {max(0.0, saldo_fisico):.2f})."
+                ),
+            )
     movement = CashMovement(
         sessao_id=session.id,
         tipo=tipo.value,
@@ -959,7 +1239,7 @@ def parse_scale_barcode(db: Session, codigo: str) -> dict[str, Any] | None:
             "promocao_ativa": promo_ativa,
             "quantidade_kg": peso_kg,
             "valor_calculado": valor_etiqueta,
-            "estoque_atual": prod.estoque_atual,
+            "estoque_atual": get_sellable_stock(prod),
         }
     return None
 
@@ -995,6 +1275,7 @@ def sync_offline_sales(db: Session, payload: Any, user: User) -> dict[str, Any]:
                 venda_in,
                 user,
                 allow_auto_open_session=bool(payload.abrir_caixa_se_fechado),
+                from_offline_sync=True,
             )
             sincronizadas += 1
             valor_sincronizado = round(valor_sincronizado + float(created.get("total", 0.0)), 2)

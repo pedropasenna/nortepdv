@@ -19,29 +19,62 @@ from app.services.audit_service import log_audit
 
 
 def calculate_margin(preco_venda: float, custo_atual: float) -> float:
-    """Calcula margem bruta percentual sobre o preço de venda."""
+    """Calcula margem bruta percentual sobre o preço de venda: (venda - custo) / venda * 100."""
     if preco_venda <= 0:
         return 0.0
     return round(((preco_venda - custo_atual) / preco_venda) * 100.0, 2)
 
 
-def get_effective_price(product: Product) -> tuple[float, bool]:
-    """Determina o preço efetivo considerando promoção ativa no lote FEFO ou no produto."""
+def calculate_markup(preco_venda: float, custo_atual: float) -> float:
+    """Calcula markup percentual sobre o custo: (venda - custo) / custo * 100."""
+    if custo_atual <= 0:
+        return 0.0
+    return round(((preco_venda - custo_atual) / custo_atual) * 100.0, 2)
+
+
+def get_sellable_stock(product: Product) -> float:
+    """Retorna estoque efetivamente disponível para venda (exclui lotes vencidos ou marcados para descarte)."""
+    total = float(product.estoque_atual or 0.0)
+    if not product.batches:
+        return round(max(0.0, total), 4)
+    blocked = get_expired_or_discard_stock(product)
+    return round(max(0.0, total - blocked), 4)
+
+
+def get_expired_or_discard_stock(product: Product) -> float:
+    """Retorna quantidade em lotes vencidos ou aguardando descarte (fora do estoque vendável)."""
+    if not product.batches:
+        return 0.0
     hoje = date.today()
-    active_promo_batches = [
-        b
+    qty = sum(
+        float(b.quantidade or 0.0)
         for b in product.batches
-        if (
-            b.promocao_ativa
-            and b.status == BatchStatus.PROMOCAO.value
-            and b.quantidade > 0
-            and b.preco_promocional is not None
-            and b.data_validade >= hoje
-        )
-    ]
-    if active_promo_batches:
-        active_promo_batches.sort(key=lambda b: (b.data_validade, b.id))
-        return round(active_promo_batches[0].preco_promocional, 2), True
+        if b.quantidade > 0
+        and (b.status == BatchStatus.DESCARTAR.value or b.data_validade < hoje)
+    )
+    return round(max(0.0, qty), 4)
+
+
+def get_effective_price(product: Product) -> tuple[float, bool]:
+    """Determina o preço efetivo considerando promoção ativa no lote FEFO válido (ou promoção manual sem lotes)."""
+    hoje = date.today()
+    if product.batches:
+        active_promo_batches = [
+            b
+            for b in product.batches
+            if (
+                b.promocao_ativa
+                and b.status == BatchStatus.PROMOCAO.value
+                and b.quantidade > 0
+                and b.preco_promocional is not None
+                and b.data_validade >= hoje
+            )
+        ]
+        if active_promo_batches:
+            active_promo_batches.sort(key=lambda b: (b.data_validade, b.id))
+            return round(active_promo_batches[0].preco_promocional, 2), True
+        # Produto com lotes controlados sem lote promocional ativo volta sempre ao preço normal
+        return round(product.preco_venda, 2), False
 
     if product.preco_promocional is not None and product.preco_promocional > 0:
         return round(product.preco_promocional, 2), True
@@ -50,7 +83,9 @@ def get_effective_price(product: Product) -> tuple[float, bool]:
 
 
 def sync_product_promo_price(db: Session, product: Product) -> None:
-    """Sincroniza product.preco_promocional com o lote FEFO em promoção ativa (se existir)."""
+    """Sincroniza product.preco_promocional com o lote FEFO em promoção ativa (encerra imediatamente ao esgotar)."""
+    db.flush()
+    hoje = date.today()
     promo_batch = (
         db.query(Batch)
         .filter(
@@ -58,6 +93,7 @@ def sync_product_promo_price(db: Session, product: Product) -> None:
             Batch.promocao_ativa.is_(True),
             Batch.status == BatchStatus.PROMOCAO.value,
             Batch.quantidade > 0,
+            Batch.data_validade >= hoje,
         )
         .order_by(Batch.data_validade.asc(), Batch.id.asc())
         .first()
@@ -65,13 +101,8 @@ def sync_product_promo_price(db: Session, product: Product) -> None:
     if promo_batch is not None:
         product.preco_promocional = promo_batch.preco_promocional
     else:
-        # Se não há lote em promoção, limpa somente se era originado por promoção de lote
-        any_expired_promo = (
-            db.query(Batch)
-            .filter(Batch.produto_id == product.id, Batch.data_fim_promocao.is_not(None))
-            .first()
-        )
-        if any_expired_promo is not None:
+        has_any_batches = db.query(Batch).filter(Batch.produto_id == product.id).count() > 0
+        if has_any_batches:
             product.preco_promocional = None
 
 
@@ -102,6 +133,10 @@ def create_product(db: Session, data: dict[str, Any]) -> Product:
         ean=ean,
         codigo_interno=codigo_interno,
         ncm=data.get("ncm"),
+        cest=data.get("cest"),
+        origem=str(data.get("origem") or "0")[:2],
+        ibs_cbs_cst=data.get("ibs_cbs_cst"),
+        c_class_trib=data.get("c_class_trib"),
         custo_atual=custo,
         preco_venda=preco,
         preco_promocional=data.get("preco_promocional"),
@@ -272,6 +307,82 @@ def adjust_stock(
     db.commit()
     db.refresh(movement)
     return movement
+
+
+def plan_fefo_lot_pricing(
+    db: Session,
+    product: Product,
+    quantidade: float,
+) -> list[dict[str, Any]]:
+    """Planeja a alocação FEFO por lote, mantendo a promoção restrita APENAS às unidades do lote promocional."""
+    if quantidade <= 0:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Quantidade deve ser positiva.")
+
+    hoje = date.today()
+    total_any_batches = db.query(Batch).filter(Batch.produto_id == product.id).count()
+    if total_any_batches == 0:
+        if product.estoque_atual + 1e-6 < quantidade:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Estoque insuficiente para '{product.nome}'. Disponível: {product.estoque_atual}, solicitado: {quantidade}.",
+            )
+        preco_unit, is_promo = get_effective_price(product)
+        return [
+            {
+                "batch_id": None,
+                "quantidade": round(quantidade, 4),
+                "preco_unitario": round(preco_unit, 2),
+                "custo_unitario": float(product.custo_atual or 0.0),
+                "promocao_lote": is_promo,
+            }
+        ]
+
+    eligible_batches = (
+        db.query(Batch)
+        .filter(
+            Batch.produto_id == product.id,
+            Batch.status.in_([BatchStatus.ATIVO.value, BatchStatus.PROMOCAO.value]),
+            Batch.quantidade > 0,
+            Batch.data_validade >= hoje,
+        )
+        .order_by(Batch.data_validade.asc(), Batch.id.asc())
+        .all()
+    )
+    disponivel_lotes = sum(b.quantidade for b in eligible_batches)
+    if disponivel_lotes + 1e-6 < quantidade:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"Estoque disponível em lotes válidos insuficiente para '{product.nome}'. "
+                f"Disponível: {round(disponivel_lotes, 3)}, solicitado: {quantidade}."
+            ),
+        )
+
+    plan: list[dict[str, Any]] = []
+    restante = quantidade
+    for batch in eligible_batches:
+        if restante <= 1e-9:
+            break
+        consumido = min(batch.quantidade, restante)
+        is_promo = (
+            bool(batch.promocao_ativa)
+            and batch.status == BatchStatus.PROMOCAO.value
+            and batch.preco_promocional is not None
+            and batch.preco_promocional > 0
+        )
+        preco_lote = round(batch.preco_promocional, 2) if is_promo else round(product.preco_venda, 2)
+        custo_lote = batch.custo_unitario if batch.custo_unitario > 0 else product.custo_atual
+        plan.append(
+            {
+                "batch_id": batch.id,
+                "quantidade": round(consumido, 4),
+                "preco_unitario": preco_lote,
+                "custo_unitario": float(custo_lote),
+                "promocao_lote": is_promo,
+            }
+        )
+        restante = round(restante - consumido, 4)
+    return plan
 
 
 def consume_stock_fefo(

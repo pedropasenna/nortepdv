@@ -35,7 +35,7 @@ class LoginResponse(BaseModel):
 class UserCreate(BaseModel):
     username: str = Field(..., min_length=3, max_length=80)
     nome: str = Field(..., min_length=1, max_length=120)
-    password: str = Field(..., min_length=4, max_length=120)
+    password: str = Field(..., min_length=8, max_length=120)
     role: Literal["OPERADOR", "GERENTE", "CONTADOR", "ADMIN"] = "OPERADOR"
     manager_card_code: str | None = Field(default=None, max_length=80)
 

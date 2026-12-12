@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
-from app.auth import get_current_user, require_permission
+from app.auth import get_current_user, require_permission, user_has_permission
 from app.database import get_db
 from app.models.cash import CashMovementType, CashSession, CashSessionStatus, Sale
 from app.models.product import Product
@@ -42,7 +42,7 @@ from app.services.cash_service import (
     serialize_sale,
     sync_offline_sales,
 )
-from app.services.stock_service import get_effective_price
+from app.services.stock_service import get_effective_price, get_sellable_stock
 
 router = APIRouter(tags=["Caixa & Balcão (PDV)"])
 
@@ -92,7 +92,28 @@ def list_sessoes(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    return db.query(CashSession).order_by(CashSession.id.desc()).limit(limit).all()
+    query = db.query(CashSession)
+    is_manager = user_has_permission(current_user, "GESTAO_OPERACAO")
+    if not is_manager:
+        # Operador vê apenas suas próprias sessões e sem ver valor_esperado/diferenca
+        query = query.filter(CashSession.operador == current_user.username)
+    rows = query.order_by(CashSession.id.desc()).limit(limit).all()
+    if is_manager:
+        return rows
+    return [
+        CashSessionOut(
+            id=s.id,
+            operador=s.operador,
+            abertura=s.abertura,
+            fechamento=s.fechamento,
+            valor_inicial=s.valor_inicial,
+            valor_contado=s.valor_contado,
+            valor_esperado=None,
+            diferenca=None,
+            status=s.status,
+        )
+        for s in rows
+    ]
 
 
 @router.post("/caixa/fechar", response_model=CloseCashResponse)
@@ -107,6 +128,7 @@ def post_fechar_caixa(
         valor_contado=payload.valor_contado,
         user=current_user,
         sessao_id=payload.sessao_id,
+        confirmar_diferenca=payload.confirmar_diferenca,
     )
 
 
@@ -140,7 +162,17 @@ def list_vendas(
     current_user: User = Depends(get_current_user),
 ):
     query = db.query(Sale)
-    if sessao_id is not None:
+    if not user_has_permission(current_user, "GESTAO_OPERACAO"):
+        open_sess = (
+            db.query(CashSession)
+            .filter(CashSession.status == CashSessionStatus.ABERTO.value)
+            .order_by(CashSession.id.desc())
+            .first()
+        )
+        if open_sess is None:
+            return []
+        query = query.filter(Sale.sessao_id == open_sess.id)
+    elif sessao_id is not None:
         query = query.filter(Sale.sessao_id == sessao_id)
     sales = query.order_by(Sale.id.desc()).limit(limit).all()
     return [serialize_sale(db, s) for s in sales]
@@ -277,9 +309,11 @@ def caixa_consulta_preco(
                 preco_promocional=p.preco_promocional,
                 preco_efetivo=preco_efetivo,
                 promocao_ativa=promo_ativa,
-                estoque_atual=p.estoque_atual,
+                estoque_atual=get_sellable_stock(p),
                 unidade=p.unidade,
                 categoria=p.categoria,
+                vendido_por_peso=bool(p.vendido_por_peso or (p.unidade or "").upper() in ("KG", "G")),
+                codigo_balanca=p.codigo_balanca,
             )
         )
     return out
@@ -349,7 +383,7 @@ def caixa_mais_vendidos(
                 "preco_venda": p.preco_venda,
                 "preco_efetivo": preco_efetivo,
                 "promocao_ativa": promo_ativa,
-                "estoque_atual": p.estoque_atual,
+                "estoque_atual": get_sellable_stock(p),
                 "unidade": p.unidade,
                 "categoria": p.categoria,
                 "vendido_por_peso": bool(p.vendido_por_peso or (p.unidade or "").upper() in ("KG", "G")),

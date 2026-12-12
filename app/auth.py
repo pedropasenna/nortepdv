@@ -43,6 +43,7 @@ ROLE_PERMISSIONS: dict[str, set[str]] = {
         "DESCARTE_LOTE",
         "GERENCIAR_PRODUTOS",
         "NOTAS_FISCAIS",
+        "CONSULTAR_NFE",
         "IMPORTAR_NFE",
         "CONFIG_LOJA",
         "BACKUP",
@@ -52,7 +53,7 @@ ROLE_PERMISSIONS: dict[str, set[str]] = {
         "CONSULTAR_PRODUTO",
         "VISUALIZAR_CUSTO",
         "NOTAS_FISCAIS",
-        "IMPORTAR_NFE",
+        "CONSULTAR_NFE",
         "FINANCEIRO",
         "TRIBUTACAO",
         "CONTADOR",
@@ -73,6 +74,7 @@ ROLE_PERMISSIONS: dict[str, set[str]] = {
         "DESCARTE_LOTE",
         "GERENCIAR_PRODUTOS",
         "NOTAS_FISCAIS",
+        "CONSULTAR_NFE",
         "IMPORTAR_NFE",
         "FINANCEIRO",
         "TRIBUTACAO",
@@ -138,11 +140,12 @@ def verify_password(password: str, stored_hash: str) -> bool:
 
 
 def create_access_token(user: User) -> str:
-    """Cria token local assinado com HMAC-SHA256."""
+    """Cria token local assinado com HMAC-SHA256 vinculado à versão do token do usuário."""
     payload = {
         "sub": user.id,
         "username": user.username,
         "role": user.role,
+        "tv": int(getattr(user, "token_version", 1) or 1),
         "exp": int((datetime.now() + timedelta(hours=TOKEN_TTL_HOURS)).timestamp()),
     }
     raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
@@ -396,6 +399,13 @@ def get_current_user(
     user = db.query(User).filter(User.id == payload.get("sub"), User.ativo.is_(True)).first()
     if user is None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Usuário inativo ou inexistente.")
+    token_tv = payload.get("tv")
+    current_tv = int(getattr(user, "token_version", 1) or 1)
+    if token_tv is not None and int(token_tv) != current_tv:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Sessão encerrada após alteração de senha ou perfil. Faça login novamente.",
+        )
     return user
 
 
@@ -408,7 +418,14 @@ def get_optional_user(
         return None
     token = authorization.split(" ", 1)[1].strip()
     payload = decode_access_token(token)
-    return db.query(User).filter(User.id == payload.get("sub"), User.ativo.is_(True)).first()
+    user = db.query(User).filter(User.id == payload.get("sub"), User.ativo.is_(True)).first()
+    if user is None:
+        return None
+    token_tv = payload.get("tv")
+    current_tv = int(getattr(user, "token_version", 1) or 1)
+    if token_tv is not None and int(token_tv) != current_tv:
+        return None
+    return user
 
 
 def _extract_manager_credentials(kwargs: dict[str, Any]) -> tuple[str | None, str | None, str | None]:

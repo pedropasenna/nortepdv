@@ -29,6 +29,9 @@ class User(Base):
     ativo: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     manager_card_hash: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
     manager_card_hint: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    token_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    failed_login_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    locked_until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     criado_em: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=datetime.now)
 
 

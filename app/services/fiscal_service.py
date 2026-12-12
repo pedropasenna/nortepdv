@@ -4,10 +4,16 @@ from __future__ import annotations
 
 import hashlib
 import unicodedata
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import escape
+
+BRT_TZ = timezone(timedelta(hours=-3))
+
+
+def _now_brt_iso() -> str:
+    return datetime.now(BRT_TZ).replace(microsecond=0).isoformat()
 
 import requests
 from fastapi import HTTPException, status
@@ -146,41 +152,152 @@ class FiscalService:
         chave: str,
         protocolo: str,
         cpf_cnpj: str | None,
+        tp_emis: str = "1",
     ) -> Path:
+        from app.models.settings import FiscalGroup
+        from app.services.settings_service import get_or_create_store_settings
+        from app.services.tax_intelligence_service import classify_ncm_tax_profile, is_normal_regime
+
         ensure_directories()
+        st = get_or_create_store_settings(db)
+        normal = is_normal_regime(st.regime_tributario)
+        groups_by_id = {g.id: g for g in db.query(FiscalGroup).all()}
+
         dest_xml = ""
         if cpf_cnpj:
             digits = "".join(c for c in cpf_cnpj if c.isdigit())
-            tag = "CPF" if len(digits) <= 11 else "CNPJ"
-            dest_xml = f"<dest><{tag}>{escape(digits)}</{tag}></dest>"
+            if digits:
+                tag = "CPF" if len(digits) <= 11 else "CNPJ"
+                dest_xml = f"<dest><{tag}>{escape(digits)}</{tag}></dest>"
 
-        det_parts = []
-        for idx, item in enumerate([i for i in sale.items if not i.cancelado], start=1):
+        active_items = [i for i in sale.items if not i.cancelado]
+        if not active_items:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Venda sem itens ativos para emitir nota.")
+        if not sale.payments:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Venda sem pagamentos registrados (obrigatório na NFC-e).")
+
+        # Rateio proporcional do desconto geral para que sum(vProd - vDesc) == vNF (validação SEFAZ!)
+        total_liquido_itens = round(sum(max(0.0, round(i.preco_unitario * i.quantidade, 2) - round(i.desconto_item or 0.0, 2)) for i in active_items), 2)
+        desconto_geral_total = round(max(0.0, total_liquido_itens - float(sale.total)), 2)
+        desc_geral_restante = desconto_geral_total
+
+        det_parts: list[str] = []
+        soma_vprod = 0.0
+        soma_vdesc = 0.0
+        soma_vicms = 0.0
+
+        for idx, item in enumerate(active_items, start=1):
             prod = db.query(Product).filter(Product.id == item.produto_id).first()
-            nome = escape(prod.nome if prod else f"Produto {item.produto_id}")
-            ncm = escape(prod.ncm if prod and prod.ncm else "21069090")
+            nome = escape(item.descricao_avulsa or (prod.nome if prod else f"Produto {item.produto_id}"))
+            ncm = escape("".join(c for c in (prod.ncm if prod and prod.ncm else "21069090") if c.isdigit()).zfill(8)[:8])
+            cest = "".join(c for c in (prod.cest or "") if c.isdigit()) if prod and getattr(prod, "cest", None) else ""
+            origem = escape(str(getattr(prod, "origem", "0") or "0")[:1])
             un = escape(prod.unidade if prod else "UN")
+
+            grp = groups_by_id.get(prod.fiscal_group_id) if (prod and prod.fiscal_group_id) else None
+            ncm_prof = classify_ncm_tax_profile(ncm, regime=st.regime_tributario, uf=st.uf)
+            cfop = escape(grp.cfop_padrao if grp else ncm_prof["cfop_padrao"])
+            csosn_cst = escape(grp.csosn_cst if grp else ncm_prof["csosn_cst"])
+            pis_cst = escape(grp.pis_cofins_cst if grp else ncm_prof["pis_cofins_cst"])
+
             vprod = round(item.preco_unitario * item.quantidade, 2)
+            liq_item = round(max(0.0, vprod - float(item.desconto_item or 0.0)), 2)
+            if idx == len(active_items):
+                desc_geral_item = desc_geral_restante
+            elif total_liquido_itens > 0:
+                desc_geral_item = min(desc_geral_restante, round(desconto_geral_total * (liq_item / total_liquido_itens), 2))
+            else:
+                desc_geral_item = 0.0
+            desc_geral_restante = round(desc_geral_restante - desc_geral_item, 2)
+            vdesc = round(float(item.desconto_item or 0.0) + desc_geral_item, 2)
+            vnet = round(max(0.0, vprod - vdesc), 2)
+
+            soma_vprod = round(soma_vprod + vprod, 2)
+            soma_vdesc = round(soma_vdesc + vdesc, 2)
+
+            cest_xml = f"<CEST>{escape(cest)}</CEST>" if cest else ""
+            vdesc_xml = f"<vDesc>{vdesc:.2f}</vDesc>" if vdesc > 0 else ""
+
+            if normal:
+                aliq_icms = float(grp.aliquota_icms if grp else ncm_prof["aliquota_icms"])
+                red_bc = float(grp.reducao_base_icms_pct if grp else ncm_prof["reducao_base_icms_pct"])
+                if csosn_cst == "60" or (grp and grp.st_recolhida):
+                    icms_xml = f"<ICMS><ICMS60><orig>{origem}</orig><CST>60</CST></ICMS60></ICMS>"
+                    v_icms = 0.0
+                elif csosn_cst == "20" or red_bc > 0:
+                    vbc = round(vnet * (1.0 - red_bc / 100.0), 2)
+                    v_icms = round(vbc * (aliq_icms / 100.0), 2)
+                    icms_xml = (
+                        f"<ICMS><ICMS20><orig>{origem}</orig><CST>20</CST><modBC>3</modBC>"
+                        f"<pRedBC>{red_bc:.2f}</pRedBC><vBC>{vbc:.2f}</vBC><pICMS>{aliq_icms:.2f}</pICMS><vICMS>{v_icms:.2f}</vICMS></ICMS20></ICMS>"
+                    )
+                else:
+                    v_icms = round(vnet * (aliq_icms / 100.0), 2)
+                    icms_xml = (
+                        f"<ICMS><ICMS00><orig>{origem}</orig><CST>00</CST><modBC>3</modBC>"
+                        f"<vBC>{vnet:.2f}</vBC><pICMS>{aliq_icms:.2f}</pICMS><vICMS>{v_icms:.2f}</vICMS></ICMS00></ICMS>"
+                    )
+                soma_vicms = round(soma_vicms + v_icms, 2)
+                base_pc = round(max(0.0, vnet - v_icms), 2)
+                if pis_cst == "01":
+                    p_pis, p_cof = (1.65, 7.60) if st.regime_tributario.upper() == "REAL" else (0.65, 3.00)
+                    v_pis = round(base_pc * (p_pis / 100.0), 2)
+                    v_cof = round(base_pc * (p_cof / 100.0), 2)
+                    pis_xml = f"<PIS><PISAliq><CST>01</CST><vBC>{base_pc:.2f}</vBC><pPIS>{p_pis:.2f}</pPIS><vPIS>{v_pis:.2f}</vPIS></PISAliq></PIS>"
+                    cof_xml = f"<COFINS><COFINSAliq><CST>01</CST><vBC>{base_pc:.2f}</vBC><pCOFINS>{p_cof:.2f}</pCOFINS><vCOFINS>{v_cof:.2f}</vCOFINS></COFINSAliq></COFINS>"
+                else:
+                    pis_xml = f"<PIS><PISNT><CST>{pis_cst}</CST></PISNT></PIS>"
+                    cof_xml = f"<COFINS><COFINSNT><CST>{pis_cst}</CST></COFINSNT></COFINS>"
+            else:
+                tag_sn = "ICMSSN500" if csosn_cst == "500" else ("ICMSSN400" if csosn_cst == "400" else "ICMSSN102")
+                icms_xml = f"<ICMS><{tag_sn}><orig>{origem}</orig><CSOSN>{csosn_cst}</CSOSN></{tag_sn}></ICMS>"
+                pis_xml = f"<PIS><PISOutr><CST>{pis_cst}</CST><vBC>0.00</vBC><pPIS>0.00</pPIS><vPIS>0.00</vPIS></PISOutr></PIS>"
+                cof_xml = f"<COFINS><COFINSOutr><CST>{pis_cst}</CST><vBC>0.00</vBC><pCOFINS>0.00</pCOFINS><vCOFINS>0.00</vCOFINS></COFINSOutr></COFINS>"
+
             det_parts.append(
                 f"<det nItem=\"{idx}\"><prod>"
-                f"<cProd>{item.produto_id}</cProd><xProd>{nome}</xProd><NCM>{ncm}</NCM>"
-                f"<CFOP>5102</CFOP><uCom>{un}</uCom><qCom>{item.quantidade:.4f}</qCom>"
-                f"<vUnCom>{item.preco_unitario:.2f}</vUnCom><vProd>{vprod:.2f}</vProd>"
-                f"</prod></det>"
+                f"<cProd>{item.produto_id}</cProd><xProd>{nome}</xProd><NCM>{ncm}</NCM>{cest_xml}"
+                f"<CFOP>{cfop}</CFOP><uCom>{un}</uCom><qCom>{item.quantidade:.4f}</qCom>"
+                f"<vUnCom>{item.preco_unitario:.2f}</vUnCom><vProd>{vprod:.2f}</vProd>{vdesc_xml}"
+                f"</prod><imposto>{icms_xml}{pis_xml}{cof_xml}</imposto></det>"
             )
+
+        vnf_calc = round(soma_vprod - soma_vdesc, 2)
+        if abs(vnf_calc - float(sale.total)) > 0.05:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"Rejeição simulador leiaute SEFAZ: total dos itens ({vnf_calc:.2f}) diverge do vNF ({sale.total:.2f}).",
+            )
+
+        forma_map = {"DINHEIRO": "01", "CREDITO": "03", "DEBITO": "04", "VALE": "10", "PIX": "17"}
+        pag_parts = []
+        total_pago = 0.0
+        for p in sale.payments:
+            tpag = forma_map.get(p.forma.upper(), "99")
+            total_pago = round(total_pago + float(p.valor), 2)
+            pag_parts.append(f"<detPag><tPag>{tpag}</tPag><vPag>{p.valor:.2f}</vPag></detPag>")
+        vtroco = round(max(0.0, total_pago - vnf_calc), 2)
+        troco_xml = f"<vTroco>{vtroco:.2f}</vTroco>" if vtroco > 0 else ""
+
+        cnpj_emit = "".join(c for c in (st.cnpj or EMPRESA_CNPJ) if c.isdigit()).zfill(14)
+        nome_emit = escape(st.razao_social or EMPRESA_NOME)
+        crt = "3" if normal else "1"
+        dh_emi = _now_brt_iso()
 
         xml_str = (
             '<?xml version="1.0" encoding="UTF-8"?>\n'
             '<nfeProc versao="4.00" xmlns="http://www.portalfiscal.inf.br/nfe">\n'
             f'  <NFe><infNFe Id="NFe{chave}" versao="4.00">\n'
             f"    <ide><mod>{modelo}</mod><serie>{serie}</serie><nNF>{numero}</nNF>"
-            f"<dhEmi>{datetime.now().isoformat()}</dhEmi><tpAmb>2</tpAmb></ide>\n"
-            f"    <emit><CNPJ>{EMPRESA_CNPJ}</CNPJ><xNome>{escape(EMPRESA_NOME)}</xNome></emit>\n"
+            f"<dhEmi>{dh_emi}</dhEmi><tpEmis>{tp_emis}</tpEmis><tpAmb>2</tpAmb></ide>\n"
+            f"    <emit><CNPJ>{cnpj_emit}</CNPJ><xNome>{nome_emit}</xNome><CRT>{crt}</CRT></emit>\n"
             f"    {dest_xml}\n"
             f"    {''.join(det_parts)}\n"
-            f"    <total><ICMSTot><vProd>{sale.subtotal:.2f}</vProd><vNF>{sale.total:.2f}</vNF></ICMSTot></total>\n"
+            f"    <total><ICMSTot><vICMS>{soma_vicms:.2f}</vICMS><vProd>{soma_vprod:.2f}</vProd>"
+            f"<vDesc>{soma_vdesc:.2f}</vDesc><vNF>{vnf_calc:.2f}</vNF></ICMSTot></total>\n"
+            f"    <pag>{''.join(pag_parts)}{troco_xml}</pag>\n"
             f"  </infNFe></NFe>\n"
-            f"  <protNFe versao=\"4.00\"><infProt><chNFe>{chave}</chNFe><nProt>{protocolo}</nProt>"
+            f'  <protNFe versao="4.00"><infProt><chNFe>{chave}</chNFe><nProt>{protocolo}</nProt>'
             f"<cStat>100</cStat><xMotivo>Autorizado o uso (SIMULADOR LOCAL)</xMotivo></infProt></protNFe>\n"
             "</nfeProc>\n"
         )
@@ -263,6 +380,7 @@ class FiscalService:
         sale_id: int,
         cpf_cnpj: str | None = None,
         modelo: str = "65",
+        contingencia_offline: bool = False,
         user: User,
     ) -> FiscalDocument:
         modelo_cod, endpoint_slug = _normalize_model(modelo)
@@ -274,6 +392,8 @@ class FiscalService:
 
         numero = self._next_number(db, modelo_cod, serie=1)
         ref = f"{endpoint_slug}_venda_{sale.id}_{int(datetime.now().timestamp())}"
+        tp_emis = "9" if (contingencia_offline and modelo_cod == "65") else "1"
+        prazo_cont = (datetime.now() + timedelta(hours=24)) if tp_emis == "9" else None
 
         if not self.is_simulator:
             # Integração real Focus NFe API v2
@@ -302,9 +422,11 @@ class FiscalService:
                 protocolo=str(data.get("protocolo", "")),
                 xml_path=data.get("caminho_xml_nota_fiscal"),
                 danfe_path=data.get("caminho_danfe"),
+                tp_emis=tp_emis,
+                prazo_contingencia=prazo_cont,
             )
         else:
-            # Modo simulador local automático (gera XML e DANFE PDF locais)
+            # Modo simulador local automático (gera XML completo validado e DANFE PDF locais)
             chave = _generate_access_key(modelo_cod, 1, numero)
             protocolo = f"SIM{datetime.now().strftime('%Y%m%d%H%M%S')}{numero:04d}"
             xml_path = self._generate_simulated_xml(
@@ -317,6 +439,7 @@ class FiscalService:
                 chave=chave,
                 protocolo=protocolo,
                 cpf_cnpj=cpf_cnpj,
+                tp_emis=tp_emis,
             )
             danfe_path = self._generate_simulated_danfe_pdf(
                 db=db,
@@ -338,10 +461,12 @@ class FiscalService:
                 chave_acesso=chave,
                 cpf_cnpj=cpf_cnpj,
                 status=FiscalDocStatus.AUTORIZADO.value,
-                modo="SIMULADOR",
+                modo="CONTINGENCIA_OFFLINE" if tp_emis == "9" else "SIMULADOR",
                 protocolo=protocolo,
                 xml_path=str(xml_path),
                 danfe_path=str(danfe_path),
+                tp_emis=tp_emis,
+                prazo_contingencia=prazo_cont,
             )
 
         db.add(doc)
@@ -364,6 +489,65 @@ class FiscalService:
         db.refresh(doc)
         return doc
 
+    def emitir_baixa_perda(
+        self,
+        db: Session,
+        *,
+        product: Product,
+        batch: Any,
+        quantidade: float,
+        custo_unitario: float,
+        motivo: str,
+        username: str = "sistema",
+    ) -> FiscalDocument:
+        """Gera nota fiscal de baixa de estoque por perda/deterioração (CFOP 5927) no simulador local."""
+        ensure_directories()
+        numero = self._next_number(db, "55", serie=1)
+        ref = f"nfe_baixa5927_lote_{batch.id}_{int(datetime.now().timestamp())}"
+        chave = _generate_access_key("55", 1, numero)
+        protocolo = f"BAIXA{datetime.now().strftime('%Y%m%d%H%M%S')}{numero:04d}"
+        valor_total = round(quantidade * custo_unitario, 2)
+        ncm = "".join(c for c in (product.ncm or "21069090") if c.isdigit()).zfill(8)[:8]
+        dh_emi = _now_brt_iso()
+
+        xml_str = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<nfeProc versao="4.00" xmlns="http://www.portalfiscal.inf.br/nfe">\n'
+            f'  <NFe><infNFe Id="NFe{chave}" versao="4.00">\n'
+            f"    <ide><natOp>BAIXA DE ESTOQUE POR PERDA OU DETERIORACAO</natOp><mod>55</mod><serie>1</serie>"
+            f"<nNF>{numero}</nNF><dhEmi>{dh_emi}</dhEmi><tpEmis>1</tpEmis><tpAmb>2</tpAmb></ide>\n"
+            f"    <emit><CNPJ>{EMPRESA_CNPJ}</CNPJ><xNome>{escape(EMPRESA_NOME)}</xNome></emit>\n"
+            f'    <det nItem="1"><prod><cProd>{product.id}</cProd><xProd>{escape(product.nome)}</xProd>'
+            f"<NCM>{ncm}</NCM><CFOP>5927</CFOP><uCom>{escape(product.unidade)}</uCom>"
+            f"<qCom>{quantidade:.4f}</qCom><vUnCom>{custo_unitario:.2f}</vUnCom><vProd>{valor_total:.2f}</vProd></prod></det>\n"
+            f"    <total><ICMSTot><vProd>{valor_total:.2f}</vProd><vNF>{valor_total:.2f}</vNF></ICMSTot></total>\n"
+            f"    <infAdic><infCpl>{escape(motivo)}</infCpl></infAdic>\n"
+            f"  </infNFe></NFe>\n"
+            f'  <protNFe versao="4.00"><infProt><chNFe>{chave}</chNFe><nProt>{protocolo}</nProt>'
+            f"<cStat>100</cStat><xMotivo>Baixa de estoque CFOP 5927 registrada (SIMULADOR)</xMotivo></infProt></protNFe>\n"
+            "</nfeProc>\n"
+        )
+        xml_path = XML_DIR / f"{ref}.xml"
+        xml_path.write_text(xml_str, encoding="utf-8")
+
+        doc = FiscalDocument(
+            sale_id=None,
+            ref=ref,
+            modelo="55",
+            numero=numero,
+            serie=1,
+            chave_acesso=chave,
+            status=FiscalDocStatus.AUTORIZADO.value,
+            modo="SIMULADOR",
+            protocolo=protocolo,
+            xml_path=str(xml_path),
+            tp_emis="1",
+            cfop_operacao="5927",
+        )
+        db.add(doc)
+        db.flush()
+        return doc
+
     def cancelar(
         self,
         db: Session,
@@ -371,6 +555,7 @@ class FiscalService:
         fiscal_id: int | None = None,
         ref: str | None = None,
         justificativa: str,
+        cancelar_venda: bool = False,
         user: User,
     ) -> FiscalDocument:
         if len(justificativa.strip()) < 15:
@@ -399,22 +584,59 @@ class FiscalService:
             cancel_xml.write_text(
                 f'<?xml version="1.0" encoding="UTF-8"?>\n'
                 f'<procEventoNFe><chNFe>{doc.chave_acesso}</chNFe><tpEvento>110111</tpEvento>'
-                f'<xJust>{escape(justificativa.strip())}</xJust><dhEvento>{datetime.now().isoformat()}</dhEvento></procEventoNFe>\n',
+                f'<xJust>{escape(justificativa.strip())}</xJust><dhEvento>{_now_brt_iso()}</dhEvento></procEventoNFe>\n',
                 encoding="utf-8",
             )
 
         doc.status = FiscalDocStatus.CANCELADO.value
         doc.justificativa_cancelamento = justificativa.strip()
+
+        venda_cancelada = False
+        if cancelar_venda and doc.sale_id is not None:
+            sale_obj = db.query(Sale).filter(Sale.id == doc.sale_id).first()
+            if sale_obj is not None and sale_obj.status != SaleStatus.CANCELADA.value:
+                from app.services.cash_service import cancel_sale
+
+                cancel_sale(db, doc.sale_id, motivo=f"Cancelamento fiscal: {justificativa.strip()}", user=user)
+                venda_cancelada = True
+
         log_audit(
             db,
             acao="CANCELAR_DOCUMENTO_FISCAL",
-            detalhes={"fiscal_id": doc.id, "ref": doc.ref, "justificativa": justificativa.strip()},
+            detalhes={
+                "fiscal_id": doc.id,
+                "ref": doc.ref,
+                "justificativa": justificativa.strip(),
+                "venda_cancelada_junto": venda_cancelada,
+            },
             user_id=user.id,
             username=user.username,
         )
         db.commit()
         db.refresh(doc)
         return doc
+
+    def consultar_situacao_sefaz(self, db: Session, doc_id: int, user: User) -> dict[str, Any]:
+        """Consulta situação de nota (especialmente Rejeição 539 - duplicidade com chave diferente) sem inutilizar."""
+        doc = db.query(FiscalDocument).filter(FiscalDocument.id == doc_id).first()
+        if doc is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Documento fiscal não encontrado.")
+        is_539 = "539" in (doc.motivo_recusa or "")
+        return {
+            "doc_id": doc.id,
+            "modelo": doc.modelo,
+            "serie": doc.serie,
+            "numero": doc.numero,
+            "status_atual": doc.status,
+            "chave_acesso": doc.chave_acesso,
+            "rejeicao_539": is_539,
+            "orientacao": (
+                "Rejeição 539 (Duplicidade com diferença na chave): esta numeração JÁ EXISTE na SEFAZ. "
+                "NÃO inutilize este número. Consulte o protocolo/XML original pela chave na SEFAZ ou emita nova nota com o próximo número."
+                if is_539
+                else f"Situação local ({doc.modo}): {doc.status}. Protocolo: {doc.protocolo or 'N/A'}."
+            ),
+        }
 
     def inutilizar(
         self,
@@ -435,6 +657,52 @@ class FiscalService:
                 detail="Justificativa de inutilização deve ter ao menos 15 caracteres.",
             )
         modelo_cod, endpoint_slug = _normalize_model(modelo)
+
+        # BLOQUEIO CRÍTICO SEFAZ: nunca permitir inutilizar número que já possui nota AUTORIZADA, CANCELADA ou já INUTILIZADA!
+        conflito = (
+            db.query(FiscalDocument)
+            .filter(
+                FiscalDocument.modelo == modelo_cod,
+                FiscalDocument.serie == serie,
+                FiscalDocument.numero >= numero_inicial,
+                FiscalDocument.numero <= numero_final,
+                FiscalDocument.status.in_([
+                    FiscalDocStatus.AUTORIZADO.value,
+                    FiscalDocStatus.CANCELADO.value,
+                    FiscalDocStatus.INUTILIZADO.value,
+                ]),
+            )
+            .first()
+        )
+        if conflito is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"Inutilização bloqueada: o número {conflito.numero} (série {serie}, modelo {modelo_cod}) "
+                    f"já possui documento com status '{conflito.status}'. A SEFAZ não permite inutilizar numeração já utilizada."
+                ),
+            )
+        # Também alerta se for rejeição 539 (duplicidade já existente na SEFAZ)
+        erro_539 = (
+            db.query(FiscalDocument)
+            .filter(
+                FiscalDocument.modelo == modelo_cod,
+                FiscalDocument.serie == serie,
+                FiscalDocument.numero >= numero_inicial,
+                FiscalDocument.numero <= numero_final,
+                FiscalDocument.status == FiscalDocStatus.ERRO.value,
+                FiscalDocument.motivo_recusa.ilike("%539%"),
+            )
+            .first()
+        )
+        if erro_539 is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"Número {erro_539.numero} tem Rejeição 539 (duplicidade com diferença na chave): "
+                    "a nota já existe na SEFAZ. Use 'Consultar na SEFAZ' em vez de inutilizar."
+                ),
+            )
         ref = f"inut_{endpoint_slug}_s{serie}_{numero_inicial}_{numero_final}_{int(datetime.now().timestamp())}"
 
         if not self.is_simulator:

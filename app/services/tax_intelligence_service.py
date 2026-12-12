@@ -19,10 +19,12 @@ from app.models.cash import Sale, SaleItem, SalePayment, SaleStatus
 from app.models.fiscal import FiscalDocStatus, FiscalDocument
 from app.models.nfe import ImportedNFe
 from app.models.product import Product
-from app.models.settings import FiscalGroup, StoreSettings
+from app.models.settings import FiscalGroup, HistoricalRevenue, StoreSettings
 from app.services.tax_service import TaxCalculator
+from app.validators import is_valid_ncm, only_digits
 
 # Prefixos NCM — Cesta Básica com Alíquota Zero PIS/COFINS (Lei 10.925/2004) e IBS/CBS Zero (LC 214/2025)
+# Atenção: 19059090 exige Ex 01 (pão comum) — bolos/pão de queijo/salgados na mesma NCM são tributados!
 CESTA_BASICA_NCM_PREFIXES: tuple[str, ...] = (
     "1006",  # Arroz
     "0713",  # Feijão e leguminosas secas
@@ -34,15 +36,27 @@ CESTA_BASICA_NCM_PREFIXES: tuple[str, ...] = (
     "1101", "1102", "1106",  # Farinhas de trigo, milho, mandioca
     "1507",  # Óleo de soja
     "1701",  # Açúcar
-    "1902", "19059090",  # Massas alimentícias e pão comum (biscoitos 19053100 são tributados)
+    "1902",  # Massas alimentícias
     "2501",  # Sal de cozinha
 )
+
+# NCMs EXATOS do Anexo VIII da LC 214/2025 (Higiene e Limpeza com redução de 60% de IBS/CBS)
+ANEXO_VIII_HIGIENE_EXACT_NCMS: frozenset[str] = frozenset({
+    "34011190",  # Sabonetes
+    "33061000",  # Dentifrícios (creme dental)
+    "96032100",  # Escovas de dentes
+    "48181000",  # Papel higiênico
+    "96190000",  # Absorventes e fraldas
+    "34025000",  # Sabões / detergentes específicos
+    "28289011",  # Água sanitária
+})
 
 # Prefixos NCM — PIS/COFINS Monofásico (Lei 13.097/2015 Bebidas Frias + Lei 10.147/2000 Higiene/Farma)
 MONOFASICO_BEBIDAS_PREFIXES: tuple[str, ...] = ("2201", "2202", "2203")
 MONOFASICO_HIGIENE_PREFIXES: tuple[str, ...] = ("3303", "3304", "3305", "3306", "3307", "3401")
 MONOFASICO_FARMA_PREFIXES: tuple[str, ...] = ("3003", "3004")
-MONOFASICO_AUTO_COMB_PREFIXES: tuple[str, ...] = ("2710", "4011", "8708")
+MONOFASICO_COMBUSTIVEIS_PREFIXES: tuple[str, ...] = ("2710", "2207")
+MONOFASICO_AUTOPECAS_PREFIXES: tuple[str, ...] = ("4011", "8708")
 
 # Alíquota modal interna de ICMS por UF (referência 2025/2026)
 UF_ICMS_MODAL: dict[str, float] = {
@@ -78,37 +92,83 @@ def classify_ncm_tax_profile(
     regime: str = "SIMPLES",
     uf: str = "SP",
 ) -> dict[str, Any]:
-    """Classifica automaticamente um NCM para PIS/COFINS, ICMS, ST e Reforma Tributária (IBS/CBS)."""
-    clean = _digits(ncm)
+    """Classifica automaticamente um NCM validado para PIS/COFINS, ICMS, ST e Reforma Tributária (IBS/CBS)."""
+    raw = (ncm or "").strip()
     normal = is_normal_regime(regime)
     icms_modal = UF_ICMS_MODAL.get((uf or "SP").strip().upper(), 18.0)
 
-    # 1. Cesta Básica / Hortifrúti (Lei 10.925/2004 + LC 214/2025)
+    if raw and not is_valid_ncm(raw):
+        return {
+            "valido": False,
+            "erro": f"NCM '{raw}' inválido. Informe exatamente 8 dígitos numéricos de um capítulo NCM válido (01 a 97).",
+            "categoria_fiscal": "NCM_INVALIDO",
+            "label": "NCM inválido — corrija antes de emitir nota",
+            "base_legal": "Tabela TIPI / NCM vigente (8 dígitos obrigatórios)",
+            "pis_cofins_cst": "01" if normal else "49",
+            "aliquota_zero_pis_cofins": False,
+            "monofasico": False,
+            "st_recolhida": False,
+            "csosn_cst": "00" if normal else "102",
+            "cfop_padrao": "5102",
+            "aliquota_icms": icms_modal if normal else 0.0,
+            "reducao_base_icms_pct": 0.0,
+            "ibs_cbs_beneficio": "PADRAO",
+            "requer_confirmacao_manual": True,
+            "grupo_sugerido_chave": "REVENDA_COMUM",
+        }
+
+    clean = only_digits(raw)
+
+    if clean == "19059090":
+        return {
+            "valido": True,
+            "categoria_fiscal": "EX_TARIFARIO_PAO_COMUM",
+            "label": "NCM 1905.90.90 — Confirmar Ex tarifário (só Pão Comum Ex 01 tem alíquota zero)",
+            "base_legal": "Lei 10.925/2004 (Alíquota zero SOMENTE para Pão Comum Ex 01; pão de queijo, bolos e salgados são tributados).",
+            "pis_cofins_cst": "01" if normal else "49",
+            "aliquota_zero_pis_cofins": False,
+            "monofasico": False,
+            "st_recolhida": False,
+            "csosn_cst": "00" if normal else "102",
+            "cfop_padrao": "5102",
+            "aliquota_icms": icms_modal if normal else 0.0,
+            "reducao_base_icms_pct": 0.0,
+            "ibs_cbs_beneficio": "PADRAO",
+            "requer_confirmacao_manual": True,
+            "aviso_ex_tarifario": "Confirme se o produto é Pão Comum (Ex 01 -> CST 06). Pão de queijo, bolos e salgados na 1905.90.90 são tributados.",
+            "grupo_sugerido_chave": "REVENDA_COMUM",
+        }
+
     if clean and clean.startswith(CESTA_BASICA_NCM_PREFIXES):
-        # Redução de base estadual típica para atingir carga efetiva de ~7% na cesta básica
         reducao_icms = round(max(0.0, (1.0 - (7.0 / icms_modal)) * 100.0), 2) if icms_modal > 7.0 else 0.0
         return {
+            "valido": True,
             "categoria_fiscal": "CESTA_BASICA_ALIQUOTA_ZERO",
             "label": "Cesta Básica / Hortifrúti (Alíquota Zero PIS/COFINS)",
-            "base_legal": "Lei 10.925/2004 (PIS/COFINS 0%) · LC 214/2025 (IBS/CBS 0%)",
+            "base_legal": (
+                "Lei 10.925/2004 (PIS/COFINS 0% CST 06) · Redução base ICMS estadual (CST 20) · LC 214/2025 (IBS/CBS 0%)"
+                if normal
+                else "Lei 10.925/2004 (PIS/COFINS 0% CST 06) · Simples Nacional: CSOSN 102 (ICMS apurado no DAS, coerente com PGDAS-D)"
+            ),
             "pis_cofins_cst": "06",
             "aliquota_zero_pis_cofins": True,
             "monofasico": False,
             "st_recolhida": False,
-            "csosn_cst": "20" if normal else "400",
+            "csosn_cst": "20" if normal else "102",
             "cfop_padrao": "5102",
             "aliquota_icms": icms_modal if normal else 0.0,
             "reducao_base_icms_pct": reducao_icms if normal else 0.0,
             "ibs_cbs_beneficio": "ALIQUOTA_ZERO",
+            "requer_confirmacao_manual": False,
             "grupo_sugerido_chave": "CESTA_BASICA",
         }
 
-    # 2. Bebidas Frias Monofásico + ST (Lei 13.097/2015)
     if clean and clean.startswith(MONOFASICO_BEBIDAS_PREFIXES):
         return {
+            "valido": True,
             "categoria_fiscal": "MONOFASICO_BEBIDAS",
             "label": "Bebidas Frias (Monofásico + ICMS-ST)",
-            "base_legal": "Lei 13.097/2015 (PIS/COFINS monofásico CST 04) + ICMS-ST",
+            "base_legal": "Lei 13.097/2015 (PIS/COFINS monofásico CST 04) + ICMS-ST (Convênio ICMS 142/2018 — CEST obrigatório)",
             "pis_cofins_cst": "04",
             "aliquota_zero_pis_cofins": False,
             "monofasico": True,
@@ -118,15 +178,25 @@ def classify_ncm_tax_profile(
             "aliquota_icms": 0.0,
             "reducao_base_icms_pct": 0.0,
             "ibs_cbs_beneficio": "PADRAO",
+            "requer_confirmacao_manual": False,
             "grupo_sugerido_chave": "BEBIDAS",
         }
 
-    # 3. Higiene e Perfumaria Monofásico (Lei 10.147/2000 + Redução 60% LC 214/2025)
     if clean and clean.startswith(MONOFASICO_HIGIENE_PREFIXES):
+        has_anexo_viii = clean in ANEXO_VIII_HIGIENE_EXACT_NCMS
         return {
+            "valido": True,
             "categoria_fiscal": "MONOFASICO_HIGIENE",
-            "label": "Higiene e Perfumaria (Monofásico PIS/COFINS)",
-            "base_legal": "Lei 10.147/2000 (Monofásico CST 04) · LC 214/2025 (Redução 60% higiene)",
+            "label": (
+                "Higiene (Monofásico + Redução 60% IBS/CBS Anexo VIII)"
+                if has_anexo_viii
+                else "Higiene e Perfumaria (Monofásico PIS/COFINS · Regra Geral IBS/CBS)"
+            ),
+            "base_legal": (
+                "Lei 10.147/2000 (Monofásico CST 04) · Anexo VIII LC 214/2025 (Redução 60% IBS/CBS)"
+                if has_anexo_viii
+                else "Lei 10.147/2000 (Monofásico CST 04) · Fora do Anexo VIII LC 214/2025 (IBS/CBS alíquota padrão)"
+            ),
             "pis_cofins_cst": "04",
             "aliquota_zero_pis_cofins": False,
             "monofasico": True,
@@ -135,34 +205,37 @@ def classify_ncm_tax_profile(
             "cfop_padrao": "5405",
             "aliquota_icms": 0.0,
             "reducao_base_icms_pct": 0.0,
-            "ibs_cbs_beneficio": "REDUCAO_60",
+            "ibs_cbs_beneficio": "REDUCAO_60" if has_anexo_viii else "PADRAO",
+            "requer_confirmacao_manual": False,
             "grupo_sugerido_chave": "HIGIENE",
         }
 
-    # 4. Medicamentos Monofásico (Lei 10.147/2000 + Redução 60% LC 214/2025)
     if clean and clean.startswith(MONOFASICO_FARMA_PREFIXES):
         return {
-            "categoria_fiscal": "MONOFASICO_FARMA",
-            "label": "Medicamentos (Monofásico + ST)",
-            "base_legal": "Lei 10.147/2000 (Monofásico CST 04) · LC 214/2025 (Redução 60%)",
-            "pis_cofins_cst": "04",
+            "valido": True,
+            "categoria_fiscal": "FARMA_CONFERIR_LISTA",
+            "label": "Medicamentos — Conferir Lista Positiva/Negativa (CST 04) vs. Lista Neutra (Tributado)",
+            "base_legal": "Lei 10.147/2000 (Monofásico somente Listas Positiva e Negativa CMED/ANVISA; Lista Neutra é tributada).",
+            "pis_cofins_cst": "01" if normal else "49",
             "aliquota_zero_pis_cofins": False,
-            "monofasico": True,
+            "monofasico": False,
             "st_recolhida": True,
             "csosn_cst": "60" if normal else "500",
             "cfop_padrao": "5405",
             "aliquota_icms": 0.0,
             "reducao_base_icms_pct": 0.0,
-            "ibs_cbs_beneficio": "REDUCAO_60",
+            "ibs_cbs_beneficio": "PADRAO",
+            "requer_confirmacao_manual": True,
+            "aviso_lista_farma": "Confirme se o medicamento pertence à Lista Positiva/Negativa (monofásico CST 04) ou Lista Neutra (tributado).",
             "grupo_sugerido_chave": "HIGIENE",
         }
 
-    # 5. Combustíveis / Autopeças Monofásico
-    if clean and clean.startswith(MONOFASICO_AUTO_COMB_PREFIXES):
+    if clean and clean.startswith(MONOFASICO_COMBUSTIVEIS_PREFIXES):
         return {
-            "categoria_fiscal": "MONOFASICO_AUTO_COMB",
-            "label": "Autopeças / Combustíveis (Monofásico)",
-            "base_legal": "Lei 10.485/2002 (PIS/COFINS monofásico CST 04)",
+            "valido": True,
+            "categoria_fiscal": "MONOFASICO_COMBUSTIVEIS",
+            "label": "Combustíveis e Derivados (Monofásico)",
+            "base_legal": "Lei 11.116/2005 e Lei 9.718/1998 (PIS/COFINS monofásico combustíveis CST 04) + ICMS monofásico/ST",
             "pis_cofins_cst": "04",
             "aliquota_zero_pis_cofins": False,
             "monofasico": True,
@@ -172,17 +245,37 @@ def classify_ncm_tax_profile(
             "aliquota_icms": 0.0,
             "reducao_base_icms_pct": 0.0,
             "ibs_cbs_beneficio": "PADRAO",
+            "requer_confirmacao_manual": False,
             "grupo_sugerido_chave": "BEBIDAS",
         }
 
-    # 6. Revenda comum tributada
+    if clean and clean.startswith(MONOFASICO_AUTOPECAS_PREFIXES):
+        return {
+            "valido": True,
+            "categoria_fiscal": "MONOFASICO_AUTOPECAS",
+            "label": "Autopeças e Pneus (Monofásico)",
+            "base_legal": "Lei 10.485/2002 (PIS/COFINS monofásico autopeças/pneus CST 04)",
+            "pis_cofins_cst": "04",
+            "aliquota_zero_pis_cofins": False,
+            "monofasico": True,
+            "st_recolhida": True,
+            "csosn_cst": "60" if normal else "500",
+            "cfop_padrao": "5405",
+            "aliquota_icms": 0.0,
+            "reducao_base_icms_pct": 0.0,
+            "ibs_cbs_beneficio": "PADRAO",
+            "requer_confirmacao_manual": False,
+            "grupo_sugerido_chave": "BEBIDAS",
+        }
+
     return {
+        "valido": True,
         "categoria_fiscal": "REVENDA_COMUM",
         "label": "Revenda comum tributada",
         "base_legal": (
             "Regime Normal: ICMS CST 00 e PIS/COFINS CST 01 (tributado)"
             if normal
-            else "Simples Nacional: CSOSN 102 (tributado no DAS)"
+            else "Simples Nacional: CSOSN 102 e PIS/COFINS CST 49 (tributado no DAS)"
         ),
         "pis_cofins_cst": "01" if normal else "49",
         "aliquota_zero_pis_cofins": False,
@@ -193,6 +286,7 @@ def classify_ncm_tax_profile(
         "aliquota_icms": icms_modal if normal else 0.0,
         "reducao_base_icms_pct": 0.0,
         "ibs_cbs_beneficio": "PADRAO",
+        "requer_confirmacao_manual": False,
         "grupo_sugerido_chave": "REVENDA_COMUM",
     }
 
@@ -350,14 +444,14 @@ def build_regime_fiscal_groups_templates(regime: str, uf: str = "SP") -> list[di
             "aliquota_icms": 0.0,
             "reducao_base_icms_pct": 0.0,
             "regime_alvo": "SIMPLES",
-            "ibs_cbs_beneficio": "REDUCAO_60",
+            "ibs_cbs_beneficio": "PADRAO",
             "padrao": False,
         },
         {
             "nome": "Hortifrúti e cesta básica (Alíquota Zero PIS/COFINS)",
-            "descricao": "Produtos in natura e cesta básica: CSOSN 400, PIS/COFINS alíquota zero CST 06 (Lei 10.925/2004) e IBS/CBS zero.",
+            "descricao": "Produtos in natura e cesta básica: CSOSN 102 (ICMS apurado no DAS, coerente com PGDAS-D), PIS/COFINS alíquota zero CST 06 (Lei 10.925/2004) e IBS/CBS zero.",
             "ramo": "Hortifruti",
-            "csosn_cst": "400",
+            "csosn_cst": "102",
             "cfop_padrao": "5102",
             "pis_cofins_cst": "06",
             "st_recolhida": False,
@@ -411,7 +505,7 @@ def sync_fiscal_groups_to_regime(db: Session, regime: str, uf: str = "SP") -> di
                 g.csosn_cst = "500"
                 g.cfop_padrao = "5405"
             elif g.aliquota_zero_pis_cofins or g.pis_cofins_cst == "06" or "cesta" in g.nome.lower() or "hortifr" in g.nome.lower():
-                g.csosn_cst = "400"
+                g.csosn_cst = "102"
                 g.pis_cofins_cst = "06"
                 g.aliquota_zero_pis_cofins = True
                 g.ibs_cbs_beneficio = "ALIQUOTA_ZERO"
@@ -502,22 +596,29 @@ def simulate_product_tax_100(db: Session, product: Product, st: StoreSettings) -
                 pis_valor = round(base_pis_cofins * 0.0065, 2)
                 cofins_valor = round(base_pis_cofins * 0.03, 2)
     else:
-        # Simples Nacional: segrega ICMS-ST e Monofásico
-        calc = TaxCalculator()
-        rbt12 = max(180_000.0, float(st.faturamento_anterior_12m or 0.0))
-        res_s = calc.calcular_simples(rbt12, st.anexo_padrao, venda)
-        aliq_das = res_s["aliquota"] / 100.0
+        # Simples Nacional: usa EXATAMENTE a mesma função de RBT12 móvel, alíquota efetiva e repartição por faixa da Apuração Mensal!
+        hoje_ref = date.today()
+        simples_ctx = get_simples_effective_context(db, st, ano=hoje_ref.year, mes=hoje_ref.month)
+        aliq_das = simples_ctx["aliquota_efetiva_decimal"]
+        rep = simples_ctx["reparticao"]
         fator_reducao = 1.0
         if st_rec:
-            fator_reducao -= 0.34  # Parcela aproximada ICMS no Anexo I
+            fator_reducao -= rep.get("icms", 0.0)
         if mono or aliq_zero:
-            fator_reducao -= 0.155  # Parcela aproximada PIS+COFINS no Anexo I
-        das_estimado = round(venda * aliq_das * max(0.35, fator_reducao), 2)
+            fator_reducao -= (rep.get("pis", 0.0) + rep.get("cofins", 0.0))
+        das_estimado = round(venda * aliq_das * max(0.0, fator_reducao), 2)
 
-    # Reforma Tributária 2026 (LC 214/2025 — informativo: CBS 0,9% e IBS 0,1%)
-    fator_ibs_cbs = 0.0 if ibs_cbs_ben == "ALIQUOTA_ZERO" else (0.4 if ibs_cbs_ben == "REDUCAO_60" else 1.0)
-    cbs_2026 = round(venda * 0.009 * fator_ibs_cbs, 2)
-    ibs_2026 = round(venda * 0.001 * fator_ibs_cbs, 2)
+    # Reforma Tributária 2026 (LC 214/2025): optantes do Simples e MEI estão dispensados das alíquotas teste (0,9% CBS / 0,1% IBS) em 2026!
+    if normal:
+        # Regra exata: redução 60% somente se NCM estiver no Anexo VIII LC 214/2025 (ou benefício explícito)
+        ibs_cbs_eff = ncm_prof["ibs_cbs_beneficio"] if product.ncm else ibs_cbs_ben
+        fator_ibs_cbs = 0.0 if ibs_cbs_eff == "ALIQUOTA_ZERO" else (0.4 if ibs_cbs_eff == "REDUCAO_60" else 1.0)
+        base_reforma = round(venda * fator_ibs_cbs, 2)
+        cbs_2026 = round(base_reforma * 0.009, 2)
+        ibs_2026 = round(base_reforma * 0.001, 2)
+    else:
+        cbs_2026 = 0.0
+        ibs_2026 = 0.0
 
     total_trib = round(icms_valor + pis_valor + cofins_valor + das_estimado, 2)
     explicacao = (
@@ -569,18 +670,86 @@ def simulate_product_tax_100(db: Session, product: Product, st: StoreSettings) -
     }
 
 
-def get_rbt12_and_regime_alerts(db: Session, st: StoreSettings, referencia: date | None = None) -> dict[str, Any]:
-    """Calcula Receita Bruta dos últimos 12 meses (vendas no sistema + histórico anterior informado) e alertas MEI/Simples."""
-    hoje = referencia or date.today()
-    ini_12m = datetime.combine(hoje - timedelta(days=364), datetime.min.time())
-    vendas_12m = float(
-        db.query(func.coalesce(func.sum(Sale.total), 0.0))
-        .filter(Sale.status == SaleStatus.CONCLUIDA.value, Sale.data >= ini_12m)
-        .scalar()
-        or 0.0
+def _shift_year_month(ano: int, mes: int, delta_months: int) -> tuple[int, int]:
+    total = (ano * 12 + (mes - 1)) + delta_months
+    return total // 12, (total % 12) + 1
+
+
+def get_rbt12_and_regime_alerts(
+    db: Session,
+    st: StoreSettings,
+    referencia: date | None = None,
+    *,
+    ano: int | None = None,
+    mes: int | None = None,
+) -> dict[str, Any]:
+    """Calcula RBT12 em janela móvel EXATA dos 12 meses ANTERIORES ao mês apurado (LC 123, art. 18, §1º).
+
+    - Nunca inclui o mês corrente nem meses posteriores.
+    - Combina vendas do sistema mês a mês com a tabela HistoricalRevenue (sem sobreposição!).
+    - Se HistoricalRevenue estiver vazia e faturamento_anterior_12m > 0, distribui proporcionalmente
+      APENAS nos meses anteriores à primeira venda registrada no sistema.
+    """
+    ref_date = referencia or date.today()
+    ref_ano = ano or ref_date.year
+    ref_mes = mes or ref_date.month
+
+    # 12 meses anteriores à competência (m-12 .. m-1)
+    window_months = [_shift_year_month(ref_ano, ref_mes, -i) for i in range(12, 0, -1)]
+    first_y, first_m = window_months[0]
+    last_y, last_m = window_months[-1]
+    dt_win_ini = datetime(first_y, first_m, 1, 0, 0, 0)
+    dt_win_fim = datetime(last_y, last_m, calendar.monthrange(last_y, last_m)[1], 23, 59, 59, 999999)
+
+    sales_rows = (
+        db.query(Sale.data, Sale.total)
+        .filter(Sale.status == SaleStatus.CONCLUIDA.value, Sale.data >= dt_win_ini, Sale.data <= dt_win_fim)
+        .all()
     )
-    historico_ant = max(0.0, float(st.faturamento_anterior_12m or 0.0))
-    rbt12_total = round(vendas_12m + historico_ant, 2)
+    sales_by_ym: dict[tuple[int, int], float] = {}
+    for s_dt, s_tot in sales_rows:
+        ym = (s_dt.year, s_dt.month)
+        sales_by_ym[ym] = round(sales_by_ym.get(ym, 0.0) + float(s_tot or 0.0), 2)
+
+    hist_rows = db.query(HistoricalRevenue).all()
+    hist_by_ym: dict[tuple[int, int], float] = {(h.ano, h.mes): round(float(h.valor or 0.0), 2) for h in hist_rows}
+
+    # Primeira venda do sistema (para evitar sobreposição caso use fallback de faturamento_anterior_12m legado)
+    first_sale_dt = db.query(func.min(Sale.data)).filter(Sale.status == SaleStatus.CONCLUIDA.value).scalar()
+    first_sale_ym = (first_sale_dt.year, first_sale_dt.month) if first_sale_dt else None
+    fallback_monthly = round(max(0.0, float(st.faturamento_anterior_12m or 0.0)) / 12.0, 2) if (not hist_by_ym and (st.faturamento_anterior_12m or 0.0) > 0) else 0.0
+
+    vendas_sistema_12m = 0.0
+    historico_anterior_12m = 0.0
+    detalhamento_12m: list[dict[str, Any]] = []
+
+    for y, m in window_months:
+        sys_val = sales_by_ym.get((y, m), 0.0)
+        if sys_val > 0:
+            origem = "SISTEMA"
+            val_mes = sys_val
+            vendas_sistema_12m = round(vendas_sistema_12m + val_mes, 2)
+        elif (y, m) in hist_by_ym:
+            origem = "HISTORICO"
+            val_mes = hist_by_ym[(y, m)]
+            historico_anterior_12m = round(historico_anterior_12m + val_mes, 2)
+        elif fallback_monthly > 0 and (first_sale_ym is None or (y, m) < first_sale_ym):
+            origem = "ESTIMADO_LEGADO"
+            val_mes = fallback_monthly
+            historico_anterior_12m = round(historico_anterior_12m + val_mes, 2)
+        else:
+            origem = "SEM_MOVIMENTO"
+            val_mes = 0.0
+
+        detalhamento_12m.append({
+            "competencia": f"{m:02d}/{y}",
+            "ano": y,
+            "mes": m,
+            "valor": val_mes,
+            "origem": origem,
+        })
+
+    rbt12_total = round(vendas_sistema_12m + historico_anterior_12m, 2)
 
     regime = (st.regime_tributario or "SIMPLES").strip().upper()
     alertas: list[dict[str, Any]] = []
@@ -621,17 +790,39 @@ def get_rbt12_and_regime_alerts(db: Session, st: StoreSettings, referencia: date
 
     teto_regime = MEI_LIMITE_ANUAL if regime == "MEI" else (SIMPLES_TETO_ANUAL if regime == "SIMPLES" else 0.0)
     return {
+        "competencia_referencia": f"{ref_mes:02d}/{ref_ano}",
+        "janela_inicio": f"{first_m:02d}/{first_y}",
+        "janela_fim": f"{last_m:02d}/{last_y}",
         "regime": regime,
-        "vendas_sistema_12m": round(vendas_12m, 2),
-        "faturamento_anterior_informado": round(historico_ant, 2),
+        "vendas_sistema_12m": round(vendas_sistema_12m, 2),
+        "faturamento_anterior_informado": round(historico_anterior_12m, 2),
         "rbt12_total": rbt12_total,
         "rbt12": rbt12_total,
+        "detalhamento_12m": detalhamento_12m,
         "teto_regime": teto_regime,
         "mei_limite": MEI_LIMITE_ANUAL,
         "simples_sublimite_icms": SIMPLES_SUBLIMITE_ICMS,
         "simples_teto": SIMPLES_TETO_ANUAL,
         "alertas_limite": alertas,
         "alertas": alertas,
+    }
+
+
+def get_simples_effective_context(db: Session, st: StoreSettings, *, ano: int, mes: int) -> dict[str, Any]:
+    """Função ÚNICA de alíquota efetiva e repartição por faixa do Simples (usada por Apuração, Simulador R$ 100 e DRE)."""
+    rbt12_info = get_rbt12_and_regime_alerts(db, st, ano=ano, mes=mes)
+    rbt12_base = max(1.0, float(rbt12_info["rbt12_total"]))
+    calc = TaxCalculator()
+    res_s = calc.calcular_simples(faturamento_12m=rbt12_base, anexo=st.anexo_padrao, receita_mes=100.0)
+    faixa = int(res_s["detalhamento"]["faixa"])
+    reparticao = TaxCalculator.get_simples_reparticao(st.anexo_padrao, faixa)
+    return {
+        "rbt12_info": rbt12_info,
+        "rbt12_base": rbt12_base,
+        "faixa": faixa,
+        "aliquota_efetiva_pct": res_s["aliquota"],
+        "aliquota_efetiva_decimal": res_s["aliquota"] / 100.0,
+        "reparticao": reparticao,
     }
 
 
@@ -777,9 +968,14 @@ def get_monthly_tax_apuration(db: Session, *, ano: int, mes: int) -> dict[str, A
             else:
                 vendas_tributadas_pis = round(vendas_tributadas_pis + valor_item, 2)
 
-            fator_reforma = 0.0 if ibs_ben == "ALIQUOTA_ZERO" else (0.4 if ibs_ben == "REDUCAO_60" else 1.0)
-            cbs_2026 = round(cbs_2026 + valor_item * 0.009 * fator_reforma, 2)
-            ibs_2026 = round(ibs_2026 + valor_item * 0.001 * fator_reforma, 2)
+            # Reforma Tributária 2026 (LC 214/2025): Simples e MEI dispensados das alíquotas teste em 2026;
+            # nos regimes normais usa a MESMA base para CBS (0,9%) e IBS (0,1%) e Anexo VIII por NCM exato!
+            if normal:
+                ibs_eff = ncm_prof["ibs_cbs_beneficio"] if (prod and prod.ncm) else ibs_ben
+                fator_reforma = 0.0 if ibs_eff == "ALIQUOTA_ZERO" else (0.4 if ibs_eff == "REDUCAO_60" else 1.0)
+                base_item_ref = round(valor_item * fator_reforma, 2)
+                cbs_2026 = round(cbs_2026 + base_item_ref * 0.009, 2)
+                ibs_2026 = round(ibs_2026 + base_item_ref * 0.001, 2)
 
     # Crédito de ICMS real das NF-e de entrada importadas no mês (Erro #8: nunca inventa 12% silencioso)
     nfes_mes = (
@@ -790,18 +986,22 @@ def get_monthly_tax_apuration(db: Session, *, ano: int, mes: int) -> dict[str, A
     compras_com_nfe = round(sum(n.valor_total for n in nfes_mes), 2)
     sem_notas_entrada = len(nfes_mes) == 0
 
-    rbt12_info = get_rbt12_and_regime_alerts(db, st, referencia=date(ano, mes, ultimo_dia))
-    rbt12 = max(rbt12_info["rbt12_total"], receita_bruta)
+    rbt12_info = get_rbt12_and_regime_alerts(db, st, ano=ano, mes=mes)
+    rbt12 = float(rbt12_info["rbt12_total"])
 
     # Próximo mês para vencimento das guias
     next_y = ano + (1 if mes == 12 else 0)
     next_m = 1 if mes == 12 else mes + 1
     guias: list[dict[str, Any]] = []
     trimestre_info: dict[str, Any] | None = None
+    das_parcela_irpj = 0.0
+    simples_faixa = None
+    simples_aliquota_efetiva = None
+    simples_reparticao = None
 
     calc = TaxCalculator()
     if regime == "MEI":
-        mei_res = calc.calcular_mei(receita_mes=receita_bruta, atividade="COMERCIO")
+        mei_res = calc.calcular_mei(receita_mes=receita_bruta, atividade="COMERCIO", ano=ano)
         total_imposto_mes = mei_res["imposto"]
         guias.append({
             "guia": "DAS-MEI",
@@ -810,20 +1010,28 @@ def get_monthly_tax_apuration(db: Session, *, ano: int, mes: int) -> dict[str, A
             "como_calculado": mei_res["memoria"],
         })
     elif regime == "SIMPLES":
-        res_s = calc.calcular_simples(faturamento_12m=max(rbt12, 1.0), anexo=st.anexo_padrao, receita_mes=receita_bruta)
-        # Segrega parcela de ICMS-ST e PIS/COFINS Monofásico/Alíquota Zero sobre a alíquota efetiva do Anexo I
-        aliq_ef = res_s["aliquota"] / 100.0
-        reducao_st = round(vendas_icms_st * aliq_ef * 0.34, 2)
-        reducao_mono_zero = round((vendas_monofasicas + vendas_aliquota_zero) * aliq_ef * 0.155, 2)
-        das_segregado = round(max(0.0, res_s["imposto"] - reducao_st - reducao_mono_zero), 2)
+        simples_ctx = get_simples_effective_context(db, st, ano=ano, mes=mes)
+        simples_faixa = simples_ctx["faixa"]
+        simples_aliquota_efetiva = simples_ctx["aliquota_efetiva_pct"]
+        simples_reparticao = simples_ctx["reparticao"]
+        aliq_ef = simples_ctx["aliquota_efetiva_decimal"]
+
+        das_bruto = round(receita_bruta * aliq_ef, 2)
+        pct_icms_faixa = simples_reparticao.get("icms", 0.0)
+        pct_pis_cofins_faixa = simples_reparticao.get("pis", 0.0) + simples_reparticao.get("cofins", 0.0)
+        reducao_st = round(vendas_icms_st * aliq_ef * pct_icms_faixa, 2)
+        reducao_mono_zero = round((vendas_monofasicas + vendas_aliquota_zero) * aliq_ef * pct_pis_cofins_faixa, 2)
+        das_segregado = round(max(0.0, das_bruto - reducao_st - reducao_mono_zero), 2)
+        das_parcela_irpj = round(receita_bruta * aliq_ef * simples_reparticao.get("irpj", 0.055), 2)
         total_imposto_mes = das_segregado
         guias.append({
-            "guia": f"DAS Simples Nacional (Anexo {st.anexo_padrao})",
+            "guia": f"DAS Simples Nacional (Anexo {st.anexo_padrao} · Faixa {simples_faixa})",
             "valor": das_segregado,
             "vencimento": _adjust_business_day(date(next_y, next_m, 20)).isoformat(),
             "como_calculado": (
-                f"Bruto R$ {res_s['imposto']:.2f} ({res_s['aliquota']:.2f}%) − segregação ICMS-ST (R$ {reducao_st:.2f}) "
-                f"− segregação Monofásico/Zero (R$ {reducao_mono_zero:.2f}) = R$ {das_segregado:.2f}."
+                f"RBT12 móvel R$ {rbt12:,.2f} (Faixa {simples_faixa}, alíq. efetiva {simples_aliquota_efetiva:.2f}%) · "
+                f"DAS Bruto R$ {das_bruto:.2f} − ICMS-ST ({pct_icms_faixa*100:.1f}% = R$ {reducao_st:.2f}) "
+                f"− Monofásico/Alíq. Zero ({pct_pis_cofins_faixa*100:.2f}% = R$ {reducao_mono_zero:.2f}) = R$ {das_segregado:.2f}."
             ),
         })
     else:
@@ -943,10 +1151,20 @@ def get_monthly_tax_apuration(db: Session, *, ano: int, mes: int) -> dict[str, A
         "compras_nfe_mes": compras_com_nfe,
         "sem_notas_entrada": sem_notas_entrada,
         "total_imposto_mes_estimado": round(total_imposto_mes, 2),
+        "das_parcela_irpj": das_parcela_irpj,
+        "simples_faixa": simples_faixa,
+        "simples_aliquota_efetiva_pct": simples_aliquota_efetiva,
+        "simples_reparticao": simples_reparticao,
         "reforma_tributaria_2026": {
-            "cbs_0_9_pct_informativo": cbs_2026,
-            "ibs_0_1_pct_informativo": ibs_2026,
-            "observacao": "Informativo em 2026 conforme LC 214/2025 (alíquota zero para cesta básica e redução 60% para higiene/saúde).",
+            "cbs_0_9_pct_informativo": round(cbs_2026, 2),
+            "ibs_0_1_pct_informativo": round(ibs_2026, 2),
+            "dispensado_simples_mei": not normal,
+            "opcao_ibs_cbs_2027": getattr(st, "opcao_ibs_cbs_2027", "NAO_OPTANTE"),
+            "observacao": (
+                "Optantes do Simples Nacional e MEI estão dispensados das alíquotas teste (0,9% CBS / 0,1% IBS) em 2026. Avalie com seu contador a opção para 2027."
+                if not normal
+                else "Informativo em 2026 (LC 214/2025): CBS 0,9% e IBS 0,1% sobre a mesma base (alíquota zero para cesta básica e redução 60% somente nos NCMs exatos do Anexo VIII)."
+            ),
         },
         "trimestre_irpj_csll": trimestre_info,
         "rbt12": rbt12_info,

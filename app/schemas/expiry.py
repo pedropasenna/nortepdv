@@ -37,3 +37,4 @@ class CheckExpiryResponse(BaseModel):
 
 class DiscardBatchRequest(ManagerAuthFields):
     motivo: str = Field(default="Descarte por proximidade/vencimento de validade", min_length=3, max_length=255)
+    quantidade: float | None = Field(default=None, gt=0)

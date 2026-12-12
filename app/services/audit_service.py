@@ -17,6 +17,7 @@ from app.models.user import User
 
 ACTION_LABELS: dict[str, str] = {
     "LOGIN": "Login",
+    "LOGIN_FALHO": "Falha de login",
     "CRIAR_USUARIO": "Novo usuário",
     "ATUALIZAR_USUARIO": "Usuário atualizado",
     "ATUALIZAR_CARTAO_GERENTE": "Cartão de gerente",
@@ -471,14 +472,23 @@ def format_audit_details(
         qtd = data.get("produtos_atualizados", 0)
         return f"Aplicou o grupo fiscal \"{nome}\" em {qtd} produto(s)."
 
-    if code in ("FECHAR_MES_CONTABIL", "REABRIR_MES_CONTABIL"):
+    if code == "LOGIN_FALHO":
+        u_alvo = data.get("username") or "desconhecido"
+        mot = data.get("motivo") or "Credenciais inválidas"
+        tent = data.get("tentativas")
+        bloq = " · conta bloqueada temporariamente" if data.get("bloqueado_ate") else ""
+        return f"Tentativa de login negada para @{u_alvo} ({mot}" + (f", tentativa #{tent}" if tent else "") + f"){bloq}."
+
+    if code in ("FECHAR_MES_CONTABIL", "REABRIR_MES_CONTABIL", "FECHAMENTO_CONTABIL_MES", "REABERTURA_CONTABIL_MES"):
         mes = int(data.get("mes", 0) or 0)
         ano = data.get("ano", "")
         comp = f"{mes:02d}/{ano}" if mes else str(ano)
         acao_txt = "fechada e travada" if data.get("fechado") else "reaberta"
         ajuste = data.get("ajuste_dre_valor")
         ajuste_txt = f" · ajuste DRE de {_fmt_brl(ajuste)}" if ajuste else ""
-        return f"Competência {comp} {acao_txt}{ajuste_txt}."
+        com = data.get("comentario_contador")
+        com_txt = f" — Motivo/obs.: {com}" if com else ""
+        return f"Competência {comp} {acao_txt}{ajuste_txt}{com_txt}."
 
     if code == "BACKUP_SQLITE":
         arq = data.get("arquivo") or "backup.db"

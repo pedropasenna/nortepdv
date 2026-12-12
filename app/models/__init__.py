@@ -24,8 +24,8 @@ from app.models.product import (
     StockMovement,
     StockMovementType,
 )
-from app.models.payroll import AccountingPeriodClose, Employee, EmployeeType
-from app.models.settings import FiscalGroup, StoreSettings
+from app.models.payroll import AccountingPeriodClose, AccountingPeriodHistory, Employee, EmployeeType
+from app.models.settings import FiscalGroup, HistoricalRevenue, StoreSettings
 from app.models.user import ManagerAuthGrant, User, UserRole
 
 __all__ = [
@@ -58,6 +58,7 @@ __all__ = [
     "FiscalDocStatus",
     "StoreSettings",
     "FiscalGroup",
+    "HistoricalRevenue",
     "Customer",
     "CreditReceivable",
     "CreditPayment",
@@ -65,4 +66,5 @@ __all__ = [
     "Employee",
     "EmployeeType",
     "AccountingPeriodClose",
+    "AccountingPeriodHistory",
 ]

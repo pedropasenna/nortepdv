@@ -11,7 +11,7 @@ from typing import Any
 from fastapi import HTTPException, status
 from sqlalchemy.orm import Session
 
-from app.models.payroll import AccountingPeriodClose, Employee, EmployeeType
+from app.models.payroll import AccountingPeriodClose, AccountingPeriodHistory, Employee, EmployeeType
 from app.models.user import User
 from app.services.audit_service import log_audit
 from app.services.settings_service import get_or_create_store_settings
@@ -238,14 +238,27 @@ def close_or_update_accounting_period(
         db.add(rec)
     else:
         rec.fechado = fechado
-        rec.fechado_por = user.username
-        rec.fechado_em = datetime.now()
+        if fechado:
+            rec.fechado_por = user.username
+            rec.fechado_em = datetime.now()
         if comentario_contador is not None:
             rec.comentario_contador = comentario_contador.strip() or None
         if ajuste_dre_valor is not None:
             rec.ajuste_dre_valor = round(float(ajuste_dre_valor), 2)
         if ajuste_dre_descricao is not None:
             rec.ajuste_dre_descricao = ajuste_dre_descricao.strip() or None
+
+    db.add(
+        AccountingPeriodHistory(
+            ano=ano,
+            mes=mes,
+            acao="FECHAR" if fechado else "REABRIR",
+            usuario=user.username,
+            motivo=(comentario_contador or ajuste_dre_descricao or ("Fechamento mensal contábil" if fechado else "Reabertura de competência")).strip(),
+            ajuste_dre_valor=rec.ajuste_dre_valor,
+            data=datetime.now(),
+        )
+    )
 
     log_audit(
         db,
@@ -263,10 +276,36 @@ def close_or_update_accounting_period(
     )
     db.commit()
     db.refresh(rec)
-    return serialize_period_close(rec)
+    return serialize_period_close(rec, ano=ano, mes=mes, db=db)
 
 
-def serialize_period_close(rec: AccountingPeriodClose | None, ano: int | None = None, mes: int | None = None) -> dict[str, Any]:
+def serialize_period_close(
+    rec: AccountingPeriodClose | None,
+    ano: int | None = None,
+    mes: int | None = None,
+    db: Session | None = None,
+) -> dict[str, Any]:
+    hist_list: list[dict[str, Any]] = []
+    target_ano = rec.ano if rec else ano
+    target_mes = rec.mes if rec else mes
+    if db is not None and target_ano is not None and target_mes is not None:
+        h_rows = (
+            db.query(AccountingPeriodHistory)
+            .filter(AccountingPeriodHistory.ano == target_ano, AccountingPeriodHistory.mes == target_mes)
+            .order_by(AccountingPeriodHistory.data.desc(), AccountingPeriodHistory.id.desc())
+            .all()
+        )
+        hist_list = [
+            {
+                "id": h.id,
+                "acao": h.acao,
+                "usuario": h.usuario,
+                "motivo": h.motivo,
+                "ajuste_dre_valor": h.ajuste_dre_valor,
+                "data": h.data.isoformat(),
+            }
+            for h in h_rows
+        ]
     if rec is None:
         return {
             "ano": ano,
@@ -274,6 +313,8 @@ def serialize_period_close(rec: AccountingPeriodClose | None, ano: int | None = 
             "fechado": False,
             "fechado_por": None,
             "fechado_em": None,
+            "ultimo_evento": hist_list[0] if hist_list else None,
+            "historico": hist_list,
             "comentario_contador": None,
             "ajuste_dre_valor": 0.0,
             "ajuste_dre_descricao": None,
@@ -283,8 +324,10 @@ def serialize_period_close(rec: AccountingPeriodClose | None, ano: int | None = 
         "ano": rec.ano,
         "mes": rec.mes,
         "fechado": rec.fechado,
-        "fechado_por": rec.fechado_por,
-        "fechado_em": rec.fechado_em.isoformat() if rec.fechado_em else None,
+        "fechado_por": rec.fechado_por if rec.fechado else None,
+        "fechado_em": rec.fechado_em.isoformat() if (rec.fechado and rec.fechado_em) else None,
+        "ultimo_evento": hist_list[0] if hist_list else None,
+        "historico": hist_list,
         "comentario_contador": rec.comentario_contador,
         "ajuste_dre_valor": round(rec.ajuste_dre_valor, 2),
         "ajuste_dre_descricao": rec.ajuste_dre_descricao,

@@ -47,3 +47,18 @@ class AccountingPeriodClose(Base):
     comentario_contador: Mapped[str | None] = mapped_column(String(1000), nullable=True)
     ajuste_dre_valor: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     ajuste_dre_descricao: Mapped[str | None] = mapped_column(String(300), nullable=True)
+
+
+class AccountingPeriodHistory(Base):
+    """Histórico imutável de fechamentos e reaberturas mensais contábeis."""
+
+    __tablename__ = "accounting_period_history"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    ano: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    mes: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    acao: Mapped[str] = mapped_column(String(20), nullable=False)  # FECHAR | REABRIR
+    usuario: Mapped[str] = mapped_column(String(80), nullable=False)
+    motivo: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    ajuste_dre_valor: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    data: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=datetime.now, index=True)

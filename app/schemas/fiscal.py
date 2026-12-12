@@ -11,12 +11,14 @@ class FiscalEmitRequest(BaseModel):
     sale_id: int
     cpf_cnpj: str | None = Field(default=None, max_length=20)
     modelo: str = Field(default="65", description="'65'/nfce ou '55'/nfe")
+    contingencia_offline: bool = False
 
 
 class FiscalCancelRequest(BaseModel):
     fiscal_id: int | None = None
     ref: str | None = None
     justificativa: str = Field(..., min_length=15, max_length=255)
+    cancelar_venda: bool = False
 
 
 class FiscalInutilizarRequest(BaseModel):
@@ -44,4 +46,8 @@ class FiscalDocumentOut(BaseModel):
     xml_path: str | None
     danfe_path: str | None
     justificativa_cancelamento: str | None
+    motivo_recusa: str | None = None
+    tp_emis: str = "1"
+    prazo_contingencia: datetime | None = None
+    cfop_operacao: str | None = None
     criado_em: datetime

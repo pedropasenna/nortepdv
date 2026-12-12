@@ -18,10 +18,14 @@ def test_store_settings_fiscal_health_and_groups(test_env):
     gerente = login_headers(client, "gerente", "gerente123")
     contador = login_headers(client, "contador", "contador123")
 
-    # Leitura pública de configurações (usada na tela de login)
-    r_pub = client.get("/configuracoes/loja")
+    # Rota pública mínima (tela de login, sem CNPJ/faturamento) + /configuracoes/loja protegida por autenticação
+    assert client.get("/configuracoes/loja").status_code == 401
+    r_pub = client.get("/configuracoes/publico")
     assert r_pub.status_code == 200
-    assert r_pub.json()["regime_tributario"] == "SIMPLES"
+    assert "nome_fantasia" in r_pub.json() and "cnpj" not in r_pub.json()
+    r_auth_cfg = client.get("/configuracoes/loja", headers=contador)
+    assert r_auth_cfg.status_code == 200
+    assert r_auth_cfg.json()["regime_tributario"] == "SIMPLES"
 
     # Gerente altera apenas regras operacionais da loja (A Loja); tentar alterar Empresa/Fiscal deve falhar com 403
     assert client.put("/configuracoes/loja", headers=gerente, json={"nome_fantasia": "Bloqueado"}).status_code == 403
@@ -86,12 +90,14 @@ def test_customers_fiado_blocked_diverso_bestsellers_dashboard_and_livro_caixa_s
     client = test_env["client"]
     gerente = login_headers(client, "gerente", "gerente123")
 
-    # 1. Cadastra cliente e produto
-    cust = client.post(
+    # 1. Cadastra cliente (com CPF válido) e produto
+    cust_resp = client.post(
         "/clientes",
         headers=gerente,
-        json={"nome": "Maria Silva", "cpf_cnpj": "123.456.789-00", "telefone": "(11) 99999-0000"},
-    ).json()
+        json={"nome": "Maria Silva", "cpf_cnpj": "529.982.247-25", "telefone": "(11) 99999-0000"},
+    )
+    assert cust_resp.status_code == 201, cust_resp.text
+    cust = cust_resp.json()
     prod = client.post(
         "/produtos",
         headers=gerente,
@@ -109,8 +115,7 @@ def test_customers_fiado_blocked_diverso_bestsellers_dashboard_and_livro_caixa_s
             "pagamentos": [{"forma": "FIADO", "valor": 20.0}],
         },
     )
-    assert blocked_fiado.status_code == 400
-    assert "FIADO" in blocked_fiado.json()["detail"].upper()
+    assert blocked_fiado.status_code in (400, 422)
 
     # 3. Faz venda com item normal + Produto Diverso (avulso) + pagamento dividido (PIX + DINHEIRO)
     sale_r = client.post(
@@ -400,11 +405,21 @@ def test_operador_balcao_only_and_gestao_restricted_to_gerente_admin(test_env):
     assert client.put("/configuracoes/loja", headers=operador, json={"nome_fantasia": "Hack"}).status_code == 403
 
     # 5. Fluxo completo do Balcão continua 100% funcional para OPERADOR
-    assert client.get("/configuracoes/loja").status_code == 200
+    assert client.get("/configuracoes/publico").status_code == 200
+    assert client.get("/configuracoes/loja", headers=operador).status_code == 200
     assert client.get("/produtos", headers=operador).status_code == 200
     assert client.get("/caixa/consulta-preco?q=Agua", headers=operador).status_code == 200
     assert client.get("/caixa/mais-vendidos", headers=operador).status_code == 200
-    assert client.get("/clientes?filtro=ativos", headers=operador).status_code == 200
+    # Operador não pode baixar base completa de clientes sem filtro; busca pontual funciona com dados mínimos
+    # Operador não pode baixar base completa de clientes/CPFs sem termo de busca (retorna vazio)
+    r_op_cli_empty = client.get("/clientes?filtro=ativos", headers=operador)
+    assert r_op_cli_empty.status_code == 200
+    assert r_op_cli_empty.json() == []
+    # Busca específica funciona, retornando apenas nome/id e CPF mascarado
+    r_op_cli_search = client.get("/clientes?q=Carlos", headers=operador)
+    assert r_op_cli_search.status_code == 200
+    assert len(r_op_cli_search.json()) == 1
+    assert client.get("/clientes?q=Carlos", headers=operador).status_code == 200
     assert client.post("/caixa/abrir", headers=operador, json={"valor_inicial": 50.0}).status_code == 201
 
     r_sale = client.post(

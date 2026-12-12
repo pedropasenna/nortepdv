@@ -27,13 +27,13 @@ def test_tax_calculator_all_regimes_and_comparison(test_env):
             == 403
         )
 
-    # 1. MEI
+    # 1. MEI 2026 (SM R$ 1.621,00 -> 5% = R$ 81,05 + R$ 1,00 ICMS = R$ 82,05)
     mei = client.post(
         "/impostos/calcular",
         headers=contador,
         json={"regime": "MEI", "receita_mes": 5000.0, "atividade": "COMERCIO"},
     ).json()
-    assert mei["imposto"] == 76.90  # 75.90 INSS + 1.00 ICMS
+    assert mei["imposto"] == 82.05  # 81.05 INSS (5% de 1.621) + 1.00 ICMS
     assert "contador" in mei["aviso_contador"].lower()
 
     # 2. Simples Nacional Anexo I - Faixa 2 (RBT12 = 300.000 -> 7.3%, PD = 5.940 -> aliq efetiva = 5.32%)

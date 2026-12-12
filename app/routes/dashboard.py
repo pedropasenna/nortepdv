@@ -22,6 +22,9 @@ def get_painel(
 ):
     data = get_dashboard_data(db, periodo=periodo)
     if not user_has_permission(current_user, "FINANCEIRO"):
+        if isinstance(data.get("kpis"), dict):
+            data["kpis"]["lucro_liquido_dre_mes"] = None
+            data["kpis"]["receita_dre_mes"] = None
         if isinstance(data.get("projecao_mes"), dict):
             data["projecao_mes"]["lucro_liquido_dre_atual"] = None
         if isinstance(data.get("alertas_rapidos"), dict):

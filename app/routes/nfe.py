@@ -46,7 +46,7 @@ async def _extract_upload_bytes(request: Request) -> bytes:
 
 
 @router.post("/preview")
-@require_permission("IMPORTAR_NFE")
+@require_permission("CONSULTAR_NFE")
 async def post_preview_nfe(
     request: Request,
     db: Session = Depends(get_db),
@@ -137,7 +137,7 @@ async def post_importar_nfe(
 
 
 @router.get("/importadas")
-@require_permission("IMPORTAR_NFE")
+@require_permission("CONSULTAR_NFE")
 def list_imported_nfes(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -161,7 +161,7 @@ def list_imported_nfes(
 
 
 @router.get("/mapeamentos")
-@require_permission("IMPORTAR_NFE")
+@require_permission("CONSULTAR_NFE")
 def list_mappings(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),

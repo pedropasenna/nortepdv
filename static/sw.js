@@ -1,5 +1,5 @@
-/* Service Worker do NortePDV para instalação PWA, cache de shell e operação offline no Caixa */
-const CACHE_NAME = "nortepdv-shell-v18";
+/* Service Worker do NortePDV (escopo raiz / para controle total e operação offline no Caixa) */
+const CACHE_NAME = "nortepdv-shell-v19";
 const SHELL_ASSETS = [
   "/",
   "/static/styles.css",

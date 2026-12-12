@@ -137,15 +137,22 @@ def test_cash_flow_split_payment_fefo_and_blind_close(test_env):
     assert rel["total_suprimentos"] == 50.0
     assert rel["total_sangrias"] == 20.0
 
-    # 7. Fechamento cego: esperado = 100 (inicial) + 10 (dinheiro líquido) + 50 (suprimento) - 20 (sangria) = 140.0
-    # Operador conta R$ 138.50 -> diferença = -1.50
+    # 7. Fechamento cego REAL: operador não recebe valor_esperado nem diferenca na resposta;
+    # gerente/admin consultam o valor esperado (140.0) e a diferença (-1.50) no painel de caixas
     close_r = client.post("/caixa/fechar", headers=operador, json={"valor_contado": 138.50})
     assert close_r.status_code == 200, close_r.text
     closed = close_r.json()
     assert closed["status"] == "FECHADO"
-    assert closed["valor_esperado"] == 140.0
+    assert closed["fechamento_cego"] is True
+    assert closed["valor_esperado"] is None
     assert closed["valor_contado"] == 138.5
-    assert closed["diferenca"] == -1.5
+    assert closed["diferenca"] is None
+
+    # Gerente visualiza a conferência real no painel de caixas
+    painel = client.get("/caixa/painel-caixas", headers=gerente).json()
+    sess_closed = next(s for s in painel["caixas"] if s["sessao_id"] == closed["id"])
+    assert sess_closed["valor_esperado"] == 140.0
+    assert sess_closed["quebra_caixa"] == -1.5
 
 
 def test_cancel_item_and_cancel_sale_restores_stock(test_env):

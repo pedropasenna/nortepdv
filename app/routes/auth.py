@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import secrets
 import unicodedata
+from datetime import datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 from fpdf import FPDF
@@ -20,7 +21,9 @@ from app.auth import (
     hash_password,
     mask_card_hint,
     require_permission,
+    verify_password,
 )
+from app.config import LOGIN_LOCKOUT_MINUTES, LOGIN_MAX_ATTEMPTS
 from app.database import get_db
 from app.models.settings import StoreSettings
 from app.models.user import User, UserRole
@@ -42,16 +45,71 @@ router = APIRouter(prefix="/auth", tags=["Segurança & Autenticação"])
 
 @router.post("/login", response_model=LoginResponse)
 def login(payload: LoginRequest, db: Session = Depends(get_db)):
-    user = authenticate_user(db, payload.username, payload.password)
-    if user is None:
+    now = datetime.now()
+    clean_user = payload.username.strip()
+    candidate = db.query(User).filter(User.username == clean_user).first()
+
+    if candidate is not None and candidate.locked_until and candidate.locked_until > now:
+        remaining = max(1, int((candidate.locked_until - now).total_seconds() // 60) + 1)
+        log_audit(
+            db,
+            acao="LOGIN_FALHO",
+            detalhes={"username": clean_user, "motivo": "Conta temporariamente bloqueada por excesso de tentativas"},
+            user_id=candidate.id,
+            username=candidate.username,
+        )
+        db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=f"Muitas tentativas inválidas. Aguarde {remaining} minuto(s) ou peça ao administrador para desbloquear.",
+        )
+
+    if candidate is None or not candidate.ativo or not verify_password(payload.password, candidate.password_hash):
+        motivo = "Usuário inexistente" if candidate is None else ("Conta inativa" if not candidate.ativo else "Senha incorreta")
+        tentativas = 0
+        bloqueado_ate = None
+        if candidate is not None and candidate.ativo:
+            candidate.failed_login_attempts = int(candidate.failed_login_attempts or 0) + 1
+            tentativas = candidate.failed_login_attempts
+            if candidate.failed_login_attempts >= LOGIN_MAX_ATTEMPTS:
+                candidate.locked_until = now + timedelta(minutes=LOGIN_LOCKOUT_MINUTES)
+                bloqueado_ate = candidate.locked_until.isoformat()
+        log_audit(
+            db,
+            acao="LOGIN_FALHO",
+            detalhes={
+                "username": clean_user,
+                "motivo": motivo,
+                "tentativas": tentativas,
+                "bloqueado_ate": bloqueado_ate,
+            },
+            user_id=candidate.id if candidate else None,
+            username=clean_user,
+        )
+        db.commit()
+        if bloqueado_ate:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=f"Conta bloqueada por {LOGIN_LOCKOUT_MINUTES} minutos após {LOGIN_MAX_ATTEMPTS} tentativas inválidas.",
+            )
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Usuário ou senha inválidos.")
-    token = create_access_token(user)
-    log_audit(db, acao="LOGIN", detalhes={"username": user.username, "role": user.role}, user_id=user.id, username=user.username)
+
+    # Login bem-sucedido: zera contador de falhas e desbloqueio
+    candidate.failed_login_attempts = 0
+    candidate.locked_until = None
+    token = create_access_token(candidate)
+    log_audit(
+        db,
+        acao="LOGIN",
+        detalhes={"username": candidate.username, "role": candidate.role},
+        user_id=candidate.id,
+        username=candidate.username,
+    )
     db.commit()
     return LoginResponse(
         access_token=token,
-        user=UserOut.model_validate(user),
-        permissoes=sorted(ROLE_PERMISSIONS.get(user.role, set())),
+        user=UserOut.model_validate(candidate),
+        permissoes=sorted(ROLE_PERMISSIONS.get(candidate.role, set())),
     )
 
 
@@ -240,14 +298,23 @@ def update_user(
         campos_alterados.append("ativo")
 
     if payload.password is not None and payload.password != "":
-        if len(payload.password) < 4:
+        if len(payload.password) < 8:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="A nova senha deve ter ao menos 4 caracteres.",
+                detail="A nova senha deve ter ao menos 8 caracteres.",
             )
         user.password_hash = hash_password(payload.password)
+        user.token_version = int(getattr(user, "token_version", 1) or 1) + 1
+        user.failed_login_attempts = 0
+        user.locked_until = None
         senha_alterada = True
         campos_alterados.append("senha")
+
+    if "role" in campos_alterados or ("ativo" in campos_alterados and not user.ativo):
+        user.token_version = int(getattr(user, "token_version", 1) or 1) + 1
+    if "ativo" in campos_alterados and user.ativo:
+        user.failed_login_attempts = 0
+        user.locked_until = None
 
     if campos_alterados:
         log_audit(

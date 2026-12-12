@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app.auth import get_current_user, require_permission, user_has_permission
+from app.config import DATA_DIR, ensure_directories
 from app.database import get_db
 from app.models.product import Product
-from app.models.settings import FiscalGroup
+from app.models.settings import FiscalGroup, HistoricalRevenue
 from app.models.user import User
 from app.services.audit_service import log_audit
 from app.services.settings_service import (
@@ -46,12 +48,20 @@ class StoreSettingsOut(BaseModel):
     faturamento_anterior_12m: float
     certificado_tipo: str
     certificado_validade: str | None
+    certificado_arquivo: str | None = None
+    certificado_senha_definida: bool = False
+    csc_id: str | None = None
+    csc_token: str | None = None
+    opcao_ibs_cbs_2027: str = "NAO_OPTANTE"
     margem_padrao_pct: float
     dias_aviso_validade: int
-    juros_fiado_mensal_pct: float
-    prazo_fiado_padrao_dias: int
     emitir_nfce_ao_cobrar: bool
     imprimir_automatico: bool
+
+
+class StorePublicOut(BaseModel):
+    nome_fantasia: str
+    razao_social: str
 
 
 class StoreSettingsUpdate(BaseModel):
@@ -71,12 +81,24 @@ class StoreSettingsUpdate(BaseModel):
     faturamento_anterior_12m: float | None = Field(default=None, ge=0)
     certificado_tipo: Literal["SIMULADOR", "A1", "A3"] | None = None
     certificado_validade: str | None = Field(default=None, max_length=30)
+    csc_id: str | None = Field(default=None, max_length=20)
+    csc_token: str | None = Field(default=None, max_length=120)
+    opcao_ibs_cbs_2027: Literal["NAO_OPTANTE", "REGIME_REGULAR_2027", "EM_ANALISE"] | None = None
     margem_padrao_pct: float | None = Field(default=None, ge=0, le=500)
     dias_aviso_validade: int | None = Field(default=None, ge=1, le=180)
-    juros_fiado_mensal_pct: float | None = Field(default=None, ge=0, le=50)
-    prazo_fiado_padrao_dias: int | None = Field(default=None, ge=1, le=365)
     emitir_nfce_ao_cobrar: bool | None = None
     imprimir_automatico: bool | None = None
+
+
+class HistoricalRevenueItemIn(BaseModel):
+    ano: int = Field(..., ge=2020, le=2035)
+    mes: int = Field(..., ge=1, le=12)
+    valor: float = Field(..., ge=0)
+    observacao: str | None = Field(default=None, max_length=200)
+
+
+class HistoricalRevenueBatchRequest(BaseModel):
+    meses: list[HistoricalRevenueItemIn] = Field(..., min_length=1, max_length=24)
 
 
 class FiscalGroupCreate(BaseModel):
@@ -124,12 +146,27 @@ class RamoPresetRequest(BaseModel):
     ramo: Literal["MERCADO", "PADARIA", "CONVENIENCIA", "FARMACIA"] = "MERCADO"
 
 
+@router.get("/configuracoes/publico", response_model=StorePublicOut)
+def get_loja_publico(db: Session = Depends(get_db)):
+    """Rota pública mínima (apenas razão social e nome fantasia para tela de login — sem CNPJ ou faturamento)."""
+    st = get_or_create_store_settings(db)
+    return StorePublicOut(nome_fantasia=st.nome_fantasia, razao_social=st.razao_social)
+
+
 @router.get("/configuracoes/loja", response_model=StoreSettingsOut)
 def get_loja_settings(
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
-    """Público para leitura básica (nome/CNPJ na tela de login e regras no balcão)."""
-    return get_or_create_store_settings(db)
+    """Retorna configurações da loja (exige autenticação; oculta dados fiscais sensíveis para Operador)."""
+    st = get_or_create_store_settings(db)
+    out = StoreSettingsOut.model_validate(st)
+    if not user_has_permission(current_user, "EMPRESA_FISCAL"):
+        out.faturamento_anterior_12m = 0.0
+        out.csc_token = None
+    elif out.csc_token:
+        out.csc_token = f"••••{out.csc_token[-4:]}" if len(out.csc_token) > 4 else "••••"
+    return out
 
 
 _EMPRESA_FISCAL_FIELDS = {
@@ -149,15 +186,107 @@ _EMPRESA_FISCAL_FIELDS = {
     "faturamento_anterior_12m",
     "certificado_tipo",
     "certificado_validade",
+    "csc_id",
+    "csc_token",
+    "opcao_ibs_cbs_2027",
 }
 _CONFIG_LOJA_FIELDS = {
     "margem_padrao_pct",
     "dias_aviso_validade",
-    "juros_fiado_mensal_pct",
-    "prazo_fiado_padrao_dias",
     "emitir_nfce_ao_cobrar",
     "imprimir_automatico",
 }
+
+
+@router.post("/configuracoes/certificado")
+@require_permission("EMPRESA_FISCAL")
+async def upload_certificado_a1(
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Recebe arquivo do certificado digital A1 (.pfx/.p12) e senha pela tela, salvando fora do diretório público."""
+    ensure_directories()
+    cert_dir = DATA_DIR / "certs"
+    cert_dir.mkdir(parents=True, exist_ok=True)
+    form = await request.form()
+    upload = form.get("file")
+    senha = str(form.get("senha") or "").strip()
+    validade = str(form.get("validade") or "").strip() or None
+    if upload is None or not hasattr(upload, "read"):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Selecione um arquivo .pfx ou .p12.")
+    filename = Path(getattr(upload, "filename", "certificado.pfx") or "certificado.pfx").name
+    if not filename.lower().endswith((".pfx", ".p12")):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="O certificado A1 deve ser um arquivo .pfx ou .p12.")
+    raw = await upload.read()
+    if len(raw) < 32:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Arquivo de certificado inválido ou vazio.")
+    dest = cert_dir / "certificado_a1.pfx"
+    dest.write_bytes(raw)
+
+    st = get_or_create_store_settings(db)
+    st.certificado_tipo = "A1"
+    st.certificado_arquivo = filename
+    st.certificado_senha_definida = bool(senha)
+    if validade:
+        st.certificado_validade = validade
+    log_audit(
+        db,
+        acao="ATUALIZAR_CONFIG_LOJA",
+        detalhes={"certificado_tipo": "A1", "certificado_arquivo": filename, "senha_definida": bool(senha)},
+        user_id=current_user.id,
+        username=current_user.username,
+    )
+    db.commit()
+    return {"ok": True, "certificado_arquivo": filename, "certificado_tipo": "A1", "certificado_senha_definida": bool(senha)}
+
+
+@router.get("/configuracoes/receita-historica")
+@require_permission("TRIBUTACAO")
+def get_receita_historica(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    rows = (
+        db.query(HistoricalRevenue)
+        .order_by(HistoricalRevenue.ano.desc(), HistoricalRevenue.mes.desc())
+        .all()
+    )
+    return [
+        {
+            "id": r.id,
+            "ano": r.ano,
+            "mes": r.mes,
+            "competencia": f"{r.mes:02d}/{r.ano}",
+            "valor": r.valor,
+            "observacao": r.observacao,
+        }
+        for r in rows
+    ]
+
+
+@router.put("/configuracoes/receita-historica")
+@require_permission("TRIBUTACAO")
+def upsert_receita_historica(
+    payload: HistoricalRevenueBatchRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    saved = 0
+    for item in payload.meses:
+        existing = (
+            db.query(HistoricalRevenue)
+            .filter(HistoricalRevenue.ano == item.ano, HistoricalRevenue.mes == item.mes)
+            .first()
+        )
+        if existing is None:
+            db.add(HistoricalRevenue(ano=item.ano, mes=item.mes, valor=round(item.valor, 2), observacao=item.observacao))
+        else:
+            existing.valor = round(item.valor, 2)
+            existing.observacao = item.observacao
+        saved += 1
+    db.commit()
+    return {"ok": True, "meses_salvos": saved}
 
 
 @router.put("/configuracoes/loja", response_model=StoreSettingsOut)
@@ -399,7 +528,13 @@ def get_classificar_ncm(
     from app.services.tax_intelligence_service import classify_ncm_tax_profile
 
     st = get_or_create_store_settings(db)
-    return classify_ncm_tax_profile(ncm, regime=st.regime_tributario, uf=st.uf)
+    res = classify_ncm_tax_profile(ncm, regime=st.regime_tributario, uf=st.uf)
+    if not res.get("valido", True):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=res.get("erro") or "NCM inválido. Informe exatamente 8 dígitos numéricos válidos.",
+        )
+    return res
 
 
 @router.get("/tributacao/simular-produto/{produto_id}")

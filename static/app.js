@@ -2,10 +2,10 @@
 
 const THEME_STORAGE_KEY = "nortepdv_theme";
 const THEMES = {
-  emerald: { id: "emerald", label: "Esmeralda", fullLabel: "Esmeralda (Padrão · Opção 5)", dots: ["#003B2F", "#C8F2E4", "#F21D24"], meta: "#003B2F" },
-  frost: { id: "frost", label: "Frost Lime", fullLabel: "Frost Lime (Opção 7)", dots: ["#050606", "#F5F3EF", "#C8FF00"], meta: "#050606" },
-  cobalt: { id: "cobalt", label: "Cobalt Dark", fullLabel: "Cobalt Dark (Opção 1)", dots: ["#030407", "#1558C9", "#D4FF24"], meta: "#030407" },
-  turquoise: { id: "turquoise", label: "Turquesa Dark", fullLabel: "Turquesa Dark (Opção 4)", dots: ["#000000", "#13C4C2", "#D4A017"], meta: "#000000" },
+  emerald: { id: "emerald", label: "Esmeralda", fullLabel: "Esmeralda (Padrão)", dots: ["#003B2F", "#C8F2E4", "#F21D24"], meta: "#003B2F" },
+  frost: { id: "frost", label: "Frost Lime", fullLabel: "Frost Lime (Claro)", dots: ["#050606", "#F5F3EF", "#C8FF00"], meta: "#050606" },
+  cobalt: { id: "cobalt", label: "Cobalt Dark", fullLabel: "Cobalt Dark (Escuro)", dots: ["#030407", "#1558C9", "#D4FF24"], meta: "#030407" },
+  turquoise: { id: "turquoise", label: "Turquesa Dark", fullLabel: "Turquesa Dark (Escuro)", dots: ["#000000", "#13C4C2", "#D4A017"], meta: "#000000" },
 };
 
 const TAB_META = {
@@ -72,6 +72,10 @@ function fmtDate(iso) {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return String(iso);
   return d.toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" });
+}
+
+function fmtDateTime(iso) {
+  return fmtDate(iso);
 }
 
 function fmtShortDate(iso) {
@@ -142,11 +146,66 @@ function readLocalJson(key, fallback) {
   }
 }
 
+/* Espelho IndexedDB para fila offline e catálogo (suporta catálogos grandes além dos 5 MB do localStorage) */
+const IDB_NAME = "nortepdv_offline_db";
+const IDB_STORE = "kv";
+let _idbPromise = null;
+
+function openOfflineDb() {
+  if (typeof indexedDB === "undefined") return Promise.resolve(null);
+  if (_idbPromise) return _idbPromise;
+  _idbPromise = new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(IDB_STORE)) db.createObjectStore(IDB_STORE);
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+  return _idbPromise;
+}
+
+async function idbWrite(key, val) {
+  const db = await openOfflineDb();
+  if (!db) return;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, "readwrite");
+      tx.objectStore(IDB_STORE).put(val, key);
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => resolve(false);
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
+async function idbRead(key) {
+  const db = await openOfflineDb();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, "readonly");
+      const req = tx.objectStore(IDB_STORE).get(key);
+      req.onsuccess = () => resolve(req.result ?? null);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
 function writeLocalJson(key, val) {
+  idbWrite(key, val).catch(() => null);
   try {
     localStorage.setItem(key, JSON.stringify(val));
   } catch {
-    // storage quota fallback
+    // fallback silencioso: dados preservados no IndexedDB
   }
 }
 
@@ -251,7 +310,9 @@ async function api(path, options = {}) {
     } catch {
       detail = (await resp.text()) || detail;
     }
-    throw new Error(detail);
+    const err = new Error(detail);
+    err.status = resp.status;
+    throw err;
   }
   if (ct.includes("application/json")) return await resp.json();
   return resp;
@@ -393,7 +454,9 @@ window.addEventListener("beforeinstallprompt", (e) => {
 
 function registerPwaSw() {
   if ("serviceWorker" in navigator) {
-    navigator.serviceWorker.register("/static/sw.js").catch(() => null);
+    navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(() => {
+      navigator.serviceWorker.register("/static/sw.js").catch(() => null);
+    });
   }
 }
 
@@ -421,11 +484,19 @@ async function installPwaApp() {
 /* ======================== STORE SETTINGS & AUTH ======================== */
 async function loadPublicStoreSettings() {
   try {
-    const resp = await fetch("/configuracoes/loja");
-    if (!resp.ok) return;
+    const endpoint = state.token ? "/configuracoes/loja" : "/configuracoes/publico";
+    const headers = state.token ? { Authorization: `Bearer ${state.token}` } : {};
+    const resp = await fetch(endpoint, { headers });
+    if (!resp.ok) {
+      if (state.token) {
+        const pub = await fetch("/configuracoes/publico");
+        if (pub.ok) applyStoreBranding(await pub.json());
+      }
+      return;
+    }
     const st = await resp.json();
-    state.storeSettings = st;
-    writeLocalJson(OFFLINE_KEYS.store, st);
+    state.storeSettings = state.token ? st : { ...(state.storeSettings || {}), ...st };
+    if (state.token) writeLocalJson(OFFLINE_KEYS.store, st);
     applyStoreBranding(st);
   } catch {
     const cached = readLocalJson(OFFLINE_KEYS.store, null);
@@ -827,8 +898,7 @@ function startBalcaoClock() {
       const now = new Date();
       el.textContent = now.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
     }
-    const onlineEl = document.getElementById("balcaoOnlineStatus");
-    if (onlineEl) onlineEl.textContent = navigator.onLine ? "Online (Local)" : "Offline (Local)";
+    updateConnectivityUI(state.isOnline !== false);
   };
   tick();
   setInterval(tick, 10000);
@@ -911,6 +981,10 @@ async function loadCatalogProducts() {
 }
 
 async function loadCustomersCache() {
+  if (!canAccessTab("clientes")) {
+    state.customers = [];
+    return;
+  }
   try {
     state.customers = await api("/clientes?filtro=ativos");
     writeLocalJson(OFFLINE_KEYS.customers, state.customers);
@@ -991,9 +1065,25 @@ async function refreshCashSession() {
   }
 }
 
+let _scannerMatches = [];
+let _scannerHighlightIdx = -1;
+
 function hideScannerDropdown() {
   const dd = document.getElementById("scannerDropdown");
   if (dd) dd.classList.add("hidden");
+  _scannerMatches = [];
+  _scannerHighlightIdx = -1;
+}
+
+function updateScannerHighlight() {
+  const dd = document.getElementById("scannerDropdown");
+  if (!dd) return;
+  dd.querySelectorAll(".scanner-item[data-idx]").forEach((el) => {
+    const idx = Number(el.getAttribute("data-idx"));
+    const active = idx === _scannerHighlightIdx;
+    el.style.background = active ? "var(--primary-soft)" : "";
+    if (active) el.scrollIntoView({ block: "nearest" });
+  });
 }
 
 function setupScannerInput() {
@@ -1012,9 +1102,13 @@ function setupScannerInput() {
         (p) =>
           p.nome.toLowerCase().includes(q) ||
           (p.ean || "").toLowerCase().includes(q) ||
-          (p.codigo_interno || "").toLowerCase().includes(q)
+          (p.codigo_interno || "").toLowerCase().includes(q) ||
+          (p.codigo_balanca || "").toLowerCase().includes(q)
       )
       .slice(0, 10);
+
+    _scannerMatches = matches;
+    _scannerHighlightIdx = matches.length === 1 ? 0 : -1;
 
     if (!matches.length) {
       dd.innerHTML = `<div class="scanner-item"><span class="muted">Nenhum produto encontrado para "${escapeHtml(inp.value)}".</span><button type="button" class="btn btn-outline btn-sm" onclick="openDiverseItemModal('${escapeHtml(inp.value)}')">Vender como diverso</button></div>`;
@@ -1024,11 +1118,11 @@ function setupScannerInput() {
 
     dd.innerHTML = matches
       .map(
-        (p) => `
-      <div class="scanner-item" onclick="selectFromScanner(${p.id})">
+        (p, idx) => `
+      <div class="scanner-item" data-idx="${idx}" onclick="selectFromScanner(${p.id})" onmouseenter="_scannerHighlightIdx=${idx};updateScannerHighlight();">
         <div>
           <strong>${escapeHtml(p.nome)}</strong>
-          ${p.preco_promocional ? '<span class="badge badge-amber">PROMO FEFO</span>' : ""}
+          ${p.preco_promocional ? '<span class="badge badge-amber">PROMOÇÃO</span>' : ""}
           <div class="muted" style="font-size:11.5px;">${escapeHtml(p.ean || p.codigo_interno || "Sem código")} · Estoque: ${p.estoque_atual} ${escapeHtml(p.unidade)}</div>
         </div>
         <strong class="tabular" style="font-size:14px;">${fmtBRL(p.preco_efetivo)}</strong>
@@ -1036,13 +1130,33 @@ function setupScannerInput() {
       )
       .join("");
     dd.classList.remove("hidden");
+    updateScannerHighlight();
   });
 
   inp.addEventListener("keydown", async (e) => {
+    if (e.key === "ArrowDown" && _scannerMatches.length) {
+      e.preventDefault();
+      _scannerHighlightIdx = (_scannerHighlightIdx + 1) % _scannerMatches.length;
+      updateScannerHighlight();
+      return;
+    }
+    if (e.key === "ArrowUp" && _scannerMatches.length) {
+      e.preventDefault();
+      _scannerHighlightIdx = (_scannerHighlightIdx <= 0 ? _scannerMatches.length - 1 : _scannerHighlightIdx - 1);
+      updateScannerHighlight();
+      return;
+    }
     if (e.key !== "Enter") return;
     e.preventDefault();
     const q = inp.value.trim();
     if (!q) return;
+
+    // Se o operador navegou com as setas no dropdown, seleciona o item destacado
+    if (_scannerHighlightIdx >= 0 && _scannerMatches[_scannerHighlightIdx] && _scannerMatches.length > 1) {
+      selectFromScanner(_scannerMatches[_scannerHighlightIdx].id);
+      return;
+    }
+
     const digitsOnly = q.replace(/\D/g, "");
     // 0. Etiqueta de balança EAN-13 começando com '2'
     if (digitsOnly.length === 13 && digitsOnly.startsWith("2")) {
@@ -1098,8 +1212,14 @@ function setupScannerInput() {
       }
     }
 
-    if (nameMatches.length >= 1) {
+    if (nameMatches.length === 1) {
       selectFromScanner(nameMatches[0].id);
+    } else if (nameMatches.length > 1) {
+      _scannerMatches = nameMatches.slice(0, 10);
+      _scannerHighlightIdx = 0;
+      dd.classList.remove("hidden");
+      updateScannerHighlight();
+      toast(`${nameMatches.length} produtos encontrados. Use as setas ↑↓ e Enter ou clique no item desejado.`, "info");
     } else {
       toast(`Produto ou cartão "${q}" não encontrado.`, "error");
     }
@@ -1820,79 +1940,91 @@ function openCheckoutModal() {
          <input id="ckDiscountPct" type="number" step="0.5" min="0" max="100" value="${initialPct}" oninput="state.checkoutGeneralDiscountPct=Number(this.value||0);recalcCheckoutModal()" />
        </div>`;
 
+  const customerFieldHtml = canAccessTab("clientes")
+    ? `<div class="field">
+         <label>Cliente (opcional · CPF/CNPJ na nota)</label>
+         <select id="ckCustomerId">
+           <option value="">Consumidor não identificado</option>
+           ${custOpts}
+         </select>
+       </div>`
+    : `<div class="field">
+         <label>CPF / CNPJ na nota (opcional)</label>
+         <input id="ckCpfNota" type="text" placeholder="Somente números ou deixe vazio" />
+         <input id="ckCustomerId" type="hidden" value="" />
+       </div>`;
+
   openModal(
     "Finalizar Venda & Pagamento (F4)",
     `<form id="checkoutForm">
-      <div class="form-row">
-        ${discountControlHtml}
-        <div class="field">
-          <label>Cliente (opcional · CPF/CNPJ na nota)</label>
-          <select id="ckCustomerId">
-            <option value="">Consumidor não identificado</option>
-            ${custOpts}
-          </select>
+      <div class="ck-scroll-body">
+        <div class="form-row">
+          ${discountControlHtml}
+          ${customerFieldHtml}
         </div>
-      </div>
 
-      ${needsMgr ? `
-      <div id="ckManagerBox" class="mgr-auth-box hidden">
-        <div style="font-weight:800;font-size:13px;margin-bottom:4px;">Autorizar Desconto Geral (uso único · sem trocar conta)</div>
-        <div class="form-row" style="margin-bottom:8px;">
-          <div class="field"><label>Percentual de desconto (%)</label><input id="ckAuthPct" type="number" step="0.5" min="0.1" max="100" placeholder="Ex.: 5" /></div>
-          <div class="field">
-            <label>Forma de autorização</label>
-            <div class="mgr-auth-tabs" style="margin:0;">
-              <button type="button" class="mgr-auth-tab active" id="ckAuthTabCard" onclick="switchCkAuthMode('card')">💳 Cartão</button>
-              <button type="button" class="mgr-auth-tab" id="ckAuthTabPass" onclick="switchCkAuthMode('pass')">🔑 Senha</button>
+        ${needsMgr ? `
+        <div id="ckManagerBox" class="mgr-auth-box hidden">
+          <div style="font-weight:800;font-size:13px;margin-bottom:4px;">Autorizar Desconto Geral (uso único · sem trocar conta)</div>
+          <div class="form-row" style="margin-bottom:8px;">
+            <div class="field"><label>Percentual de desconto (%)</label><input id="ckAuthPct" type="number" step="0.5" min="0.1" max="100" placeholder="Ex.: 5" /></div>
+            <div class="field">
+              <label>Forma de autorização</label>
+              <div class="mgr-auth-tabs" style="margin:0;">
+                <button type="button" class="mgr-auth-tab active" id="ckAuthTabCard" onclick="switchCkAuthMode('card')">💳 Cartão</button>
+                <button type="button" class="mgr-auth-tab" id="ckAuthTabPass" onclick="switchCkAuthMode('pass')">🔑 Senha</button>
+              </div>
             </div>
           </div>
-        </div>
-        <div id="ckAuthPaneCard" class="mgr-card-scan-zone" style="margin-bottom:8px;">
-          <div class="field" style="margin:0;">
-            <label>Passe o cartão do gerente no leitor de produtos</label>
-            <input id="ckMgrCard" type="password" autocomplete="off" placeholder="Bipe o cartão do gerente aqui..." onkeydown="if(event.key==='Enter'){event.preventDefault();authorizeCheckoutGeneralDiscount();}" />
+          <div id="ckAuthPaneCard" class="mgr-card-scan-zone" style="margin-bottom:8px;">
+            <div class="field" style="margin:0;">
+              <label>Passe o cartão do gerente no leitor de produtos</label>
+              <input id="ckMgrCard" type="password" autocomplete="off" placeholder="Bipe o cartão do gerente aqui..." onkeydown="if(event.key==='Enter'){event.preventDefault();authorizeCheckoutGeneralDiscount();}" />
+            </div>
+          </div>
+          <div id="ckAuthPanePass" class="form-row hidden" style="margin-bottom:8px;">
+            <div class="field"><label>Login do Gerente</label><input id="ckMgrUser" type="text" autocomplete="off" placeholder="gerente" /></div>
+            <div class="field"><label>Senha do Gerente</label><input id="ckMgrPass" type="password" autocomplete="off" placeholder="••••••" /></div>
+          </div>
+          <div class="btn-row" style="justify-content:flex-end;">
+            <button type="button" class="btn btn-outline btn-sm" onclick="toggleCkGeneralDiscountAuthBox(false)">Cancelar</button>
+            <button type="button" class="btn btn-primary btn-sm" onclick="authorizeCheckoutGeneralDiscount()">Confirmar autorização deste desconto</button>
+          </div>
+        </div>` : ""}
+
+        <div class="balcao-total-card" style="padding:14px 16px;margin-bottom:14px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <div>
+              <div style="font-size:11.5px;color:var(--banner-muted);">TOTAL A COBRAR</div>
+              <div class="muted" id="ckSubtotalLabel" style="color:var(--banner-muted);">Subtotal: ${fmtBRL(subtotal)}</div>
+            </div>
+            <div class="tabular" id="ckTotalLabel" style="font-size:28px;font-weight:800;color:var(--banner-val);">${fmtBRL(initialTotal)}</div>
           </div>
         </div>
-        <div id="ckAuthPanePass" class="form-row hidden" style="margin-bottom:8px;">
-          <div class="field"><label>Login do Gerente</label><input id="ckMgrUser" type="text" autocomplete="off" placeholder="gerente" /></div>
-          <div class="field"><label>Senha do Gerente</label><input id="ckMgrPass" type="password" autocomplete="off" placeholder="••••••" /></div>
-        </div>
-        <div class="btn-row" style="justify-content:flex-end;">
-          <button type="button" class="btn btn-outline btn-sm" onclick="toggleCkGeneralDiscountAuthBox(false)">Cancelar</button>
-          <button type="button" class="btn btn-primary btn-sm" onclick="authorizeCheckoutGeneralDiscount()">Confirmar autorização deste desconto</button>
-        </div>
-      </div>` : ""}
 
-      <div class="balcao-total-card" style="padding:14px 16px;margin-bottom:14px;">
-        <div style="display:flex;justify-content:space-between;align-items:center;">
+        <div style="margin-bottom:12px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+            <strong style="font-size:13.5px;">Formas de Pagamento (aceita pagamento dividido)</strong>
+            <button type="button" class="btn btn-outline btn-sm" onclick="addCheckoutPaymentRow()">+ Dividir pagamento</button>
+          </div>
+          <div id="ckPaymentsList"></div>
+          <div id="ckQuickBillsRow" class="quick-bills-row"></div>
+          <div class="muted tabular" id="ckPayStatusLine" style="margin-top:8px;"></div>
+          <div id="ckChangeBreakdown" class="change-breakdown hidden"></div>
+        </div>
+
+        <label class="switch-row" style="margin-bottom:6px;">
           <div>
-            <div style="font-size:11.5px;color:var(--banner-muted);">TOTAL A COBRAR</div>
-            <div class="muted" id="ckSubtotalLabel" style="color:var(--banner-muted);">Subtotal: ${fmtBRL(subtotal)}</div>
+            <strong>Emitir NFC-e automaticamente após cobrar</strong>
+            <span>Gera XML e DANFE PDF no modo configurado (Simulador ou Focus NFe).</span>
           </div>
-          <div class="tabular" id="ckTotalLabel" style="font-size:28px;font-weight:800;color:var(--banner-val);">${fmtBRL(initialTotal)}</div>
-        </div>
+          <input type="checkbox" id="ckEmitNfce" ${emitirPadrao ? "checked" : ""} />
+        </label>
       </div>
 
-      <div style="margin-bottom:12px;">
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
-          <strong style="font-size:13.5px;">Formas de Pagamento (aceita pagamento dividido)</strong>
-          <button type="button" class="btn btn-outline btn-sm" onclick="addCheckoutPaymentRow()">+ Dividir pagamento</button>
-        </div>
-        <div id="ckPaymentsList"></div>
-        <div id="ckQuickBillsRow" class="quick-bills-row"></div>
-        <div class="muted tabular" id="ckPayStatusLine" style="margin-top:8px;"></div>
-        <div id="ckChangeBreakdown" class="change-breakdown hidden"></div>
+      <div class="ck-sticky-footer">
+        <button type="submit" class="btn btn-success btn-lg btn-block">Confirmar Venda</button>
       </div>
-
-      <label class="switch-row" style="margin-bottom:14px;">
-        <div>
-          <strong>Emitir NFC-e automaticamente após cobrar</strong>
-          <span>Gera XML e DANFE PDF no modo configurado (Simulador ou Focus NFe).</span>
-        </div>
-        <input type="checkbox" id="ckEmitNfce" ${emitirPadrao ? "checked" : ""} />
-      </label>
-
-      <button type="submit" class="btn btn-success btn-lg btn-block">Confirmar Venda (Baixa FEFO)</button>
     </form>`,
     true
   );
@@ -2010,9 +2142,18 @@ function recalcCheckoutModal() {
 
 function addCheckoutPaymentRow() {
   const total = getCheckoutTotal();
-  const paid = state.checkoutPayments.reduce((a, p) => a + Number(p.valor || 0), 0);
-  const rest = Math.max(0, Number((total - paid).toFixed(2)));
-  state.checkoutPayments.push({ forma: "DINHEIRO", valor: rest, parcelas: 1 });
+  if (state.checkoutPayments.length === 1 && Number(state.checkoutPayments[0].valor) >= total) {
+    // Divide ao meio automaticamente para facilitar o pagamento dividido em 1 clique
+    const half = Number((total / 2).toFixed(2));
+    const rest = Number((total - half).toFixed(2));
+    state.checkoutPayments[0].valor = half;
+    const secondForma = state.checkoutPayments[0].forma === "DINHEIRO" ? "PIX" : "DINHEIRO";
+    state.checkoutPayments.push({ forma: secondForma, valor: rest, parcelas: 1 });
+  } else {
+    const paid = state.checkoutPayments.reduce((a, p) => a + Number(p.valor || 0), 0);
+    const rest = Math.max(0.01, Number((total - paid).toFixed(2)));
+    state.checkoutPayments.push({ forma: "DINHEIRO", valor: rest, parcelas: 1 });
+  }
   renderCheckoutPayments();
 }
 
@@ -2359,27 +2500,32 @@ async function submitCheckoutSale(e) {
     })),
   };
 
+  const cpfNota = document.getElementById("ckCpfNota")?.value?.trim() || null;
+
   try {
     const sale = await api("/venda", {
       method: "POST",
       body: JSON.stringify(salePayload),
     });
 
+    let doc = null;
     let msg = `Venda #${sale.id} concluída (${fmtBRL(sale.total)})${sale.troco > 0 ? ` · Troco: ${fmtBRL(sale.troco)}` : ""}!`;
     if (emitirNfce) {
       try {
-        const doc = await api("/fiscal/emitir", {
+        doc = await api("/fiscal/emitir", {
           method: "POST",
-          body: JSON.stringify({ sale_id: sale.id, modelo: "65" }),
+          body: JSON.stringify({ sale_id: sale.id, modelo: "65", cpf_cnpj: cpfNota }),
         });
         msg += ` NFC-e #${doc.numero} (${doc.modo}).`;
       } catch (ferr) {
         toast(`Venda gravada, mas erro na NFC-e: ${ferr.message}`, "error");
       }
     }
+    const cartSnapshot = state.cart.map((it) => ({ ...it }));
+    const paySnapshot = state.checkoutPayments.map((p) => ({ ...p }));
     toast(msg, "ok");
-    closeModal();
     clearBalcaoCart();
+    openPostSaleReceiptModal(sale, doc, cartSnapshot, paySnapshot);
     await Promise.all([loadCatalogProducts(), loadBestsellers(), loadCustomersCache()]);
   } catch (err) {
     if (isNetworkFailure(err)) {
@@ -2515,14 +2661,83 @@ function openCashModal() {
   });
 }
 
+function openPostSaleReceiptModal(sale, fiscalDoc, items, payments) {
+  const storeName = state.storeSettings?.nome_fantasia || "NortePDV";
+  const razao = state.storeSettings?.razao_social || "NORTEPDV COMERCIO LTDA";
+  const lines = (items || [])
+    .map((it) => {
+      const sub = Number((it.preco_unitario * it.quantidade - (it.desconto_item || 0)).toFixed(2));
+      return `<div class="receipt-line"><span>${escapeHtml(it.nome)} (${it.quantidade}× ${fmtBRL(it.preco_unitario)})</span><strong>${fmtBRL(sub)}</strong></div>`;
+    })
+    .join("");
+  const payLines = (payments || [])
+    .map((p) => `<div class="receipt-line"><span>${escapeHtml(p.forma)}${p.parcelas > 1 ? ` (${p.parcelas}x)` : ""}</span><span>${fmtBRL(p.valor)}</span></div>`)
+    .join("");
+
+  const receiptHtml = `
+    <div class="receipt-paper" id="postSaleReceiptPaper">
+      <div style="text-align:center;margin-bottom:8px;">
+        <strong>${escapeHtml(storeName)}</strong><br/>
+        <span style="font-size:11px;">${escapeHtml(razao)}</span><br/>
+        <span style="font-size:11px;">COMPROVANTE NÃO FISCAL · VENDA #${sale.id}</span><br/>
+        <span style="font-size:11px;">${fmtDate(sale.data || new Date().toISOString())}</span>
+      </div>
+      <div style="border-top:1px dashed #999;border-bottom:1px dashed #999;padding:6px 0;margin:6px 0;">
+        ${lines}
+      </div>
+      ${sale.desconto_total > 0 ? `<div class="receipt-line"><span>Descontos</span><span>− ${fmtBRL(sale.desconto_total)}</span></div>` : ""}
+      <div class="receipt-line" style="font-size:14px;margin-top:4px;"><strong>TOTAL</strong><strong>${fmtBRL(sale.total)}</strong></div>
+      <div style="border-top:1px dashed #999;padding-top:6px;margin-top:6px;">
+        ${payLines}
+        ${sale.troco > 0 ? `<div class="receipt-line"><strong>TROCO</strong><strong>${fmtBRL(sale.troco)}</strong></div>` : ""}
+      </div>
+      ${fiscalDoc ? `<div style="margin-top:8px;text-align:center;font-size:11px;">NFC-e #${fiscalDoc.numero} · Série ${fiscalDoc.serie} (${escapeHtml(fiscalDoc.modo)})</div>` : ""}
+      <div style="margin-top:8px;text-align:center;font-size:11px;">Obrigado pela preferência!</div>
+    </div>
+    <div class="btn-row" style="margin-top:14px;justify-content:center;">
+      <button type="button" class="btn btn-outline btn-sm" onclick="printPostSaleReceipt()">🖨️ Imprimir recibo</button>
+      ${fiscalDoc ? `<button type="button" class="btn btn-outline btn-sm" onclick="downloadAuthFile('/fiscal/documentos/${fiscalDoc.id}/danfe', 'danfe_${fiscalDoc.numero}.pdf')">📄 Baixar DANFE</button>` : ""}
+      <button type="button" id="btnNextSaleFocus" class="btn btn-primary" onclick="closeModal();document.getElementById('balcaoScannerInput')?.focus();">✓ Nova venda (Enter)</button>
+    </div>`;
+
+  openModal(`Venda #${sale.id} concluída!`, receiptHtml, false);
+  if (state.storeSettings?.imprimir_automatico) {
+    setTimeout(() => printPostSaleReceipt(), 120);
+  }
+  setTimeout(() => document.getElementById("btnNextSaleFocus")?.focus(), 60);
+}
+
+function printPostSaleReceipt() {
+  const paper = document.getElementById("postSaleReceiptPaper");
+  if (!paper) return;
+  const w = window.open("", "_blank", "width=360,height=560");
+  if (!w) { toast("Permita pop-ups para imprimir o recibo.", "warn"); return; }
+  w.document.write(`<!doctype html><html><head><title>Recibo NortePDV</title><style>body{font-family:monospace;font-size:12px;margin:10px;width:72mm;} .receipt-line{display:flex;justify-content:space-between;gap:8px;margin:2px 0;}</style></head><body>${paper.innerHTML}</body></html>`);
+  w.document.close();
+  w.focus();
+  w.print();
+}
+
 function openMovementModal(tipo) {
   const isSangria = tipo === "sangria";
+  const needsMgr = isSangria && state.user?.role === "OPERADOR";
   openModal(
     isSangria ? "Registrar Sangria (−)" : "Registrar Suprimento (+)",
     `<form id="cashMovForm">
       <div class="field" style="margin-bottom:10px;"><label>Valor (R$)</label><input id="cmValor" type="number" step="0.01" min="0.01" required /></div>
       <div class="field" style="margin-bottom:10px;"><label>Motivo obrigatório</label><input id="cmMotivo" type="text" minlength="3" required placeholder="${isSangria ? "Ex.: Envio ao cofre" : "Ex.: Troco adicional"}" /></div>
-      ${isSangria ? `<div class="form-row"><div class="field"><label>Gerente (se operador)</label><input id="cmMgrU" type="text" placeholder="opcional" /></div><div class="field"><label>Senha Gerente</label><input id="cmMgrP" type="password" /></div></div>` : ""}
+      ${needsMgr ? `
+      <div class="mgr-auth-box" style="margin-bottom:12px;">
+        <div style="font-weight:800;font-size:12.5px;margin-bottom:6px;">Autorização do Gerente para Sangria</div>
+        <div class="field" style="margin-bottom:8px;">
+          <label>💳 Cartão do Gerente (bipe no leitor)</label>
+          <input id="cmMgrCard" type="password" autocomplete="off" placeholder="Passe o cartão do gerente ou use login/senha abaixo" />
+        </div>
+        <div class="form-row">
+          <div class="field"><label>🔑 Login Gerente</label><input id="cmMgrU" type="text" autocomplete="off" placeholder="opcional se usar cartão" /></div>
+          <div class="field"><label>Senha Gerente</label><input id="cmMgrP" type="password" autocomplete="off" /></div>
+        </div>
+      </div>` : ""}
       <button type="submit" class="btn ${isSangria ? "btn-danger" : "btn-warning"} btn-block">Confirmar</button>
     </form>`
   );
@@ -2534,6 +2749,7 @@ function openMovementModal(tipo) {
         body: JSON.stringify({
           valor: Number(document.getElementById("cmValor").value),
           motivo: document.getElementById("cmMotivo").value.trim(),
+          manager_card_code: document.getElementById("cmMgrCard")?.value.trim() || null,
           manager_username: document.getElementById("cmMgrU")?.value.trim() || null,
           manager_password: document.getElementById("cmMgrP")?.value || null,
         }),
@@ -2545,30 +2761,67 @@ function openMovementModal(tipo) {
 }
 
 function openCloseCashModal() {
+  let pendingRecount = false;
   openModal(
     "Fechamento Cego de Caixa",
-    `<div class="alert-box alert-warn">Informe exatamente o valor contado em dinheiro na gaveta. O valor esperado só aparece após confirmar o fechamento.</div>
+    `<div class="alert-box alert-warn">Conte o dinheiro físico na gaveta e informe o valor exato. Para operadores, a conferência da diferença fica restrita ao gerente/administrador.</div>
+     <div id="ccRecountAlert" class="alert-box alert-danger hidden" style="margin-bottom:10px;"></div>
      <form id="closeCashForm">
       <div class="field" style="margin-bottom:12px;"><label>Valor contado na gaveta (R$)</label><input id="ccValor" type="number" step="0.01" min="0" required /></div>
-      <button type="submit" class="btn btn-primary btn-block">Encerrar Sessão &amp; Conferir</button>
+      <button type="submit" id="ccSubmitBtn" class="btn btn-primary btn-block">Encerrar Sessão &amp; Conferir</button>
     </form>`
   );
   document.getElementById("closeCashForm").addEventListener("submit", async (e) => {
     e.preventDefault();
+    const val = Number(document.getElementById("ccValor").value);
     try {
-      const res = await api("/caixa/fechar", { method: "POST", body: JSON.stringify({ valor_contado: Number(document.getElementById("ccValor").value) }) });
+      const res = await api("/caixa/fechar", {
+        method: "POST",
+        body: JSON.stringify({ valor_contado: val, confirmar_diferenca: pendingRecount }),
+      });
       await refreshCashSession();
-      openModal(
-        `Resumo do Fechamento — Sessão #${res.id}`,
-        `<div class="grid-3" style="margin-bottom:12px;">
-          <div class="kpi"><div class="kpi-label">Esperado</div><div class="kpi-val tabular">${fmtBRL(res.valor_esperado)}</div></div>
-          <div class="kpi"><div class="kpi-label">Contado</div><div class="kpi-val tabular">${fmtBRL(res.valor_contado)}</div></div>
-          <div class="kpi"><div class="kpi-label">Diferença</div><div class="kpi-val tabular" style="color:${res.diferenca === 0 ? "var(--success)" : "var(--danger)"};">${fmtBRL(res.diferenca)}</div></div>
-        </div>
-        <p class="muted">Total vendas: <strong>${fmtBRL(res.total_vendas)}</strong> (${res.quantidade_vendas} vendas) · Suprimentos: ${fmtBRL(res.total_suprimentos)} · Sangrias: ${fmtBRL(res.total_sangrias)}</p>`
-      );
-      toast("Caixa fechado com conferência!", "ok");
-    } catch (err) { toast(err.message, "error"); }
+      if (res.fechamento_cego || res.valor_esperado === null) {
+        const payRows = Object.entries(res.por_forma_pagamento || {})
+          .map(([k, v]) => `<tr><td><strong>${escapeHtml(k)}</strong></td><td class="tabular text-right">${fmtBRL(v)}</td></tr>`)
+          .join("");
+        openModal(
+          `Caixa #${res.id} Encerrado (Fechamento Cego)`,
+          `<div class="alert-box alert-info" style="margin-bottom:12px;">
+            Fechamento registrado com sucesso! O valor contado foi gravado e a conferência de eventual quebra de caixa fica disponível exclusivamente para o <strong>Gerente</strong> e o <strong>Administrador</strong> em <em>Gestão → Caixas</em>.
+          </div>
+          <div class="grid-2" style="margin-bottom:12px;">
+            <div class="kpi"><div class="kpi-label">Valor Contado Informado</div><div class="kpi-val tabular">${fmtBRL(res.valor_contado)}</div></div>
+            <div class="kpi"><div class="kpi-label">Total de Vendas (${res.quantidade_vendas})</div><div class="kpi-val tabular">${fmtBRL(res.total_vendas)}</div></div>
+          </div>
+          <table><thead><tr><th>Forma de Pagamento</th><th class="text-right">Total</th></tr></thead><tbody>${payRows || '<tr><td colspan="2" class="muted">Sem vendas nesta sessão.</td></tr>'}</tbody></table>`
+        );
+      } else {
+        openModal(
+          `Resumo do Fechamento — Sessão #${res.id}`,
+          `<div class="grid-3" style="margin-bottom:12px;">
+            <div class="kpi"><div class="kpi-label">Esperado</div><div class="kpi-val tabular">${fmtBRL(res.valor_esperado)}</div></div>
+            <div class="kpi"><div class="kpi-label">Contado</div><div class="kpi-val tabular">${fmtBRL(res.valor_contado)}</div></div>
+            <div class="kpi"><div class="kpi-label">Diferença</div><div class="kpi-val tabular" style="color:${res.diferenca === 0 ? "var(--success)" : "var(--danger)"};">${fmtBRL(res.diferenca)}</div></div>
+          </div>
+          <p class="muted">Total vendas: <strong>${fmtBRL(res.total_vendas)}</strong> (${res.quantidade_vendas} vendas) · Suprimentos: ${fmtBRL(res.total_suprimentos)} · Sangrias: ${fmtBRL(res.total_sangrias)}</p>`
+        );
+      }
+      toast("Caixa fechado com sucesso!", "ok");
+    } catch (err) {
+      if (err.status === 409 && !pendingRecount) {
+        pendingRecount = true;
+        const box = document.getElementById("ccRecountAlert");
+        const btn = document.getElementById("ccSubmitBtn");
+        if (box) {
+          box.textContent = err.message + " Confira as cédulas novamente e clique abaixo para confirmar o fechamento.";
+          box.classList.remove("hidden");
+        }
+        if (btn) btn.textContent = "Confirmar fechamento após recontagem";
+        document.getElementById("ccValor")?.select();
+      } else {
+        toast(err.message, "error");
+      }
+    }
   });
 }
 
@@ -2713,7 +2966,30 @@ function renderCmdKResults(q, remote = null) {
       })),
   ].filter((item) => !ql || item.label.toLowerCase().includes(ql) || item.sub.toLowerCase().includes(ql));
 
+  const quickActions = [
+    ...(canAccessBalcao()
+      ? [
+          { label: "⚡ Abrir Caixa (nova sessão)", sub: "Ação rápida no Caixa", action: "closeCmdK();enterModule('balcao').then(()=>openCashModal());" },
+          { label: "⚡ Registrar Sangria / Suprimento", sub: "Ação rápida no Caixa", action: "closeCmdK();enterModule('balcao').then(()=>openMovementModal('sangria'));" },
+        ]
+      : []),
+    ...(canAccessTab("produtos") ? [{ label: "⚡ Cadastrar Novo Produto", sub: "Produtos", action: "goToGestaoTab('produtos');setTimeout(()=>openNewProductModal(),120);" }] : []),
+    ...(canAccessTab("clientes") ? [{ label: "⚡ Cadastrar Novo Cliente", sub: "Clientes", action: "goToGestaoTab('clientes');setTimeout(()=>openNewCustomerModal(),120);" }] : []),
+    ...(canAccessTab("entrada") ? [{ label: "⚡ Importar NF-e XML ou Planilha CSV", sub: "Entrada de NF-e", action: "goToGestaoTab('entrada');" }] : []),
+    ...(canAccessTab("contador") ? [{ label: "⚡ Baixar Pacote ZIP do Contador", sub: "Contador", action: "goToGestaoTab('contador');setTimeout(()=>downloadAccountantZip(),200);" }] : []),
+    ...(canAccessTab("loja") ? [{ label: "⚡ Gerar Backup Agora", sub: "A Loja", action: "goToGestaoTab('loja');setTimeout(()=>runBackupNow(),200);" }] : []),
+  ].filter((a) => !ql || a.label.toLowerCase().includes(ql) || a.sub.toLowerCase().includes(ql));
+
   let html = "";
+  if (quickActions.length) {
+    html += `<div class="cmdk-group-title">Ações Rápidas</div>`;
+    html += quickActions
+      .slice(0, 5)
+      .map(
+        (a) => `<button type="button" class="cmdk-item" onclick="${a.action}"><span><strong>${escapeHtml(a.label)}</strong> · <span class="muted">${escapeHtml(a.sub)}</span></span><span class="kbd">↵</span></button>`
+      )
+      .join("");
+  }
   if (navItems.length) {
     html += `<div class="cmdk-group-title">Telas &amp; Módulos</div>`;
     html += navItems

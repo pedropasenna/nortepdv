@@ -62,6 +62,7 @@ def post_fiscal_emitir(
         sale_id=payload.sale_id,
         cpf_cnpj=payload.cpf_cnpj,
         modelo=payload.modelo,
+        contingencia_offline=payload.contingencia_offline,
         user=current_user,
     )
 
@@ -81,8 +82,19 @@ def post_fiscal_cancelar(
         fiscal_id=payload.fiscal_id,
         ref=payload.ref,
         justificativa=payload.justificativa,
+        cancelar_venda=payload.cancelar_venda,
         user=current_user,
     )
+
+
+@router.post("/documentos/{doc_id}/consultar-sefaz")
+@require_permission("NOTAS_FISCAIS")
+def post_consultar_sefaz(
+    doc_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    return FiscalService().consultar_situacao_sefaz(db, doc_id, current_user)
 
 
 @router.post("/inutilizar", status_code=status.HTTP_201_CREATED)
@@ -118,7 +130,7 @@ def download_xml(
 
 
 @router.get("/documentos/{doc_id}/danfe")
-@require_permission("NOTAS_FISCAIS")
+@require_any_permission("OPERAR_CAIXA", "NOTAS_FISCAIS")
 def download_danfe(
     doc_id: int,
     db: Session = Depends(get_db),

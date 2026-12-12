@@ -457,6 +457,7 @@ function renderProdutosTable() {
         <td class="tabular"><strong>${p.estoque_atual}</strong> ${escapeHtml(p.unidade)}</td>
         <td>${sit}</td>
         <td class="btn-row">
+          <button type="button" class="btn btn-outline btn-sm" onclick="openEditProductModal(${p.id})">✏️ Editar</button>
           <button type="button" class="btn btn-outline btn-sm" onclick="openProductBatchModal(${p.id}, '${escapeHtml(p.nome)}')">+ Lote</button>
           <button type="button" class="btn btn-outline btn-sm" onclick="openAdjustStockModal(${p.id}, '${escapeHtml(p.nome)}')">Ajuste</button>
           <button type="button" class="btn btn-outline btn-sm" onclick="openKardexModal(${p.id})">Kardex</button>
@@ -464,6 +465,16 @@ function renderProdutosTable() {
       </tr>`;
     })
     .join("");
+}
+
+function calcMarginMarkupHint(custoVal, precoVal) {
+  const c = Number(custoVal || 0);
+  const p = Number(precoVal || 0);
+  if (p <= 0) return "Informe o preço de venda para ver Margem e Markup.";
+  const margem = ((p - c) / p) * 100;
+  const markup = c > 0 ? ((p - c) / c) * 100 : 100;
+  const warn = p < c ? " · ⚠ Preço abaixo do custo!" : "";
+  return `Margem real sobre venda: <strong>${margem.toFixed(1)}%</strong> · Markup sobre custo: <strong>${markup.toFixed(1)}%</strong>${warn}`;
 }
 
 function openNewProductModal() {
@@ -474,19 +485,25 @@ function openNewProductModal() {
       <div class="form-row">
         <div class="field"><label>Nome</label><input id="npNome" type="text" required /></div>
         <div class="field"><label>EAN / Código de barras</label><input id="npEan" type="text" /></div>
-        <div class="field"><label>NCM</label><input id="npNcm" type="text" placeholder="Ex.: 22021000" /></div>
+        <div class="field"><label>NCM (8 dígitos)</label><input id="npNcm" type="text" maxlength="10" placeholder="Ex.: 22021000" /></div>
       </div>
       <div class="form-row">
-        <div class="field"><label>Custo (R$)</label><input id="npCusto" type="number" step="0.01" min="0" value="0" required /></div>
-        <div class="field"><label>Preço de Venda (R$)</label><input id="npPreco" type="number" step="0.01" min="0.01" required /></div>
+        <div class="field"><label>Custo (R$)</label><input id="npCusto" type="number" step="0.01" min="0" value="0" required oninput="document.getElementById('npMarginHint').innerHTML=calcMarginMarkupHint(this.value, document.getElementById('npPreco').value)" /></div>
+        <div class="field"><label>Preço de Venda (R$)</label><input id="npPreco" type="number" step="0.01" min="0.01" required oninput="document.getElementById('npMarginHint').innerHTML=calcMarginMarkupHint(document.getElementById('npCusto').value, this.value)" /></div>
         <div class="field"><label>Estoque Inicial</label><input id="npEst" type="number" step="0.01" min="0" value="0" /></div>
         <div class="field"><label>Estoque Mínimo</label><input id="npMin" type="number" step="0.01" min="0" value="5" /></div>
       </div>
+      <div id="npMarginHint" class="muted" style="font-size:12px;margin:-4px 0 10px;">Informe o preço de venda para ver Margem e Markup.</div>
       <div class="form-row">
-        <div class="field"><label>Tipo (Validade FEFO)</label><select id="npTipo"><option value="CONSUMO_IMEDIATO">CONSUMO_IMEDIATO (promoção ≤ 1d)</option><option value="PREPARO">PREPARO (descarte ≤ 5d)</option></select></div>
+        <div class="field"><label>Tipo de Validade</label><select id="npTipo"><option value="CONSUMO_IMEDIATO">CONSUMO_IMEDIATO (promoção ≤ 1d)</option><option value="PREPARO">PREPARO (descarte ≤ 5d)</option></select></div>
         <div class="field"><label>Grupo Fiscal</label><select id="npGrupo"><option value="">Usar grupo padrão da loja</option>${grpOpts}</select></div>
         <div class="field"><label>Categoria</label><input id="npCat" type="text" value="Mercearia" /></div>
         <div class="field"><label>Unidade</label><input id="npUn" type="text" value="UN" /></div>
+      </div>
+      <div class="form-row">
+        <div class="field"><label>CEST (7 dígitos · ST)</label><input id="npCest" type="text" maxlength="10" placeholder="Ex.: 0300700" /></div>
+        <div class="field"><label>Origem Mercadoria</label><select id="npOrigem"><option value="0">0 — Nacional</option><option value="1">1 — Estrangeira (Importação direta)</option><option value="2">2 — Estrangeira (Mercado interno)</option><option value="5">5 — Nacional (Imp. ≤ 40%)</option></select></div>
+        <div class="field"><label>cClassTrib (IBS/CBS)</label><input id="npCclass" type="text" maxlength="20" placeholder="Opcional" /></div>
       </div>
       <div class="form-row">
         <div class="field"><label>Validade do lote inicial (opcional)</label><input id="npVal" type="date" /></div>
@@ -513,6 +530,9 @@ function openNewProductModal() {
           nome: document.getElementById("npNome").value.trim(),
           ean: document.getElementById("npEan").value.trim() || null,
           ncm: document.getElementById("npNcm").value.trim() || null,
+          cest: document.getElementById("npCest").value.trim() || null,
+          origem_mercadoria: document.getElementById("npOrigem").value || "0",
+          c_class_trib: document.getElementById("npCclass").value.trim() || null,
           custo_atual: Number(document.getElementById("npCusto").value || 0),
           preco_venda: Number(document.getElementById("npPreco").value),
           estoque_atual: Number(document.getElementById("npEst").value || 0),
@@ -534,9 +554,83 @@ function openNewProductModal() {
   });
 }
 
+function openEditProductModal(prodId) {
+  const p = state.products.find((x) => x.id === prodId);
+  if (!p) { toast("Produto não encontrado.", "error"); return; }
+  const grpOpts = state.fiscalGroups
+    .map((g) => `<option value="${g.id}" ${p.fiscal_group_id === g.id ? "selected" : ""}>${escapeHtml(g.nome)}</option>`)
+    .join("");
+  openModal(
+    `Editar Produto — ${p.nome}`,
+    `<form id="editProdForm">
+      <div class="form-row">
+        <div class="field"><label>Nome</label><input id="epNome" type="text" value="${escapeHtml(p.nome)}" required /></div>
+        <div class="field"><label>EAN / Código de barras</label><input id="epEan" type="text" value="${escapeHtml(p.ean || "")}" /></div>
+        <div class="field"><label>NCM (8 dígitos)</label><input id="epNcm" type="text" maxlength="10" value="${escapeHtml(p.ncm || "")}" placeholder="Ex.: 22021000" /></div>
+      </div>
+      <div class="form-row">
+        <div class="field"><label>Custo Atual (R$)</label><input id="epCusto" type="number" step="0.01" min="0" value="${Number(p.custo_atual || 0).toFixed(2)}" required oninput="document.getElementById('epMarginHint').innerHTML=calcMarginMarkupHint(this.value, document.getElementById('epPreco').value)" /></div>
+        <div class="field"><label>Preço de Venda (R$)</label><input id="epPreco" type="number" step="0.01" min="0.01" value="${Number(p.preco_venda || 0).toFixed(2)}" required oninput="document.getElementById('epMarginHint').innerHTML=calcMarginMarkupHint(document.getElementById('epCusto').value, this.value)" /></div>
+        <div class="field"><label>Estoque Mínimo</label><input id="epMin" type="number" step="0.01" min="0" value="${Number(p.estoque_minimo || 0)}" /></div>
+      </div>
+      <div id="epMarginHint" class="muted" style="font-size:12px;margin:-4px 0 10px;">${calcMarginMarkupHint(p.custo_atual, p.preco_venda)}</div>
+      <div class="form-row">
+        <div class="field"><label>Tipo de Validade</label><select id="epTipo"><option value="CONSUMO_IMEDIATO" ${p.tipo_produto === "CONSUMO_IMEDIATO" ? "selected" : ""}>CONSUMO_IMEDIATO (promoção ≤ 1d)</option><option value="PREPARO" ${p.tipo_produto === "PREPARO" ? "selected" : ""}>PREPARO (descarte ≤ 5d)</option></select></div>
+        <div class="field"><label>Grupo Fiscal</label><select id="epGrupo"><option value="">Usar grupo padrão da loja</option>${grpOpts}</select></div>
+        <div class="field"><label>Categoria</label><input id="epCat" type="text" value="${escapeHtml(p.categoria || "Mercearia")}" /></div>
+        <div class="field"><label>Unidade</label><input id="epUn" type="text" value="${escapeHtml(p.unidade || "UN")}" /></div>
+      </div>
+      <div class="form-row">
+        <div class="field"><label>CEST (7 dígitos)</label><input id="epCest" type="text" maxlength="10" value="${escapeHtml(p.cest || "")}" placeholder="Opcional" /></div>
+        <div class="field"><label>Origem Mercadoria</label><select id="epOrigem"><option value="0" ${(p.origem_mercadoria || "0") === "0" ? "selected" : ""}>0 — Nacional</option><option value="1" ${p.origem_mercadoria === "1" ? "selected" : ""}>1 — Estrangeira (Importação direta)</option><option value="2" ${p.origem_mercadoria === "2" ? "selected" : ""}>2 — Estrangeira (Mercado interno)</option><option value="5" ${p.origem_mercadoria === "5" ? "selected" : ""}>5 — Nacional (Imp. ≤ 40%)</option></select></div>
+        <div class="field"><label>cClassTrib (IBS/CBS)</label><input id="epCclass" type="text" maxlength="20" value="${escapeHtml(p.c_class_trib || "")}" placeholder="Opcional" /></div>
+        <div class="field"><label>Código Balança / PLU</label><input id="epPlu" type="text" value="${escapeHtml(p.codigo_balanca || "")}" placeholder="Ex.: 00123" /></div>
+      </div>
+      <label class="switch-row" style="margin-bottom:12px;">
+        <div><strong>Vendido por peso (KG / Balança)</strong><span>Abre o peso rápido no Caixa e lê etiquetas EAN-13 começando com 2.</span></div>
+        <input type="checkbox" id="epPeso" ${p.vendido_por_peso ? "checked" : ""} />
+      </label>
+      <div style="display:flex;gap:8px;justify-content:flex-end;">
+        <button type="button" class="btn btn-outline" onclick="closeModal()">Cancelar</button>
+        <button type="submit" class="btn btn-primary">Salvar alterações</button>
+      </div>
+    </form>`,
+    true
+  );
+  document.getElementById("editProdForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      const grp = document.getElementById("epGrupo").value;
+      await api(`/produtos/${prodId}`, {
+        method: "PUT",
+        body: JSON.stringify({
+          nome: document.getElementById("epNome").value.trim(),
+          ean: document.getElementById("epEan").value.trim() || null,
+          ncm: document.getElementById("epNcm").value.trim() || null,
+          cest: document.getElementById("epCest").value.trim() || null,
+          origem_mercadoria: document.getElementById("epOrigem").value || "0",
+          c_class_trib: document.getElementById("epCclass").value.trim() || null,
+          custo_atual: Number(document.getElementById("epCusto").value || 0),
+          preco_venda: Number(document.getElementById("epPreco").value),
+          estoque_minimo: Number(document.getElementById("epMin").value || 0),
+          tipo_produto: document.getElementById("epTipo").value,
+          fiscal_group_id: grp ? Number(grp) : null,
+          categoria: document.getElementById("epCat").value.trim() || "Geral",
+          unidade: document.getElementById("epUn").value.trim() || "UN",
+          vendido_por_peso: Boolean(document.getElementById("epPeso").checked),
+          codigo_balanca: document.getElementById("epPlu").value.trim() || null,
+        }),
+      });
+      closeModal();
+      await loadProdutosTab();
+      toast("Produto atualizado!", "ok");
+    } catch (err) { toast(err.message, "error"); }
+  });
+}
+
 function openProductBatchModal(prodId, prodNome) {
   openModal(
-    `Novo Lote FEFO — ${prodNome}`,
+    `Novo Lote — ${prodNome}`,
     `<form id="newBatchForm">
       <div class="form-row">
         <div class="field"><label>Código do Lote</label><input id="nbCod" type="text" required placeholder="Ex.: L-2026-12" /></div>
@@ -668,7 +762,7 @@ async function loadValidade(win = undefined) {
 
     const body = document.getElementById("validadeBody");
     if (!r.lotes.length) {
-      body.innerHTML = `<tr><td colspan="10" class="muted" style="text-align:center;padding:24px;">Nenhum lote vencendo nos próximos ${r.janela_dias} dias. Tudo em dia!</td></tr>`;
+      body.innerHTML = `<tr><td colspan="7" class="muted" style="text-align:center;padding:24px;">Nenhum lote vencendo nos próximos ${r.janela_dias} dias. Tudo em dia!</td></tr>`;
       return;
     }
 
@@ -681,7 +775,7 @@ async function loadValidade(win = undefined) {
           : `<span class="badge badge-amber">Faltam ${l.dias_restantes}d</span>`;
 
         const giroCell = l.vencido
-          ? `<span class="badge badge-red">Vencido</span>`
+          ? `<span class="badge badge-red">Vencido (bloqueado)</span>`
           : `<div><strong>${Number(l.venda_media_diaria || 0).toFixed(1)}</strong> ${escapeHtml(l.unidade)}/dia</div>
              <div style="font-size:11px;color:${l.qtd_sobra_estimada > 0 ? "var(--danger)" : "var(--success)"};">
                ${l.qtd_sobra_estimada > 0 ? `Sobra est.: <strong>${l.qtd_sobra_estimada} ${escapeHtml(l.unidade)}</strong>` : "Tende a escoar"}
@@ -690,28 +784,29 @@ async function loadValidade(win = undefined) {
 
         const promoCell = l.pode_promocao
           ? `<div style="display:flex;gap:6px;align-items:center;">
-               <input type="number" step="0.05" min="0.05" id="promoVal-${l.batch_id}" value="${(l.preco_sugerido || l.preco_venda).toFixed(2)}" style="width:86px;padding:5px;" />
+               <input type="number" step="0.05" min="0.05" id="promoVal-${l.batch_id}" value="${(l.preco_sugerido || l.preco_venda).toFixed(2)}" style="width:82px;padding:5px;" />
                ${l.promocao_ativa ? '<span class="badge badge-green">Ativa</span>' : ""}
-             </div>`
-          : `<span class="badge badge-red">Não vende</span>`;
+             </div>
+             <div class="muted" style="font-size:10.5px;">Normal ${fmtBRL(l.preco_venda)}</div>`
+          : `<span class="badge badge-red">Não vende</span><div class="muted" style="font-size:10.5px;">Normal ${fmtBRL(l.preco_venda)}</div>`;
 
         const actionBtn = l.pode_promocao
           ? `<div class="btn-row">
-               <button type="button" class="btn btn-warning btn-sm" onclick="applyCustomPromo(${l.batch_id})">Aplicar promo</button>
-               <button type="button" class="btn btn-outline btn-sm" onclick="discardBatchPrompt(${l.batch_id}, '${escapeHtml(l.produto_nome)}')">Descartar</button>
+               <button type="button" class="btn btn-warning btn-sm" onclick="applyCustomPromo(${l.batch_id})">Promover</button>
+               <button type="button" class="btn btn-outline btn-sm" onclick="discardBatchPrompt(${l.batch_id}, '${escapeHtml(l.produto_nome)}', ${l.quantidade})">Descartar</button>
              </div>`
-          : `<button type="button" class="btn btn-danger btn-sm" onclick="discardBatchPrompt(${l.batch_id}, '${escapeHtml(l.produto_nome)}')">Descartar</button>`;
+          : `<button type="button" class="btn btn-danger btn-sm" onclick="discardBatchPrompt(${l.batch_id}, '${escapeHtml(l.produto_nome)}', ${l.quantidade})">Descartar</button>`;
 
         return `<tr title="${escapeHtml(l.alerta_giro || "")}">
-          <td><strong>${escapeHtml(l.produto_nome)}</strong><div class="muted" style="font-size:11px;">Lote ${escapeHtml(l.codigo_lote)}</div></td>
-          <td><span class="badge ${l.tipo_produto === "PREPARO" ? "badge-red" : "badge-blue"}">${l.tipo_produto === "PREPARO" ? "Preparo" : "Consumo"}</span></td>
+          <td>
+            <strong>${escapeHtml(l.produto_nome)}</strong>
+            <div class="muted" style="font-size:11px;">Lote ${escapeHtml(l.codigo_lote)} · <span class="badge ${l.tipo_produto === "PREPARO" ? "badge-red" : "badge-blue"}" style="padding:1px 6px;font-size:10px;">${l.tipo_produto === "PREPARO" ? "Preparo" : "Consumo"}</span></div>
+          </td>
           <td>${vencText}<div class="muted" style="font-size:11px;">${fmtShortDate(l.data_validade)}</div></td>
-          <td class="tabular">${l.quantidade} ${escapeHtml(l.unidade)}</td>
+          <td class="tabular"><strong>${l.quantidade}</strong> ${escapeHtml(l.unidade)}</td>
+          <td class="tabular" style="color:var(--danger);"><strong>${fmtBRL(l.dinheiro_em_risco)}</strong></td>
           <td class="tabular">${giroCell}</td>
-          <td class="tabular">${fmtBRL(l.custo_unitario)}</td>
-          <td class="tabular">${fmtBRL(l.preco_venda)}</td>
-          <td>${promoCell}</td>
-          <td class="tabular"><strong>${fmtBRL(l.volta_estimada)}</strong></td>
+          <td class="tabular">${promoCell}</td>
           <td>${actionBtn}</td>
         </tr>`;
       })
@@ -722,7 +817,7 @@ async function loadValidade(win = undefined) {
 async function runCheckExpiryNow() {
   try {
     const r = await api("/validade/verificar", { method: "POST" });
-    toast(`Verificação concluída: ${r.promocoes_ativadas} promo(s) ativada(s), ${r.marcados_descarte} para descarte.`, "ok");
+    toast(`Validade atualizada: ${r.promocoes_ativadas} promoção(ões) ativa(s), ${r.marcados_descarte} para descarte.`, "ok");
     await loadValidade();
   } catch (err) { toast(err.message, "error"); }
 }
@@ -740,25 +835,33 @@ async function applyCustomPromo(batchId) {
   } catch (err) { toast(err.message, "error"); }
 }
 
-function discardBatchPrompt(batchId, nome) {
+function discardBatchPrompt(batchId, nome, saldoAtual = null) {
+  const maxAttr = saldoAtual ? `max="${saldoAtual}" value="${saldoAtual}"` : `placeholder="Deixe vazio para descartar todo o lote"`;
   openModal(
     `Confirmar Descarte Sanitário — ${nome}`,
     `<form id="discardForm">
-      <div class="alert-box alert-danger">Esta ação zera o lote e registra uma movimentação de estoque do tipo <strong>PERDA</strong> no Kardex e na Auditoria.</div>
-      <div class="field" style="margin-bottom:12px;"><label>Motivo do descarte</label><input id="discMotivo" type="text" value="Descarte por vencimento / regra sanitária" required minlength="3" /></div>
-      <button type="submit" class="btn btn-danger btn-block">Confirmar Descarte &amp; Registrar Perda</button>
+      <div class="alert-box alert-danger">Baixa a quantidade informada do lote, registra <strong>PERDA</strong> no Kardex/DRE e emite automaticamente a nota fiscal de baixa por perda (<strong>CFOP 5927</strong>).</div>
+      <div class="form-row">
+        <div class="field"><label>Quantidade a descartar ${saldoAtual ? `(máx. ${saldoAtual})` : ""}</label><input id="discQtd" type="number" step="0.01" min="0.01" ${maxAttr} /></div>
+        <div class="field"><label>Motivo do descarte</label><input id="discMotivo" type="text" value="Descarte por vencimento / regra sanitária" required minlength="3" /></div>
+      </div>
+      <button type="submit" class="btn btn-danger btn-block">Confirmar Descarte &amp; Emitir Baixa CFOP 5927</button>
     </form>`
   );
   document.getElementById("discardForm").addEventListener("submit", async (e) => {
     e.preventDefault();
     try {
-      await api(`/validade/lotes/${batchId}/descartar`, {
+      const qtdRaw = document.getElementById("discQtd")?.value;
+      const body = { motivo: document.getElementById("discMotivo").value.trim() };
+      if (qtdRaw && Number(qtdRaw) > 0) body.quantidade = Number(qtdRaw);
+      const r = await api(`/validade/lotes/${batchId}/descartar`, {
         method: "POST",
-        body: JSON.stringify({ motivo: document.getElementById("discMotivo").value.trim() }),
+        body: JSON.stringify(body),
       });
       closeModal();
       await loadValidade();
-      toast("Lote descartado e perda registrada!", "ok");
+      const cfopMsg = r.nota_perda_numero ? ` Nota de perda CFOP 5927 #${r.nota_perda_numero} emitida.` : "";
+      toast(`Descarte registrado (${fmtBRL(r.valor_perda || 0)} em perda).${cfopMsg}`, "ok");
     } catch (err) { toast(err.message, "error"); }
   });
 }
@@ -790,7 +893,7 @@ async function loadNotasFiscais() {
     const banner = document.getElementById("notasSimuladorBanner");
     if (health) {
       banner.innerHTML = health.modo_simulador
-        ? `<strong>Simulador local SEFAZ ligado (${escapeHtml(health.ambiente)}).</strong> As notas geram XML e DANFE localmente sem valor fiscal. Configure <code>FOCUS_NFE_TOKEN</code> para emitir em produção.`
+        ? `<strong>Simulador local SEFAZ ligado (${escapeHtml(health.ambiente)}).</strong> As notas geram XML e DANFE localmente sem valor fiscal. Envie o Certificado Digital A1 e configure o CSC em <strong>Empresa e fiscal</strong> para emitir em produção.`
         : `<strong>Focus NFe conectado (${escapeHtml(health.ambiente)}).</strong> Emissão real habilitada.`;
     } else {
       const amb = (state.storeSettings && state.storeSettings.focus_ambiente) || "homologacao";
@@ -813,15 +916,19 @@ async function loadNotasFiscais() {
       pBody.innerHTML = `<tr><td colspan="5" class="muted">Nenhuma faixa pulada ou nota recusada pendente de inutilização.</td></tr>`;
     } else {
       pBody.innerHTML = pend
-        .map(
-          (p) => `<tr>
+        .map((p) => {
+          const is539 = p.acao === "CONSULTAR_SEFAZ" || p.codigo_rejeicao === "539";
+          const btn = is539 && p.doc_id
+            ? `<button type="button" class="btn btn-primary btn-sm" onclick="consultarSefazDoc(${p.doc_id})">🔍 Consultar na SEFAZ</button>`
+            : `<button type="button" class="btn btn-danger btn-sm" onclick="inutilizarFaixaRapida('${p.modelo}', ${p.serie}, ${p.numero_inicial}, ${p.numero_final})">Inutilizar</button>`;
+          return `<tr>
           <td><strong>${escapeHtml(p.modelo_label)}</strong></td>
           <td>${p.serie}</td>
           <td class="tabular">${p.numero_inicial === p.numero_final ? p.numero_inicial : `${p.numero_inicial} a ${p.numero_final}`}</td>
-          <td><span class="badge badge-amber">${escapeHtml(p.situacao)}</span><div class="muted" style="font-size:11px;">${escapeHtml(p.motivo)}</div></td>
-          <td><button type="button" class="btn btn-danger btn-sm" onclick="inutilizarFaixaRapida('${p.modelo}', ${p.serie}, ${p.numero_inicial}, ${p.numero_final})">Inutilizar</button></td>
-        </tr>`
-        )
+          <td><span class="badge ${is539 ? "badge-blue" : "badge-amber"}">${escapeHtml(p.situacao)}</span><div class="muted" style="font-size:11px;">${escapeHtml(p.motivo)}</div></td>
+          <td>${btn}</td>
+        </tr>`;
+        })
         .join("");
     }
 
@@ -847,6 +954,14 @@ async function loadNotasFiscais() {
         </tr>`;
       })
       .join("");
+  } catch (err) { toast(err.message, "error"); }
+}
+
+async function consultarSefazDoc(docId) {
+  try {
+    const r = await api(`/fiscal/documentos/${docId}/consultar-sefaz`, { method: "POST" });
+    toast(r.mensagem || "Situação consultada na SEFAZ!", "ok");
+    await loadNotasFiscais();
   } catch (err) { toast(err.message, "error"); }
 }
 
@@ -1008,6 +1123,7 @@ async function runNfePreviewFromText(xmlText) {
 function renderNfePreviewCard(prev) {
   const card = document.getElementById("nfePreviewCard");
   card.classList.remove("hidden");
+  const isContador = state.user?.role === "CONTADOR";
   const linkOpts = (prev.produtos_para_vincular || [])
     .map((p) => `<option value="${p.id}">${escapeHtml(p.nome)} (${fmtBRL(p.preco_venda)})</option>`)
     .join("");
@@ -1018,10 +1134,11 @@ function renderNfePreviewCard(prev) {
         <div class="card-subtitle">Fornecedor: <strong>${escapeHtml(prev.fornecedor.nome)}</strong> (${fmtCnpj(prev.fornecedor.cnpj)}) · UF: ${escapeHtml(prev.uf_emitente || "-")} → ${escapeHtml(prev.uf_loja || "-")} · Total: <strong>${fmtBRL(prev.valor_total)}</strong></div>
       </div>
       <div class="btn-row">
-        <button type="button" class="btn btn-outline btn-sm" onclick="document.getElementById('nfePreviewCard').classList.add('hidden')">Cancelar</button>
-        <button type="button" class="btn btn-success btn-sm" ${prev.ja_importada ? "disabled" : ""} onclick="confirmReviewedNfe()">Confirmar e subir estoque</button>
+        <button type="button" class="btn btn-outline btn-sm" onclick="document.getElementById('nfePreviewCard').classList.add('hidden')">Fechar</button>
+        <button type="button" class="btn btn-success btn-sm" ${prev.ja_importada || isContador ? "disabled" : ""} title="${isContador ? "Perfil Contador tem acesso somente leitura na entrada de estoque" : ""}" onclick="confirmReviewedNfe()">Confirmar e subir estoque</button>
       </div>
     </div>
+    ${isContador ? `<div class="alert-box alert-info">Modo auditoria do <strong>Contador</strong>: você pode conferir NCM, CST e custos da nota, mas apenas <strong>Gerente</strong> ou <strong>Admin</strong> podem gravar entrada no estoque e contas a pagar.</div>` : ""}
     ${prev.ja_importada ? `<div class="alert-box alert-danger">Esta NF-e (chave ${escapeHtml(prev.chave_acesso)}) já foi importada antes e está bloqueada contra duplicidade.</div>` : ""}
     ${prev.aviso_regime ? `<div class="alert-box alert-info">${escapeHtml(prev.aviso_regime)}</div>` : ""}
     ${prev.alertas_divergencia_fiscal > 0 ? `<div class="alert-box alert-warn"><strong>Divergência NCM × CST do fornecedor (${prev.alertas_divergencia_fiscal}):</strong> confira os itens marcados abaixo para não pagar imposto indevido na revenda.</div>` : ""}
@@ -1033,12 +1150,15 @@ function renderNfePreviewCard(prev) {
         </thead>
         <tbody>
           ${prev.itens
-            .map(
-              (it) => `<tr style="${it.alerta_prejuizo ? "background:var(--danger-soft);" : it.divergencia_fiscal ? "background:var(--warning-soft);" : ""}">
+            .map((it) => {
+              const alertsTxt = Array.isArray(it.alertas_fiscais) && it.alertas_fiscais.length
+                ? it.alertas_fiscais.join(" · ")
+                : (typeof it.divergencia_fiscal === "string" ? it.divergencia_fiscal : "Divergência entre NCM e CST do fornecedor — verifique o grupo fiscal sugerido.");
+              return `<tr style="${it.alerta_prejuizo ? "background:var(--danger-soft);" : it.divergencia_fiscal ? "background:var(--warning-soft);" : ""}">
               <td>
                 <strong>${escapeHtml(it.xProd)}</strong>
                 <div class="muted" style="font-size:11px;">Cód. ${escapeHtml(it.cProd)} · EAN ${escapeHtml(it.cEAN || "-")} · NCM ${escapeHtml(it.NCM || "-")}</div>
-                ${it.divergencia_fiscal ? `<div style="font-size:11px;color:var(--danger);margin-top:3px;">⚠ ${escapeHtml(it.divergencia_fiscal)}</div>` : ""}
+                ${it.divergencia_fiscal ? `<div style="font-size:11px;color:var(--danger);margin-top:3px;">⚠ ${escapeHtml(alertsTxt)}</div>` : ""}
               </td>
               <td>
                 ${it.acao === "ATUALIZAR"
@@ -1055,8 +1175,8 @@ function renderNfePreviewCard(prev) {
                 ${it.alerta_prejuizo ? '<span class="badge badge-red">PREJUÍZO</span>' : `<span class="badge ${it.acao === "NOVO_PRODUTO" ? "badge-amber" : "badge-green"}">${it.acao === "NOVO_PRODUTO" ? "Novo" : "Atualiza"} (${it.margem_projetada_pct}%)</span>`}
                 ${it.grupo_fiscal_sugerido_nome ? `<div class="muted" style="font-size:10.5px;margin-top:3px;">Grupo: ${escapeHtml(it.grupo_fiscal_sugerido_nome)}</div>` : ""}
               </td>
-            </tr>`
-            )
+            </tr>`;
+            })
             .join("")}
         </tbody>
       </table>
@@ -1122,23 +1242,33 @@ async function loadImportedNfes() {
 /* ======================== 8. FINANCEIRO & DRE ======================== */
 function switchFinSub(sub) {
   document.querySelectorAll("#finSubTabs .pill-tab").forEach((b) => b.classList.toggle("active", b.getAttribute("data-fsub") === sub));
-  ["dre", "folha", "contas", "despesas", "fornecedores"].forEach((k) => {
+  ["dre", "livrocaixa", "folha", "contas", "despesas", "fornecedores"].forEach((k) => {
     const el = document.getElementById(`fin-${k}`);
     if (el) el.classList.toggle("hidden", k !== sub);
   });
   if (sub === "dre") loadDre();
+  if (sub === "livrocaixa") loadLivroCaixa();
   if (sub === "folha") loadFolha();
   if (sub === "contas") loadPayables();
   if (sub === "despesas") loadExpenses();
   if (sub === "fornecedores") loadSuppliers();
 }
 
+function openLivroCaixaShortcut() {
+  switchTab("financeiro").then(() => switchFinSub("livrocaixa"));
+}
+
 async function loadFinanceiroTab() {
   const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, "0");
+  const todayIso = now.toISOString().slice(0, 10);
   const yEl = document.getElementById("dreYear");
   const mEl = document.getElementById("dreMonth");
-  if (yEl && !yEl.value) yEl.value = String(now.getFullYear());
+  if (yEl && !yEl.value) yEl.value = String(y);
   if (mEl && !mEl.value) mEl.value = String(now.getMonth() + 1);
+  if (document.getElementById("lcInicio") && !document.getElementById("lcInicio").value) document.getElementById("lcInicio").value = `${y}-${m}-01`;
+  if (document.getElementById("lcFim") && !document.getElementById("lcFim").value) document.getElementById("lcFim").value = todayIso;
   await loadDre();
 }
 
@@ -1151,16 +1281,45 @@ async function loadDre() {
     const dist = r.distribuicao_lucros || {};
     const fech = r.fechamento_contabil || {};
 
+    const partialEl = document.getElementById("drePartialBanner");
+    if (partialEl) {
+      partialEl.innerHTML = r.mes_em_andamento
+        ? `<div class="alert-box alert-warn" style="margin-bottom:0;">⏳ <strong>Mês parcial em andamento:</strong> as despesas fixas e a folha mensal já consideram o valor integral do mês enquanto as vendas ainda estão sendo registradas.</div>`
+        : "";
+    }
+
     document.getElementById("dreKpis").innerHTML = `
-      <div class="kpi"><div class="kpi-label">Receita Bruta</div><div class="kpi-val tabular">${fmtBRL(r.receita_total)}</div><div class="kpi-desc">${r.quantidade_vendas} venda(s) · Regime ${escapeHtml(r.regime || "")}</div></div>
-      <div class="kpi"><div class="kpi-label">CMV + Perdas Validade</div><div class="kpi-val tabular">${fmtBRL(r.cmv + (r.perdas_validade || 0))}</div><div class="kpi-desc">CMV: ${fmtBRL(r.cmv)} · Perdas: ${fmtBRL(r.perdas_validade || 0)} · Bruto: ${r.margem_bruta_pct}%</div></div>
-      <div class="kpi"><div class="kpi-label">Desp. + Folha + Impostos</div><div class="kpi-val tabular">${fmtBRL(r.despesas_total + (r.custo_folha_total || 0) + r.impostos)}</div><div class="kpi-desc">Desp.: ${fmtBRL(r.despesas_total)} · Folha: ${fmtBRL(r.custo_folha_total || 0)} · Imp.: ${fmtBRL(r.impostos)}</div></div>
+      <div class="kpi"><div class="kpi-label">Receita Bruta</div><div class="kpi-val tabular">${fmtBRL(r.receita_total)}</div><div class="kpi-desc">${r.quantidade_vendas} venda(s) · Líquida: ${fmtBRL(r.receita_liquida ?? (r.receita_total - r.impostos))}</div></div>
+      <div class="kpi"><div class="kpi-label">Lucro Bruto</div><div class="kpi-val tabular">${fmtBRL(r.lucro_bruto)}</div><div class="kpi-desc">CMV: ${fmtBRL(r.cmv)} · Margem bruta: ${r.margem_bruta_pct}%</div></div>
+      <div class="kpi"><div class="kpi-label">Desp. + Folha + Perdas</div><div class="kpi-val tabular">${fmtBRL(r.despesas_total + (r.custo_folha_total || 0) + (r.perdas_validade || 0))}</div><div class="kpi-desc">Desp.: ${fmtBRL(r.despesas_total)} · Folha: ${fmtBRL(r.custo_folha_total || 0)} · Perdas: ${fmtBRL(r.perdas_validade || 0)}</div></div>
       <div class="kpi"><div class="kpi-label">Lucro Líquido ${fech.fechado ? "🔒" : ""}</div><div class="kpi-val tabular" style="color:${r.lucro_liquido >= 0 ? "var(--success)" : "var(--danger)"};">${fmtBRL(r.lucro_liquido)}</div><div class="kpi-desc">Margem líquida: ${r.margem_liquida_pct}% ${r.ajuste_contador ? `· Ajuste cont.: ${fmtBRL(r.ajuste_contador)}` : ""}</div></div>
     `;
 
+    const cascataList = r.cascata_dre || r.cascata || [];
+    const cascataRows = cascataList.length
+      ? `<div class="table-wrap" style="margin-bottom:14px;">
+          <table>
+            <thead><tr><th>Linha da DRE (Cascata Contábil)</th><th class="text-right">Valor (R$)</th></tr></thead>
+            <tbody>
+              ${cascataList
+                .map((row) => {
+                  const isDest = row.destaque || row.tipo === "subtotal" || row.tipo === "resultado";
+                  return `<tr style="${isDest ? "background:var(--surface-alt);font-weight:800;" : ""}">
+                  <td>${escapeHtml(row.linha)}</td>
+                  <td class="tabular text-right" style="color:${row.valor < 0 ? "var(--danger)" : isDest ? "var(--primary)" : "inherit"};">${fmtBRL(row.valor)}</td>
+                </tr>`;
+                })
+                .join("")}
+            </tbody>
+          </table>
+        </div>`
+      : "";
+
+    const comprasExcl = Number(r.compras_excluidas_dre_via_cmv ?? r.compras_mercadorias_excluidas ?? 0);
     const detBox = document.getElementById("dreDetailsBox");
     if (detBox) {
       detBox.innerHTML = `
+        ${cascataRows}
         <div class="info-strip-grid">
           <div class="alert-box alert-info" style="margin-bottom:0;">
             <strong>Folha &amp; Provisões no mês:</strong> ${fmtBRL(r.custo_folha_total || 0)}<br/>
@@ -1171,14 +1330,15 @@ async function loadDre() {
             <span class="muted">${escapeHtml(dist.criterio_explicacao || "")}${dist.alerta_ir_dividendos_lei_15270 ? " <strong>Atenção Lei 15.270/2025: acima de R$ 50 mil/mês por pessoa física há retenção de IR 10% sobre dividendos.</strong>" : ""}</span>
           </div>
         </div>
+        ${comprasExcl > 0 ? `<div class="alert-box alert-info" style="margin-top:10px;margin-bottom:0;">ℹ️ <strong>Sem dupla contagem:</strong> ${fmtBRL(comprasExcl)} em compras de mercadorias/fornecedores foram excluídos das despesas operacionais porque já entram na DRE pelo CMV quando vendidas.</div>` : ""}
         ${fech.fechado ? `<div class="alert-box alert-warn" style="margin-top:10px;margin-bottom:0;">🔒 <strong>Competência ${String(mes).padStart(2,"0")}/${ano} FECHADA</strong> por ${escapeHtml(fech.fechado_por || "contador")}.${fech.comentario_contador ? ` Comentário: "${escapeHtml(fech.comentario_contador)}"` : ""}</div>` : ""}
       `;
     }
 
     const cats = Object.entries(r.despesas_por_categoria || {});
     document.getElementById("dreCategories").innerHTML = cats.length
-      ? `<table><thead><tr><th>Categoria de Despesa</th><th class="text-right">Total no Mês</th></tr></thead><tbody>${cats.map(([c, v]) => `<tr><td>${escapeHtml(c)}</td><td class="tabular text-right">${fmtBRL(v)}</td></tr>`).join("")}</tbody></table>`
-      : `<div class="muted">Sem despesas lançadas neste mês.</div>`;
+      ? `<table><thead><tr><th>Categoria de Despesa Operacional</th><th class="text-right">Total no Mês</th></tr></thead><tbody>${cats.map(([c, v]) => `<tr><td>${escapeHtml(c)}</td><td class="tabular text-right">${fmtBRL(v)}</td></tr>`).join("")}</tbody></table>`
+      : `<div class="muted">Sem despesas operacionais lançadas neste mês.</div>`;
   } catch (err) { toast(err.message, "error"); }
 }
 
@@ -1437,17 +1597,80 @@ function openNewFiscalGroupModal() {
   });
 }
 
+function switchTribSub(sub) {
+  document.querySelectorAll("#tribSubTabs .pill-tab").forEach((b) => b.classList.toggle("active", b.getAttribute("data-tsub") === sub));
+  ["grupos", "apuracao", "simulador", "comparativo"].forEach((k) => {
+    const el = document.getElementById(`trib-${k}`);
+    if (el) el.classList.toggle("hidden", k !== sub);
+  });
+  if (sub === "apuracao") loadApuracaoMensal();
+  if (sub === "simulador") populateSimProduto100Select();
+}
+
+async function openHistoricalRevenueModal() {
+  try {
+    const rows = await api("/configuracoes/receita-historica");
+    const byKey = new Map(rows.map((r) => [`${r.ano}-${r.mes}`, r.valor]));
+    const now = new Date();
+    const months = [];
+    for (let i = 12; i >= 1; i--) {
+      const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+      const ano = d.getFullYear();
+      const mes = d.getMonth() + 1;
+      months.push({ ano, mes, valor: byKey.get(`${ano}-${mes}`) ?? 0 });
+    }
+    openModal(
+      "Receita Bruta Histórica (12 meses anteriores — RBT12)",
+      `<p class="muted" style="margin-bottom:10px;">Informe o faturamento bruto de meses anteriores à implantação do NortePDV. A janela móvel da LC 123 usa automaticamente estes valores nos meses sem vendas no sistema.</p>
+      <form id="histRevForm">
+        <div class="grid-3" style="margin-bottom:12px;">
+          ${months
+            .map(
+              (m) => `<div class="field">
+                <label>${String(m.mes).padStart(2, "0")}/${m.ano} (R$)</label>
+                <input type="number" step="0.01" min="0" class="js-hrev" data-ano="${m.ano}" data-mes="${m.mes}" value="${Number(m.valor || 0).toFixed(2)}" />
+              </div>`
+            )
+            .join("")}
+        </div>
+        <button type="submit" class="btn btn-primary btn-block">Salvar Histórico 12 Meses</button>
+      </form>`,
+      true
+    );
+    document.getElementById("histRevForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const meses = Array.from(document.querySelectorAll(".js-hrev")).map((inp) => ({
+        ano: Number(inp.getAttribute("data-ano")),
+        mes: Number(inp.getAttribute("data-mes")),
+        valor: Number(inp.value || 0),
+      }));
+      try {
+        await api("/configuracoes/receita-historica", { method: "PUT", body: JSON.stringify({ meses }) });
+        closeModal();
+        await loadApuracaoMensal();
+        toast("Receita histórica 12 meses atualizada!", "ok");
+      } catch (err) { toast(err.message, "error"); }
+    });
+  } catch (err) { toast(err.message, "error"); }
+}
+
 async function runTaxComparison() {
   try {
+    const folhaRaw = document.getElementById("taxFolha")?.value;
+    const payload = {
+      receita_mes: Number(document.getElementById("taxReceita").value || 0),
+      faturamento_12m: Number(document.getElementById("taxRbt12").value || 0),
+      anexo: document.getElementById("taxAnexo").value,
+      despesas_dedutiveis: Number(document.getElementById("taxDespesas").value || 0),
+      compras_credito_pis_cofins: Number(document.getElementById("taxCreditos").value || 0),
+      icms_liquido_pct: Number(document.getElementById("taxIcmsPct")?.value || 6),
+    };
+    if (folhaRaw !== undefined && folhaRaw !== "") {
+      payload.folha_mensal = Number(folhaRaw);
+    }
     const r = await api("/impostos/comparar", {
       method: "POST",
-      body: JSON.stringify({
-        receita_mes: Number(document.getElementById("taxReceita").value || 0),
-        faturamento_12m: Number(document.getElementById("taxRbt12").value || 0),
-        anexo: document.getElementById("taxAnexo").value,
-        despesas_dedutiveis: Number(document.getElementById("taxDespesas").value || 0),
-        creditos_pis_cofins: Number(document.getElementById("taxCreditos").value || 0),
-      }),
+      body: JSON.stringify(payload),
     });
     document.getElementById("taxResultBox").innerHTML = `
       <div class="alert-box alert-success"><strong>Melhor regime estimado:</strong> ${escapeHtml(r.melhor_regime)} (${fmtBRL(r.menor_imposto)}/mês) · Economia máxima de <strong>${fmtBRL(r.economia_maxima_mensal)}/mês</strong>.</div>
@@ -1459,18 +1682,15 @@ async function runTaxComparison() {
   } catch (err) { toast(err.message, "error"); }
 }
 
-/* ======================== 10. CONTADOR (ZIP + INVENTÁRIO + LIVRO CAIXA) ======================== */
+/* ======================== 10. CONTADOR (ZIP + INVENTÁRIO + CRUZAMENTO + FECHAMENTO) ======================== */
 async function loadContadorTab() {
   const now = new Date();
   const y = now.getFullYear();
-  const m = String(now.getMonth() + 1).padStart(2, "0");
   const todayIso = now.toISOString().slice(0, 10);
   if (!document.getElementById("contZipYear").value) document.getElementById("contZipYear").value = String(y);
   if (!document.getElementById("contZipMonth").value) document.getElementById("contZipMonth").value = String(now.getMonth() + 1);
   if (!document.getElementById("contInvDate").value) document.getElementById("contInvDate").value = todayIso;
-  if (!document.getElementById("lcInicio").value) document.getElementById("lcInicio").value = `${y}-${m}-01`;
-  if (!document.getElementById("lcFim").value) document.getElementById("lcFim").value = todayIso;
-  await Promise.all([loadLivroCaixa(), loadCruzamentoFiscal(), loadFechamentoMesCard()]);
+  await Promise.all([loadCruzamentoFiscal(), loadFechamentoMesCard()]);
 }
 
 function downloadAccountantZip() {
@@ -1485,15 +1705,19 @@ async function loadInventoryBook() {
     const inv = await api(`/contador/inventario${d ? `?data_corte=${d}` : ""}`);
     const card = document.getElementById("contInvResultCard");
     card.classList.remove("hidden");
+    const vencNote = (inv.itens_vencidos || []).length
+      ? `<div class="alert-box alert-warn" style="margin-bottom:10px;"><strong>Lotes vencidos na data de corte (${inv.itens_vencidos.length}):</strong> ${fmtBRL(inv.valor_total_vencidos || 0)} separados em bloco próprio (não compõem o estoque comercializável).</div>`
+      : "";
     card.innerHTML = `
       <div class="card-header">
         <div>
           <div class="card-title">Livro Registro de Inventário — Corte ${fmtShortDate(inv.data_corte)}</div>
-          <div class="card-subtitle">${inv.produtos_com_estoque} produto(s) com saldo positivo · Valor total a custo: <strong>${fmtBRL(inv.valor_total_inventario)}</strong></div>
+          <div class="card-subtitle">${inv.produtos_com_estoque} produto(s) com saldo positivo (a custo médio histórico na data de corte) · Total: <strong>${fmtBRL(inv.valor_total_inventario)}</strong></div>
         </div>
       </div>
+      ${vencNote}
       <div class="table-wrap">
-        <table><thead><tr><th>Código</th><th>Produto</th><th>NCM</th><th>Qtd</th><th>Custo Un.</th><th class="text-right">Total</th></tr></thead><tbody>
+        <table><thead><tr><th>Código</th><th>Produto</th><th>NCM</th><th>Qtd</th><th>Custo Histórico</th><th class="text-right">Total</th></tr></thead><tbody>
           ${inv.itens.length ? inv.itens.map((it) => `<tr><td>${escapeHtml(it.codigo)}</td><td><strong>${escapeHtml(it.nome)}</strong></td><td>${escapeHtml(it.ncm)}</td><td class="tabular">${it.quantidade} ${escapeHtml(it.unidade)}</td><td class="tabular">${fmtBRL(it.custo_unitario)}</td><td class="tabular text-right"><strong>${fmtBRL(it.valor_total)}</strong></td></tr>`).join("") : '<tr><td colspan="6" class="muted">Nenhum produto com estoque na data escolhida.</td></tr>'}
         </tbody></table>
       </div>`;
@@ -1506,19 +1730,34 @@ function downloadInventory(fmt) {
 }
 
 async function loadLivroCaixa() {
-  const ini = document.getElementById("lcInicio").value;
-  const fim = document.getElementById("lcFim").value;
+  const ini = document.getElementById("lcInicio")?.value;
+  const fim = document.getElementById("lcFim")?.value;
+  if (!ini || !fim) return;
   try {
     const r = await api(`/financeiro/livro-caixa?data_inicio=${ini}&data_fim=${fim}`);
     document.getElementById("lcKpis").innerHTML = `
-      <div class="kpi"><div class="kpi-label">Saldo anterior</div><div class="kpi-val tabular">${fmtBRL(r.saldo_anterior || 0)}</div><div class="kpi-desc">Transportado de antes de ${fmtShortDate(r.data_inicio)}.</div></div>
-      <div class="kpi"><div class="kpi-label">Entradas</div><div class="kpi-val tabular" style="color:var(--success);">${fmtBRL(r.total_entradas)}</div><div class="kpi-desc">Vendas e suprimentos.</div></div>
-      <div class="kpi"><div class="kpi-label">Saídas</div><div class="kpi-val tabular" style="color:var(--danger);">${fmtBRL(r.total_saidas)}</div><div class="kpi-desc">Sangrias, contas pagas e despesas.</div></div>
-      <div class="kpi"><div class="kpi-label">Saldo final</div><div class="kpi-val tabular">${fmtBRL(r.saldo_final)}</div><div class="kpi-desc">Posição ao fim de ${fmtShortDate(r.data_fim)}.</div></div>
+      <div class="kpi"><div class="kpi-label">Saldo Anterior</div><div class="kpi-val tabular">${fmtBRL(r.saldo_anterior || 0)}</div><div class="kpi-desc">Caixa Físico: ${fmtBRL(r.saldo_anterior_caixa_fisico ?? r.saldo_anterior_caixa ?? 0)} · Bancos: ${fmtBRL(r.saldo_anterior_bancos ?? r.saldo_anterior_banco ?? 0)}</div></div>
+      <div class="kpi"><div class="kpi-label">Caixa Físico (Final)</div><div class="kpi-val tabular">${fmtBRL(r.saldo_final_caixa_fisico ?? r.saldo_final_caixa ?? r.saldo_final)}</div><div class="kpi-desc">Dinheiro em gaveta (− sangrias transferidas).</div></div>
+      <div class="kpi"><div class="kpi-label">Bancos &amp; Recebíveis</div><div class="kpi-val tabular" style="color:var(--primary);">${fmtBRL(r.saldo_final_bancos ?? r.saldo_final_banco ?? 0)}</div><div class="kpi-desc">PIX, Cartões, Vale + sangrias depositadas.</div></div>
+      <div class="kpi"><div class="kpi-label">Saldo Consolidado</div><div class="kpi-val tabular" style="color:var(--success);">${fmtBRL(r.saldo_final)}</div><div class="kpi-desc">Entradas ${fmtBRL(r.total_entradas)} · Saídas ${fmtBRL(r.total_saidas)}</div></div>
     `;
     const body = document.getElementById("lcBody");
     body.innerHTML = r.lancamentos.length
-      ? r.lancamentos.map((l) => `<tr><td>${fmtDate(l.data)}</td><td><span class="badge ${l.tipo === "ENTRADA" ? "badge-green" : "badge-red"}">${escapeHtml(l.tipo)}</span></td><td>${escapeHtml(l.origem)}</td><td>${escapeHtml(l.descricao)}</td><td class="tabular">${fmtBRL(l.valor)}</td><td class="tabular"><strong>${fmtBRL(l.saldo_acumulado)}</strong></td></tr>`).join("")
+      ? r.lancamentos
+          .map((l) => {
+            const isTransf = l.tipo === "TRANSFERENCIA";
+            const badgeCls = isTransf ? "badge-blue" : l.tipo === "ENTRADA" ? "badge-green" : "badge-red";
+            const contaLbl = l.conta === "CAIXA_FISICO" ? "Caixa Físico" : l.conta === "BANCOS_RECEBIVEIS" ? "Bancos/PIX" : l.conta || l.origem;
+            return `<tr>
+              <td>${fmtDate(l.data)}</td>
+              <td><span class="badge badge-gray">${escapeHtml(contaLbl)}</span></td>
+              <td><span class="badge ${badgeCls}">${escapeHtml(l.tipo)}</span></td>
+              <td>${escapeHtml(l.descricao)}</td>
+              <td class="tabular">${fmtBRL(l.valor)}</td>
+              <td class="tabular"><strong>${fmtBRL(l.saldo_acumulado)}</strong></td>
+            </tr>`;
+          })
+          .join("")
       : `<tr><td colspan="6" class="muted" style="text-align:center;padding:18px;">Nenhum lançamento no período. Saldo transportado: ${fmtBRL(r.saldo_anterior || 0)}.</td></tr>`;
   } catch (err) { toast(err.message, "error"); }
 }
@@ -1557,6 +1796,40 @@ async function loadEmpresaFiscal() {
     document.getElementById("cfgAmbiente").value = st.focus_ambiente || "homologacao";
     document.getElementById("cfgSerieNfce").value = st.serie_nfce || 1;
     document.getElementById("cfgFatAnt").value = st.faturamento_anterior_12m || 0;
+    if (document.getElementById("cfgCscId")) document.getElementById("cfgCscId").value = st.csc_id || "";
+    if (document.getElementById("cfgCscToken")) {
+      document.getElementById("cfgCscToken").value = "";
+      document.getElementById("cfgCscToken").placeholder = st.csc_token ? `Configurado (${st.csc_token}) — deixe vazio para manter` : "Código CSC da SEFAZ";
+    }
+    if (document.getElementById("cfgOpcao2027")) document.getElementById("cfgOpcao2027").value = st.opcao_ibs_cbs_2027 || "NAO_OPTANTE";
+    const certBadge = document.getElementById("certStatusBadge");
+    if (certBadge) {
+      if (st.certificado_tipo === "A1" && st.certificado_arquivo) {
+        certBadge.className = "badge badge-green";
+        certBadge.textContent = `A1 carregado: ${st.certificado_arquivo}${st.certificado_validade ? ` (vál. ${fmtShortDate(st.certificado_validade)})` : ""}`;
+      } else {
+        certBadge.className = "badge badge-gray";
+        certBadge.textContent = "Modo simulador";
+      }
+    }
+  } catch (err) { toast(err.message, "error"); }
+}
+
+async function uploadCertificadoA1(e) {
+  e.preventDefault();
+  const fileInp = document.getElementById("certFileInput");
+  const passInp = document.getElementById("certPassInput");
+  const valInp = document.getElementById("certValInput");
+  if (!fileInp?.files?.length) { toast("Selecione o arquivo .pfx ou .p12.", "error"); return; }
+  const fd = new FormData();
+  fd.append("file", fileInp.files[0]);
+  fd.append("senha", passInp?.value || "");
+  if (valInp?.value) fd.append("validade", valInp.value);
+  try {
+    const r = await api("/configuracoes/certificado", { method: "POST", body: fd });
+    toast(`Certificado A1 "${r.certificado_arquivo}" enviado com sucesso!`, "ok");
+    if (passInp) passInp.value = "";
+    await loadEmpresaFiscal();
   } catch (err) { toast(err.message, "error"); }
 }
 
@@ -1570,23 +1843,29 @@ async function testarSefaz() {
 document.getElementById("empresaFiscalForm").addEventListener("submit", async (e) => {
   e.preventDefault();
   try {
+    const payload = {
+      nome_fantasia: document.getElementById("cfgNomeFantasia").value.trim(),
+      razao_social: document.getElementById("cfgRazaoSocial").value.trim(),
+      cnpj: document.getElementById("cfgCnpj").value.trim(),
+      inscricao_estadual: document.getElementById("cfgIe").value.trim() || null,
+      endereco: document.getElementById("cfgEndereco").value.trim(),
+      cidade_uf: document.getElementById("cfgCidadeUf").value.trim(),
+      uf: document.getElementById("cfgUf").value.trim().toUpperCase(),
+      telefone: document.getElementById("cfgTelefone").value.trim(),
+      regime_tributario: document.getElementById("cfgRegime").value,
+      anexo_padrao: document.getElementById("cfgAnexo").value,
+      focus_ambiente: document.getElementById("cfgAmbiente").value,
+      serie_nfce: Number(document.getElementById("cfgSerieNfce").value || 1),
+      faturamento_anterior_12m: Number(document.getElementById("cfgFatAnt").value || 0),
+      csc_id: document.getElementById("cfgCscId")?.value.trim() || null,
+      opcao_ibs_cbs_2027: document.getElementById("cfgOpcao2027")?.value || "NAO_OPTANTE",
+    };
+    const cscTok = document.getElementById("cfgCscToken")?.value.trim();
+    if (cscTok) payload.csc_token = cscTok;
+
     const st = await api("/configuracoes/loja", {
       method: "PUT",
-      body: JSON.stringify({
-        nome_fantasia: document.getElementById("cfgNomeFantasia").value.trim(),
-        razao_social: document.getElementById("cfgRazaoSocial").value.trim(),
-        cnpj: document.getElementById("cfgCnpj").value.trim(),
-        inscricao_estadual: document.getElementById("cfgIe").value.trim() || null,
-        endereco: document.getElementById("cfgEndereco").value.trim(),
-        cidade_uf: document.getElementById("cfgCidadeUf").value.trim(),
-        uf: document.getElementById("cfgUf").value.trim().toUpperCase(),
-        telefone: document.getElementById("cfgTelefone").value.trim(),
-        regime_tributario: document.getElementById("cfgRegime").value,
-        anexo_padrao: document.getElementById("cfgAnexo").value,
-        focus_ambiente: document.getElementById("cfgAmbiente").value,
-        serie_nfce: Number(document.getElementById("cfgSerieNfce").value || 1),
-        faturamento_anterior_12m: Number(document.getElementById("cfgFatAnt").value || 0),
-      }),
+      body: JSON.stringify(payload),
     });
     state.storeSettings = st;
     applyStoreBranding(st);
@@ -2090,10 +2369,10 @@ function openEditUserModal(userId) {
         <div class="field">
           <label for="euPass">Nova senha (opcional)</label>
           <div class="password-wrap">
-            <input id="euPass" type="password" minlength="4" maxlength="120" placeholder="Manter senha atual" autocomplete="new-password" style="padding-right:70px;" />
+            <input id="euPass" type="password" minlength="8" maxlength="120" placeholder="Manter senha atual" autocomplete="new-password" style="padding-right:70px;" />
             <button type="button" class="password-toggle" id="btnToggleEuPass">mostrar</button>
           </div>
-          <span class="field-help">Preencha apenas se quiser redefinir a senha (mínimo 4 caracteres).</span>
+          <span class="field-help">Preencha apenas se quiser redefinir a senha (mínimo 8 caracteres).</span>
         </div>
         <div class="field">
           <label for="euRole">Perfil de acesso</label>
@@ -2137,8 +2416,8 @@ function openEditUserModal(userId) {
   document.getElementById("editUsrForm").addEventListener("submit", async (e) => {
     e.preventDefault();
     const newPass = document.getElementById("euPass").value;
-    if (newPass && newPass.length < 4) {
-      toast("A nova senha deve ter ao menos 4 caracteres.", "error");
+    if (newPass && newPass.length < 8) {
+      toast("A nova senha deve ter ao menos 8 caracteres.", "error");
       return;
     }
     const payload = {
@@ -2184,7 +2463,7 @@ function openNewUserModal() {
         <div class="field"><label>Nome</label><input id="nuNome" type="text" required /></div>
       </div>
       <div class="form-row">
-        <div class="field"><label>Senha</label><input id="nuPass" type="password" minlength="4" required /></div>
+        <div class="field"><label>Senha (mín. 8 caracteres)</label><input id="nuPass" type="password" minlength="8" autocomplete="new-password" required /></div>
         <div class="field"><label>Perfil</label><select id="nuRole" onchange="document.getElementById('nuCardWrap').classList.toggle('hidden', !['GERENTE','ADMIN'].includes(this.value))"><option value="OPERADOR">OPERADOR (Caixa)</option><option value="GERENTE">GERENTE (Operação + Compras/Notas)</option><option value="CONTADOR">CONTADOR (Fiscal, Compras e Empresa)</option><option value="ADMIN">ADMIN (Acesso total)</option></select></div>
       </div>
       <div id="nuCardWrap" class="field hidden" style="margin-bottom:10px;">
@@ -2428,7 +2707,7 @@ function openNcmClassifierModal() {
       <input id="ncmLookupInp" type="text" placeholder="Digite o NCM (ex.: 10063021 arroz, 22021000 refrigerante, 33072010 desodorante)..." style="flex:1;" />
       <button type="button" class="btn btn-primary" onclick="runNcmLookup()">Classificar</button>
     </div>
-    <div id="ncmLookupResult" class="muted">Informe um NCM de 4 a 8 dígitos para ver CSOSN/CST, PIS/COFINS e Reforma 2026 conforme o regime atual da loja.</div>`
+    <div id="ncmLookupResult" class="muted">Informe um NCM válido de 8 dígitos para ver CSOSN/CST, PIS/COFINS e Reforma 2026 conforme o regime atual da loja.</div>`
   );
   const inp = document.getElementById("ncmLookupInp");
   inp.focus();
@@ -2441,10 +2720,11 @@ async function runNcmLookup() {
   try {
     const r = await api(`/tributacao/classificar-ncm?ncm=${encodeURIComponent(ncm)}`);
     document.getElementById("ncmLookupResult").innerHTML = `
-      <div class="alert-box alert-info">
-        <strong>${escapeHtml(r.classificacao_nome)}</strong> (NCM ${escapeHtml(r.ncm_limpo || ncm)} · Regime ${escapeHtml(r.regime)})<br/>
+      <div class="alert-box ${r.requer_confirmacao_manual ? "alert-warn" : "alert-info"}">
+        <strong>${escapeHtml(r.label || r.classificacao_nome || r.categoria_fiscal)}</strong> (NCM ${escapeHtml(r.ncm_limpo || ncm)})<br/>
         <span>CSOSN/CST ICMS: <strong>${escapeHtml(r.csosn_cst)}</strong> · CFOP: <strong>${escapeHtml(r.cfop_padrao)}</strong> · PIS/COFINS CST: <strong>${escapeHtml(r.pis_cofins_cst)}</strong></span><br/>
         <span>ST: <strong>${r.st_recolhida ? "Sim" : "Não"}</strong> · Monofásico: <strong>${r.monofasico ? "Sim" : "Não"}</strong> · Alíquota Zero PIS/COFINS: <strong>${r.aliquota_zero_pis_cofins ? "Sim (Lei 10.925)" : "Não"}</strong> · IBS/CBS 2026: <strong>${escapeHtml(r.ibs_cbs_beneficio)}</strong></span>
+        ${r.aviso_ex_tarifario ? `<div style="margin-top:6px;"><strong>⚠ Atenção Ex tarifário:</strong> ${escapeHtml(r.aviso_ex_tarifario)}</div>` : ""}
         <div class="muted" style="margin-top:6px;">${escapeHtml(r.base_legal || "")}</div>
       </div>
     `;
@@ -2578,7 +2858,8 @@ async function loadFechamentoMesCard() {
         <button type="button" class="btn btn-primary btn-sm" onclick="submitFechamentoMes(true)">🔒 Fechar e travar mês</button>
         ${isClosed ? `<button type="button" class="btn btn-outline btn-sm" onclick="submitFechamentoMes(false)">🔓 Reabrir mês</button>` : ""}
       </div>
-      ${list.length ? `<div class="muted" style="font-size:11.5px;">Histórico: ${list.slice(0, 6).map((f) => `${String(f.mes).padStart(2,"0")}/${f.ano} (${f.fechado ? "🔒" : "🔓"})`).join(" · ")}</div>` : ""}
+      ${(current?.historico || []).length ? `<div class="muted" style="font-size:11px;margin-top:6px;"><strong>Trilha desta competência:</strong> ${current.historico.slice(0, 4).map((h) => `${escapeHtml(h.acao)} por ${escapeHtml(h.usuario)} (${fmtDateTime(h.ocorrido_em)})`).join(" · ")}</div>` : ""}
+      ${list.length ? `<div class="muted" style="font-size:11.5px;margin-top:4px;">Competências: ${list.slice(0, 6).map((f) => `${String(f.mes).padStart(2,"0")}/${f.ano} (${f.fechado ? "🔒" : "🔓"})`).join(" · ")}</div>` : ""}
     `;
   } catch (err) {
     box.innerHTML = `<div class="muted">${escapeHtml(err.message)}</div>`;

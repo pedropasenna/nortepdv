@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 
 from app.models.cash import Sale, SaleStatus
 from app.models.fiscal import FiscalDocument
-from app.models.product import Product, StockMovement, StockMovementType
+from app.models.product import Batch, BatchStatus, Product, StockMovement, StockMovementType
 from app.services.finance_service import get_livro_caixa
 from app.services.settings_service import get_or_create_store_settings
 
@@ -137,7 +137,7 @@ def build_monthly_accountant_zip(db: Session, *, ano: int, mes: int) -> tuple[by
 
 
 def calculate_inventory_book(db: Session, data_corte: date) -> dict[str, Any]:
-    """Calcula o Livro Registro de Inventário retroativo na data de corte (estoque a custo com NCM)."""
+    """Calcula o Livro Registro de Inventário retroativo na data de corte usando CUSTO MÉDIO HISTÓRICO e separando lotes vencidos."""
     dt_corte_fim = datetime.combine(data_corte, time.max)
 
     products = (
@@ -146,52 +146,99 @@ def calculate_inventory_book(db: Session, data_corte: date) -> dict[str, Any]:
         .order_by(Product.nome.asc())
         .all()
     )
-    later_movs = (
-        db.query(StockMovement)
-        .filter(StockMovement.data > dt_corte_fim)
-        .all()
-    )
-    # Calcula o delta líquido ocorrido DEPOIS da data de corte para desfazer e achar o saldo na data
+    all_movs = db.query(StockMovement).order_by(StockMovement.data.asc(), StockMovement.id.asc()).all()
+
     delta_after: dict[int, float] = {}
-    for m in later_movs:
-        if m.tipo in (StockMovementType.ENTRADA.value, StockMovementType.DEVOLUCAO.value):
-            d = abs(m.quantidade)
-        elif m.tipo in (StockMovementType.SAIDA_VENDA.value, StockMovementType.PERDA.value):
-            d = -abs(m.quantidade)
+    hist_cost_acc: dict[int, tuple[float, float]] = {}  # produto_id -> (soma_valor, soma_qtd) até data_corte
+    for m in all_movs:
+        if m.data > dt_corte_fim:
+            if m.tipo in (StockMovementType.ENTRADA.value, StockMovementType.DEVOLUCAO.value):
+                d = abs(m.quantidade)
+            elif m.tipo in (StockMovementType.SAIDA_VENDA.value, StockMovementType.PERDA.value):
+                d = -abs(m.quantidade)
+            else:
+                d = m.quantidade
+            delta_after[m.produto_id] = round(delta_after.get(m.produto_id, 0.0) + d, 4)
         else:
-            d = m.quantidade
-        delta_after[m.produto_id] = round(delta_after.get(m.produto_id, 0.0) + d, 4)
+            if m.tipo == StockMovementType.ENTRADA.value and m.quantidade > 0 and (m.custo_unitario or 0.0) > 0:
+                val_prev, qty_prev = hist_cost_acc.get(m.produto_id, (0.0, 0.0))
+                hist_cost_acc[m.produto_id] = (
+                    val_prev + (abs(m.quantidade) * float(m.custo_unitario)),
+                    qty_prev + abs(m.quantidade),
+                )
+
+    # Lotes vencidos na data de corte (separados do estoque regular)
+    all_batches = db.query(Batch).filter(Batch.quantidade > 0).all()
+    vencido_by_prod: dict[int, float] = {}
+    for b in all_batches:
+        if b.data_validade < data_corte or b.status == BatchStatus.DESCARTAR.value:
+            vencido_by_prod[b.produto_id] = round(vencido_by_prod.get(b.produto_id, 0.0) + float(b.quantidade), 4)
 
     itens: list[dict[str, Any]] = []
+    itens_vencidos: list[dict[str, Any]] = []
     valor_total_inventario = 0.0
+    valor_total_vencidos = 0.0
+
     for p in products:
         qtd_na_data = round(max(0.0, p.estoque_atual - delta_after.get(p.id, 0.0)), 4)
         if qtd_na_data <= 0:
             continue
-        custo_unit = round(p.custo_atual, 4)
-        valor_item = round(qtd_na_data * custo_unit, 2)
-        valor_total_inventario = round(valor_total_inventario + valor_item, 2)
-        itens.append(
-            {
-                "produto_id": p.id,
-                "codigo": p.codigo_interno or p.ean or str(p.id),
-                "nome": p.nome,
-                "ncm": p.ncm or "SEM NCM",
-                "unidade": p.unidade,
-                "quantidade": qtd_na_data,
-                "custo_unitario": custo_unit,
-                "valor_total": valor_item,
-            }
-        )
+        # Custo médio histórico ponderado das entradas até a data de corte (fallback: custo_atual)
+        if p.id in hist_cost_acc and hist_cost_acc[p.id][1] > 0:
+            custo_unit = round(hist_cost_acc[p.id][0] / hist_cost_acc[p.id][1], 4)
+            custo_origem = "HISTORICO"
+        else:
+            custo_unit = round(p.custo_atual, 4)
+            custo_origem = "ATUAL"
+
+        qtd_venc = min(qtd_na_data, vencido_by_prod.get(p.id, 0.0))
+        qtd_regular = round(max(0.0, qtd_na_data - qtd_venc), 4)
+
+        if qtd_regular > 0:
+            valor_item = round(qtd_regular * custo_unit, 2)
+            valor_total_inventario = round(valor_total_inventario + valor_item, 2)
+            itens.append(
+                {
+                    "produto_id": p.id,
+                    "codigo": p.codigo_interno or p.ean or str(p.id),
+                    "nome": p.nome,
+                    "ncm": p.ncm or "SEM NCM",
+                    "unidade": p.unidade,
+                    "quantidade": qtd_regular,
+                    "custo_unitario": custo_unit,
+                    "custo_origem": custo_origem,
+                    "valor_total": valor_item,
+                }
+            )
+        if qtd_venc > 0:
+            valor_v = round(qtd_venc * custo_unit, 2)
+            valor_total_vencidos = round(valor_total_vencidos + valor_v, 2)
+            itens_vencidos.append(
+                {
+                    "produto_id": p.id,
+                    "codigo": p.codigo_interno or p.ean or str(p.id),
+                    "nome": p.nome,
+                    "ncm": p.ncm or "SEM NCM",
+                    "unidade": p.unidade,
+                    "quantidade": qtd_venc,
+                    "custo_unitario": custo_unit,
+                    "valor_total": valor_v,
+                }
+            )
 
     st = get_or_create_store_settings(db)
     return {
         "data_corte": data_corte.isoformat(),
         "empresa": st.razao_social,
         "cnpj": st.cnpj,
+        "inscricao_estadual": st.inscricao_estadual or "ISENTO/N/I",
+        "endereco": st.endereco,
         "produtos_com_estoque": len(itens),
         "valor_total_inventario": valor_total_inventario,
+        "produtos_vencidos_separados": len(itens_vencidos),
+        "valor_total_vencidos": valor_total_vencidos,
         "itens": itens,
+        "itens_vencidos": itens_vencidos,
     }
 
 
@@ -214,18 +261,30 @@ def render_inventory_pdf(inv: dict[str, Any]) -> bytes:
     pdf.add_page()
 
     pdf.set_font("Helvetica", "B", 13)
-    pdf.cell(0, 7, _pdf_safe("LIVRO REGISTRO DE INVENTARIO (NortePDV)"), new_x="LMARGIN", new_y="NEXT", align="C")
+    pdf.cell(0, 7, _pdf_safe("LIVRO REGISTRO DE INVENTARIO — MODELO P7 (NortePDV)"), new_x="LMARGIN", new_y="NEXT", align="C")
     pdf.set_font("Helvetica", "", 9)
-    pdf.cell(0, 5, _pdf_safe(f"Empresa: {inv['empresa']} | CNPJ: {inv['cnpj']}"), new_x="LMARGIN", new_y="NEXT", align="C")
+    pdf.cell(0, 5, _pdf_safe(f"Empresa: {inv['empresa']} | CNPJ: {inv['cnpj']} | IE: {inv.get('inscricao_estadual', '-')}"), new_x="LMARGIN", new_y="NEXT", align="C")
     pdf.cell(
         0,
         5,
-        _pdf_safe(f"Data de corte: {inv['data_corte']} | Produtos com estoque: {inv['produtos_com_estoque']} | Total: R$ {inv['valor_total_inventario']:,.2f}"),
+        _pdf_safe(f"Data de corte: {inv['data_corte']} | Avaliacao: Custo Medio Historico | Itens regulares: {inv['produtos_com_estoque']} | Total: R$ {inv['valor_total_inventario']:,.2f}"),
         new_x="LMARGIN",
         new_y="NEXT",
         align="C",
     )
-    pdf.ln(4)
+    pdf.ln(3)
+    pdf.set_font("Helvetica", "B", 8.5)
+    pdf.cell(0, 5, _pdf_safe("TERMO DE ABERTURA"), new_x="LMARGIN", new_y="NEXT")
+    pdf.set_font("Helvetica", "", 8)
+    pdf.multi_cell(
+        0,
+        4.5,
+        _pdf_safe(
+            f"Este Livro Registro de Inventario destina-se ao arrolamento das mercadorias existentes em estoque da empresa "
+            f"{inv['empresa']}, CNPJ {inv['cnpj']}, na data-base de {inv['data_corte']}, avaliadas ao custo medio historico de aquisicao."
+        ),
+    )
+    pdf.ln(3)
 
     pdf.set_font("Helvetica", "B", 8)
     pdf.cell(24, 6, "Codigo", border=1)
@@ -248,7 +307,33 @@ def render_inventory_pdf(inv: dict[str, Any]) -> bytes:
 
     pdf.ln(3)
     pdf.set_font("Helvetica", "B", 10)
-    pdf.cell(0, 6, _pdf_safe(f"VALOR TOTAL DO INVENTARIO A CUSTO: R$ {inv['valor_total_inventario']:,.2f}"), align="R")
+    pdf.cell(0, 6, _pdf_safe(f"VALOR TOTAL DO INVENTARIO REGULAR (CUSTO HISTORICO): R$ {inv['valor_total_inventario']:,.2f}"), new_x="LMARGIN", new_y="NEXT", align="R")
+
+    if inv.get("itens_vencidos"):
+        pdf.ln(3)
+        pdf.set_font("Helvetica", "B", 9)
+        pdf.cell(0, 6, _pdf_safe(f"ITENS VENCIDOS / AGUARDANDO DESCARTE (SEPARADOS): R$ {inv.get('valor_total_vencidos', 0):,.2f}"), new_x="LMARGIN", new_y="NEXT")
+        pdf.set_font("Helvetica", "", 8)
+        for iv in inv["itens_vencidos"]:
+            pdf.cell(0, 5, _pdf_safe(f"- {iv['nome']} (NCM {iv['ncm']}): {iv['quantidade']:.2f} {iv['unidade']} x R$ {iv['custo_unitario']:.2f} = R$ {iv['valor_total']:.2f}"), new_x="LMARGIN", new_y="NEXT")
+
+    pdf.ln(5)
+    pdf.set_font("Helvetica", "B", 8.5)
+    pdf.cell(0, 5, _pdf_safe("TERMO DE ENCERRAMENTO"), new_x="LMARGIN", new_y="NEXT")
+    pdf.set_font("Helvetica", "", 8)
+    pdf.multi_cell(
+        0,
+        4.5,
+        _pdf_safe(
+            f"Encerra-se o presente Livro Registro de Inventario com {inv['produtos_com_estoque']} item(ns) regular(es) totalizando "
+            f"R$ {inv['valor_total_inventario']:,.2f} na data de {inv['data_corte']}. Declaramos a exatidao das quantidades e valores acima."
+        ),
+    )
+    pdf.ln(8)
+    pdf.cell(90, 5, "________________________________________", align="C")
+    pdf.cell(90, 5, "________________________________________", new_x="LMARGIN", new_y="NEXT", align="C")
+    pdf.cell(90, 5, _pdf_safe("Responsavel Legal / Administrador"), align="C")
+    pdf.cell(90, 5, _pdf_safe("Contador Responsavel (CRC)"), new_x="LMARGIN", new_y="NEXT", align="C")
     return bytes(pdf.output())
 
 

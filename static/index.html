@@ -119,16 +119,16 @@
         </div>
         <p class="login-lead">Entre com seu usuário identificado para registrar operações no caixa e na gestão.</p>
 
-        <form id="loginForm">
+        <form id="loginForm" autocomplete="off">
           <div class="field" style="margin-bottom:14px;">
             <label for="loginUsername">Usuário</label>
-            <input id="loginUsername" type="text" placeholder="Digite seu usuário" required autocomplete="username" />
+            <input id="loginUsername" type="text" placeholder="Digite seu usuário" required autocomplete="off" />
             <span class="field-help">Sem espaços e sem acentos.</span>
           </div>
           <div class="field" style="margin-bottom:18px;">
             <label for="loginPassword">Senha</label>
             <div class="password-wrap">
-              <input id="loginPassword" type="password" placeholder="••••••" required autocomplete="current-password" style="padding-right:70px;" />
+              <input id="loginPassword" type="password" placeholder="••••••" required autocomplete="new-password" style="padding-right:70px;" />
               <button type="button" class="password-toggle" id="btnTogglePassword">mostrar</button>
             </div>
           </div>
@@ -202,7 +202,7 @@
           <div>
             <div class="hub-key"><span class="kbd">2</span> Atalho de teclado</div>
             <h2>Gestão</h2>
-            <p>Conferir o painel com gráficos, cuidar do estoque, validade FEFO, importar NF-e, fechar DRE e baixar o pacote do contador.</p>
+            <p>Conferir o painel com gráficos, cuidar do estoque, controlar validade, importar NF-e, fechar DRE e baixar o pacote do contador.</p>
           </div>
           <div class="hub-card-cta">Abrir Gestão →</div>
         </button>
@@ -321,7 +321,7 @@
           </div>
           <div id="balcaoItemDetail">
             <div class="muted" style="padding:18px 0;text-align:center;">
-              O produto que você passar aparece aqui com preço, promoção FEFO, estoque disponível e situação fiscal.
+              O produto que você passar aparece aqui com preço, promoção de validade, estoque disponível e situação fiscal.
             </div>
           </div>
         </div>
@@ -368,10 +368,10 @@
       </div>
       <div class="drawer-body">
         <div class="btn-row">
-          <button type="button" class="btn btn-primary btn-sm" onclick="openCashModal()">Abrir Caixa</button>
-          <button type="button" class="btn btn-warning btn-sm" onclick="openMovementModal('suprimento')">Suprimento (+)</button>
-          <button type="button" class="btn btn-danger btn-sm" onclick="openMovementModal('sangria')">Sangria (−)</button>
-          <button type="button" class="btn btn-outline btn-sm" onclick="openCloseCashModal()">Fechamento Cego</button>
+          <button type="button" class="btn btn-primary btn-sm" id="btnDrawerAbrirCaixa" onclick="openCashModal()">Abrir Caixa</button>
+          <button type="button" class="btn btn-warning btn-sm" id="btnDrawerSuprimento" onclick="openMovementModal('suprimento')">Suprimento (+)</button>
+          <button type="button" class="btn btn-danger btn-sm" id="btnDrawerSangria" onclick="openMovementModal('sangria')">Sangria (−)</button>
+          <button type="button" class="btn btn-outline btn-sm" id="btnDrawerFecharCaixa" onclick="openCloseCashModal()">Fechamento Cego</button>
           <button type="button" class="btn btn-outline btn-sm" onclick="showDailyReportModal()">Relatório do Dia</button>
           <button type="button" class="btn btn-outline btn-sm" onclick="openOfflineQueueModal()">Fila Offline <span id="drawerOfflineCountBadge"></span></button>
         </div>
@@ -385,7 +385,7 @@
           <div class="table-wrap">
             <table>
               <thead>
-                <tr><th>#</th><th>Hora</th><th>Total</th><th>Status</th><th>Ações</th></tr>
+                <tr><th>#</th><th>Data / Hora</th><th>Total</th><th>Status</th><th>Ações</th></tr>
               </thead>
               <tbody id="drawerRecentSalesBody"></tbody>
             </table>
@@ -514,28 +514,28 @@
               <button type="button" class="theme-option" data-theme-select="emerald">
                 <span class="theme-opt-left">
                   <span class="theme-opt-name">Esmeralda (Padrão)</span>
-                  <span class="theme-opt-desc">Opção 5 · Claro · Esmeralda &amp; Menta</span>
+                  <span class="theme-opt-desc">Claro · Esmeralda &amp; Menta (Padrão)</span>
                 </span>
                 <span class="theme-dots"><span style="background:#003B2F"></span><span style="background:#C8F2E4"></span><span style="background:#F21D24"></span></span>
               </button>
               <button type="button" class="theme-option" data-theme-select="frost">
                 <span class="theme-opt-left">
                   <span class="theme-opt-name">Frost Lime</span>
-                  <span class="theme-opt-desc">Opção 7 · Claro · Preto &amp; Neon Lime</span>
+                  <span class="theme-opt-desc">Claro · Preto &amp; Verde Lima</span>
                 </span>
                 <span class="theme-dots"><span style="background:#050606"></span><span style="background:#F5F3EF"></span><span style="background:#C8FF00"></span></span>
               </button>
               <button type="button" class="theme-option" data-theme-select="cobalt">
                 <span class="theme-opt-left">
                   <span class="theme-opt-name">Cobalt Dark</span>
-                  <span class="theme-opt-desc">Opção 1 · Escuro · Cobalto &amp; Acid Lime</span>
+                  <span class="theme-opt-desc">Escuro · Cobalto &amp; Lima</span>
                 </span>
                 <span class="theme-dots"><span style="background:#030407"></span><span style="background:#1558C9"></span><span style="background:#D4FF24"></span></span>
               </button>
               <button type="button" class="theme-option" data-theme-select="turquoise">
                 <span class="theme-opt-left">
                   <span class="theme-opt-name">Turquesa Dark</span>
-                  <span class="theme-opt-desc">Opção 4 · Escuro · Turquesa &amp; Ocre</span>
+                  <span class="theme-opt-desc">Escuro · Turquesa &amp; Ocre</span>
                 </span>
                 <span class="theme-dots"><span style="background:#000000"></span><span style="background:#13C4C2"></span><span style="background:#D4A017"></span></span>
               </button>
@@ -682,7 +682,7 @@
             <div class="card-header">
               <div>
                 <div class="card-title">Produtos</div>
-                <div class="card-subtitle" id="produtosCountSubtitle">A margem bruta já vem calculada em cada linha.</div>
+                <div class="card-subtitle" id="produtosCountSubtitle">Clique em qualquer produto ou em Editar para alterar preço, NCM, CEST ou grupo fiscal.</div>
               </div>
               <button type="button" class="btn btn-primary btn-sm" onclick="openNewProductModal()">+ Novo produto</button>
             </div>
@@ -697,7 +697,7 @@
             <div class="table-wrap">
               <table>
                 <thead>
-                  <tr><th>Produto</th><th>Tipo</th><th>Custo</th><th>Preço</th><th>Margem</th><th>Estoque</th><th>Situação</th><th>Ações</th></tr>
+                  <tr><th>Produto</th><th>Tipo</th><th>Custo</th><th>Preço</th><th>Margem / Markup</th><th>Estoque disp.</th><th>Situação</th><th>Ações</th></tr>
                 </thead>
                 <tbody id="produtosBody"></tbody>
               </table>
@@ -754,13 +754,13 @@
                   <button type="button" class="pill-tab active" data-vwin="0" onclick="loadValidade(null)">Regra da loja</button>
                   <button type="button" class="pill-tab" data-vwin="30" onclick="loadValidade(30)">30 dias</button>
                 </div>
-                <button type="button" class="btn btn-primary btn-sm" onclick="runCheckExpiryNow()">Rodar check_expiry()</button>
+                <button type="button" class="btn btn-primary btn-sm" onclick="runCheckExpiryNow()">↻ Atualizar validade</button>
               </div>
             </div>
             <div class="table-wrap">
               <table>
                 <thead>
-                  <tr><th>Produto / Lote</th><th>Tipo</th><th>Vencimento</th><th>No lote</th><th>Giro / Sobra est.</th><th>Custo</th><th>Preço hoje</th><th>Promoção / Ação</th><th>Volta est.</th><th>Fazer</th></tr>
+                  <tr><th>Produto &amp; Lote</th><th>Vencimento</th><th>Saldo</th><th>Em risco</th><th>Situação &amp; Giro</th><th>Preço</th><th>Ação sugerida</th></tr>
                 </thead>
                 <tbody id="validadeBody"></tbody>
               </table>
@@ -876,6 +876,7 @@
         <section id="tab-financeiro" class="tab-panel">
           <div class="pill-tabs" id="finSubTabs" style="margin-bottom:14px;">
             <button type="button" class="pill-tab active" data-fsub="dre" onclick="switchFinSub('dre')">DRE Único</button>
+            <button type="button" class="pill-tab" data-fsub="livrocaixa" onclick="switchFinSub('livrocaixa')">Livro Caixa</button>
             <button type="button" class="pill-tab" data-fsub="folha" onclick="switchFinSub('folha')">Funcionários &amp; Folha</button>
             <button type="button" class="pill-tab" data-fsub="contas" onclick="switchFinSub('contas')">Contas a Pagar</button>
             <button type="button" class="pill-tab" data-fsub="despesas" onclick="switchFinSub('despesas')">Despesas</button>
@@ -886,8 +887,8 @@
             <div class="card">
               <div class="card-header">
                 <div>
-                  <div class="card-title">DRE Único — Demonstração do Resultado do Exercício</div>
-                  <div class="card-subtitle">Receita, CMV real, folha com encargos/provisões, perdas de validade, impostos por CST e lucro distribuível.</div>
+                  <div class="card-title">DRE — Demonstração do Resultado do Exercício</div>
+                  <div class="card-subtitle">Formato contábil em cascata: Receita Bruta → Receita Líquida → CMV → Lucro Bruto → Despesas, Folha e Perdas → Lucro Líquido.</div>
                 </div>
                 <div class="btn-row">
                   <input id="dreYear" type="number" style="width:90px;" />
@@ -895,9 +896,35 @@
                   <button type="button" class="btn btn-primary btn-sm" onclick="loadDre()">Calcular DRE</button>
                 </div>
               </div>
+              <div id="drePartialBanner" style="margin-bottom:12px;"></div>
               <div id="dreKpis" class="grid-4" style="margin-bottom:14px;"></div>
               <div id="dreDetailsBox" style="margin-bottom:14px;"></div>
               <div id="dreCategories"></div>
+            </div>
+          </div>
+
+          <div id="fin-livrocaixa" class="hidden">
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <div class="card-title">Livro Caixa (Caixa Físico vs. Bancos &amp; Recebíveis)</div>
+                  <div class="card-subtitle">Separa dinheiro em gaveta de PIX/Cartão. Sangrias aparecem como transferência interna (sem distorcer o resultado).</div>
+                </div>
+                <div class="btn-row">
+                  <input id="lcInicio" type="date" style="width:150px;" />
+                  <input id="lcFim" type="date" style="width:150px;" />
+                  <button type="button" class="btn btn-primary btn-sm" onclick="loadLivroCaixa()">Consultar</button>
+                  <button type="button" class="btn btn-outline btn-sm" onclick="downloadLivroCaixa('pdf')">⬇ PDF</button>
+                  <button type="button" class="btn btn-outline btn-sm" onclick="downloadLivroCaixa('csv')">⬇ CSV</button>
+                </div>
+              </div>
+              <div id="lcKpis" class="grid-4" style="margin-bottom:12px;"></div>
+              <div class="table-wrap">
+                <table>
+                  <thead><tr><th>Data</th><th>Conta</th><th>Tipo</th><th>Descrição</th><th>Valor</th><th>Saldo Consolidado</th></tr></thead>
+                  <tbody id="lcBody"></tbody>
+                </table>
+              </div>
             </div>
           </div>
 
@@ -982,15 +1009,22 @@
           </div>
         </section>
 
-        <!-- 9. TRIBUTAÇÃO (GRUPOS FISCAIS + MOTOR DE IMPOSTOS) -->
+        <!-- 9. TRIBUTAÇÃO (EM 4 SUB-ABAS ORGANIZADAS) -->
         <section id="tab-tributacao" class="tab-panel">
-          <div id="tribKpis" class="grid-3" style="margin-bottom:16px;"></div>
+          <div id="tribKpis" class="grid-3" style="margin-bottom:14px;"></div>
 
-          <div class="card">
+          <div class="pill-tabs" id="tribSubTabs" style="margin-bottom:14px;">
+            <button type="button" class="pill-tab active" data-tsub="grupos" onclick="switchTribSub('grupos')">Grupos Fiscais</button>
+            <button type="button" class="pill-tab" data-tsub="apuracao" onclick="switchTribSub('apuracao')">Apuração Mensal &amp; RBT12</button>
+            <button type="button" class="pill-tab" data-tsub="simulador" onclick="switchTribSub('simulador')">Simulador R$ 100</button>
+            <button type="button" class="pill-tab" data-tsub="comparativo" onclick="switchTribSub('comparativo')">Comparativo de Regimes</button>
+          </div>
+
+          <div id="trib-grupos" class="card">
             <div class="card-header">
               <div>
                 <div class="card-title">Grupos fiscais dos produtos</div>
-                <div class="card-subtitle">Define CSOSN/CST, ICMS-ST e PIS/COFINS monofásico para evitar pagamento duplicado de imposto no Simples Nacional.</div>
+                <div class="card-subtitle">Define CSOSN/CST, ICMS-ST e PIS/COFINS monofásico para evitar pagamento duplicado de imposto.</div>
               </div>
               <div class="btn-row">
                 <button type="button" class="btn btn-outline btn-sm" onclick="syncGroupsToRegime()">↻ Sincronizar ao regime</button>
@@ -1008,13 +1042,14 @@
             <div id="fiscalGroupsList"></div>
           </div>
 
-          <div class="card">
+          <div id="trib-apuracao" class="card hidden">
             <div class="card-header">
               <div>
-                <div class="card-title">Apuração Mensal/Trimestral por CST &amp; Calendário de Guias</div>
-                <div class="card-subtitle">Separa vendas tributadas, monofásicas (CST 04), cesta básica alíquota zero (CST 06), ICMS-ST, Tema 69 STF, IBS/CBS 2026 e teto MEI/Simples.</div>
+                <div class="card-title">Apuração Mensal/Trimestral por CST &amp; RBT12 Móvel</div>
+                <div class="card-subtitle">Janela móvel dos 12 meses anteriores (LC 123), repartição oficial por faixa, segregação ST/monofásico/alíquota zero e calendário de guias.</div>
               </div>
               <div class="btn-row">
+                <button type="button" class="btn btn-outline btn-sm" onclick="openHistoricalRevenueModal()">📅 Receita histórica 12m</button>
                 <input id="apurYear" type="number" style="width:86px;" />
                 <input id="apurMonth" type="number" min="1" max="12" style="width:66px;" />
                 <button type="button" class="btn btn-primary btn-sm" onclick="loadApuracaoMensal()">Apurar mês</button>
@@ -1023,11 +1058,11 @@
             <div id="apuracaoBox"></div>
           </div>
 
-          <div class="card">
+          <div id="trib-simulador" class="card hidden">
             <div class="card-header">
               <div>
                 <div class="card-title">Simulação: Imposto em uma venda de R$ 100 por produto</div>
-                <div class="card-subtitle">Veja exatamente quais tributos incidem (ICMS, PIS/COFINS, DAS, IBS/CBS 2026) conforme o NCM e grupo fiscal do item.</div>
+                <div class="card-subtitle">Usa a mesma alíquota efetiva da apuração mensal e o NCM/grupo fiscal do item.</div>
               </div>
               <div class="btn-row">
                 <select id="simProd100Select" style="min-width:260px;"></select>
@@ -1037,11 +1072,11 @@
             <div id="simProd100Result"></div>
           </div>
 
-          <div class="card">
+          <div id="trib-comparativo" class="card hidden">
             <div class="card-header">
               <div>
-                <div class="card-title">Motor de Impostos &amp; Comparativo de Regimes</div>
-                <div class="card-subtitle">Simule e compare MEI, Simples Nacional (Anexos I–V), Lucro Presumido e Lucro Real com memória de cálculo.</div>
+                <div class="card-title">Comparativo de Regimes Tributários (Base Equivalente)</div>
+                <div class="card-subtitle">Compara MEI, Simples Nacional, Lucro Presumido e Lucro Real incluindo ICMS líquido, INSS patronal/RAT/Terceiros (27,8%) e mix da loja.</div>
               </div>
             </div>
             <div class="form-row">
@@ -1049,7 +1084,9 @@
               <div class="field"><label>Faturamento 12m (RBT12)</label><input id="taxRbt12" type="number" step="0.01" value="540000" /></div>
               <div class="field"><label>Anexo Simples</label><select id="taxAnexo"><option value="I">Anexo I (Comércio)</option><option value="II">Anexo II (Indústria)</option><option value="III">Anexo III (Serviços)</option><option value="IV">Anexo IV</option><option value="V">Anexo V</option></select></div>
               <div class="field"><label>Despesas Dedutíveis (Real)</label><input id="taxDespesas" type="number" step="0.01" value="32000" /></div>
-              <div class="field"><label>Créditos PIS/COFINS (Real)</label><input id="taxCreditos" type="number" step="0.01" value="1800" /></div>
+              <div class="field"><label>Compras c/ Crédito PIS/COFINS (R$)</label><input id="taxCreditos" type="number" step="0.01" value="25000" /><span class="field-help">Calcula automaticamente 9,25% de crédito sobre as compras.</span></div>
+              <div class="field"><label>Folha Mensal Bruta (R$)</label><input id="taxFolha" type="number" step="0.01" placeholder="Auto (da Folha)" /><span class="field-help">Base para INSS patronal (27,8%) no Presumido/Real.</span></div>
+              <div class="field"><label>ICMS Líquido Est. (%)</label><input id="taxIcmsPct" type="number" step="0.5" value="6" /></div>
             </div>
             <button type="button" class="btn btn-primary btn-sm" onclick="runTaxComparison()">Comparar 4 Regimes Tributários</button>
             <div id="taxResultBox" style="margin-top:14px;"></div>
@@ -1119,23 +1156,10 @@
           <div class="card">
             <div class="card-header">
               <div>
-                <div class="card-title">Livro Caixa (com saldo transportado do mês anterior)</div>
-                <div class="card-subtitle">Entradas de vendas, suprimentos, sangrias e pagamentos de contas em ordem cronológica.</div>
+                <div class="card-title">Livro Caixa (Caixa Físico e Bancos)</div>
+                <div class="card-subtitle">O Livro Caixa agora fica organizado dentro de <strong>Financeiro &amp; DRE → Livro Caixa</strong> com separação de dinheiro e bancos/PIX.</div>
               </div>
-              <div class="btn-row">
-                <input id="lcInicio" type="date" style="width:150px;" />
-                <input id="lcFim" type="date" style="width:150px;" />
-                <button type="button" class="btn btn-primary btn-sm" onclick="loadLivroCaixa()">Consultar</button>
-                <button type="button" class="btn btn-outline btn-sm" onclick="downloadLivroCaixa('pdf')">⬇ PDF</button>
-                <button type="button" class="btn btn-outline btn-sm" onclick="downloadLivroCaixa('csv')">⬇ CSV</button>
-              </div>
-            </div>
-            <div id="lcKpis" class="grid-4" style="margin-bottom:12px;"></div>
-            <div class="table-wrap">
-              <table>
-                <thead><tr><th>Data</th><th>Tipo</th><th>Origem</th><th>Descrição</th><th>Valor</th><th>Saldo Acumulado</th></tr></thead>
-                <tbody id="lcBody"></tbody>
-              </table>
+              <button type="button" class="btn btn-primary btn-sm" onclick="openLivroCaixaShortcut()">Abrir Livro Caixa →</button>
             </div>
           </div>
         </section>
@@ -1183,7 +1207,33 @@
                 <div class="field"><label>Série NFC-e</label><input id="cfgSerieNfce" type="number" min="1" /></div>
                 <div class="field"><label>Faturamento 12m anterior (R$)</label><input id="cfgFatAnt" type="number" step="0.01" min="0" /></div>
               </div>
-              <button type="submit" class="btn btn-primary">Gravar dados da empresa e fiscal</button>
+              <div class="form-row">
+                <div class="field"><label>ID CSC (QR Code NFC-e)</label><input id="cfgCscId" type="text" placeholder="Ex: 000001" /></div>
+                <div class="field"><label>Token CSC (SEFAZ)</label><input id="cfgCscToken" type="password" placeholder="Código CSC da SEFAZ" autocomplete="new-password" /></div>
+                <div class="field"><label>Opção IBS/CBS 2027 (Simples)</label><select id="cfgOpcao2027"><option value="NAO_OPTANTE">Manter no Simples Nacional</option><option value="REGIME_REGULAR_2027">Optante pelo regime regular IBS/CBS</option><option value="EM_ANALISE">Em análise com o contador</option></select></div>
+              </div>
+              <div class="btn-row">
+                <button type="submit" class="btn btn-primary">Gravar dados da empresa e fiscal</button>
+                <button type="button" class="btn btn-outline" onclick="openHistoricalRevenueModal()">📅 Preencher receita mês a mês (RBT12)</button>
+              </div>
+            </form>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <div class="card-title">Certificado Digital A1 (.pfx / .p12)</div>
+                <div class="card-subtitle">Envie o arquivo do certificado A1 da loja e a senha pela tela para assinar NFC-e e NF-e.</div>
+              </div>
+              <span id="certStatusBadge" class="badge badge-gray">Modo simulador</span>
+            </div>
+            <form id="certUploadForm" onsubmit="uploadCertificadoA1(event)">
+              <div class="form-row">
+                <div class="field"><label>Arquivo do Certificado (.pfx ou .p12)</label><input id="certFileInput" type="file" accept=".pfx,.p12" required /></div>
+                <div class="field"><label>Senha do Certificado</label><input id="certPassInput" type="password" placeholder="Senha do A1" required autocomplete="new-password" /></div>
+                <div class="field"><label>Validade (opcional)</label><input id="certValInput" type="date" /></div>
+              </div>
+              <button type="submit" class="btn btn-primary btn-sm">Enviar certificado A1</button>
             </form>
           </div>
         </section>
@@ -1200,9 +1250,9 @@
             <form id="lojaRulesForm">
               <div class="form-row">
                 <div class="field">
-                  <label>Margem padrão na entrada de NF-e (%)</label>
+                  <label>Margem de lucro padrão sobre a venda (%)</label>
                   <input id="ruleMargem" type="number" step="0.5" min="0" />
-                  <span class="field-help">Sugerida automaticamente para produtos novos na entrada de nota.</span>
+                  <span class="field-help">Margem real = (Venda − Custo) ÷ Venda. Usada para sugerir preço na entrada de nota.</span>
                 </div>
                 <div class="field">
                   <label>Aviso de validade (dias antes)</label>
@@ -1251,11 +1301,11 @@
             <div class="card">
               <div class="card-header">
                 <div>
-                  <div class="card-title">Backup local do banco SQLite</div>
-                  <div class="card-subtitle">Cópia segura online (`sqlite3.backup`) gravada em `data/backups/` com data e hora.</div>
+                  <div class="card-title">Cópia de segurança dos dados</div>
+                  <div class="card-subtitle">Guarda uma cópia completa do banco de dados da loja com data e hora para proteção contra falhas.</div>
                 </div>
               </div>
-              <button type="button" class="btn btn-success" onclick="runSqliteBackup()">⤓ Criar backup agora</button>
+              <button type="button" class="btn btn-success" onclick="runSqliteBackup()">⤓ Guardar uma cópia dos dados agora</button>
               <div id="backupResultBox" style="margin-top:12px;"></div>
             </div>
           </div>
