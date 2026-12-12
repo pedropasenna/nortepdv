@@ -92,3 +92,16 @@ def is_valid_cest(cest: str | None) -> bool:
         return False
     digits = only_digits(raw)
     return len(digits) == 7 and digits != "0000000"
+
+
+def reject_null_for_not_null_columns(model_cls, updates: dict) -> None:
+    """Rejeita com HTTP 422 qualquer coluna NOT NULL enviada explicitamente como None em rotas PUT."""
+    from fastapi import HTTPException
+
+    for col in model_cls.__table__.columns:
+        if not col.nullable and not col.primary_key:
+            if col.name in updates and updates[col.name] is None:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"O campo '{col.name}' é obrigatório e não pode ser nulo.",
+                )

@@ -136,8 +136,13 @@ def close_cash_session_blind(
     user: User,
     sessao_id: int | None = None,
     confirmar_diferenca: bool = False,
+    manager_username: str | None = None,
+    manager_password: str | None = None,
+    manager_card_code: str | None = None,
+    manager_pin: str | None = None,
+    manager_auth_tokens: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Fechamento cego real: operador informa valor contado; diferenças relevantes pedem recontagem e o esperado fica oculto ao operador."""
+    """Fechamento cego real: operador informa valor contado; diferenças acima do limite pedem recontagem e exigem gerente."""
     session = get_open_session(db, sessao_id=sessao_id)
     is_manager = user_has_permission(user, "GESTAO_OPERACAO")
     if not is_manager and session.operador != user.username:
@@ -170,21 +175,98 @@ def close_cash_session_blind(
     valor_esperado, vendas_dinheiro, total_suprimentos, total_sangrias = compute_session_physical_cash(db, session)
     diferenca = round(valor_contado - valor_esperado, 2)
 
-    if (
-        not is_manager
-        and not confirmar_diferenca
-        and not bool(getattr(session, "recontagem_solicitada", False))
-        and abs(diferenca) > BLIND_CLOSE_RECOUNT_LIMIT
-    ):
-        session.recontagem_solicitada = True
-        db.commit()
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=(
-                "Divergência relevante detectada na conferência do caixa. "
-                "Reconte o dinheiro físico e confirme novamente o fechamento."
-            ),
+    autorizado_por_fechamento: str | None = None
+    recontagem_previa = bool(getattr(session, "recontagem_solicitada", False))
+    precisa_trava_cego = (not is_manager) and (abs(diferenca) > BLIND_CLOSE_RECOUNT_LIMIT or recontagem_previa)
+    if precisa_trava_cego:
+        # 1ª tentativa sem confirmação e sem recontagem prévia: pede recontagem (HTTP 409) e registra trilha
+        if not confirmar_diferenca and not recontagem_previa:
+            session.recontagem_solicitada = True
+            log_audit(
+                db,
+                acao="FECHAMENTO_CEGO_RECONTAGEM",
+                detalhes={
+                    "sessao_id": session.id,
+                    "operador": session.operador,
+                    "valor_contado": round(valor_contado, 2),
+                },
+                user_id=user.id,
+                username=user.username,
+            )
+            db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    "Divergência relevante detectada na conferência do caixa. "
+                    "Reconte o dinheiro físico; após a recontagem, a autorização do gerente é obrigatória para concluir."
+                ),
+            )
+        # Após recontagem (independente do novo valor_contado — elimina oráculo de R$ 50) ou tentativa confirmada > R$ 50:
+        # Persiste recontagem_solicitada=True ANTES de validar credencial de gerente, fechando o oráculo mesmo via token/senha fictícios
+        if not session.recontagem_solicitada:
+            session.recontagem_solicitada = True
+            db.commit()
+        has_mgr_cred = bool(
+            (manager_card_code and manager_card_code.strip())
+            or (manager_username and manager_password)
+            or (manager_auth_tokens and len(manager_auth_tokens) > 0)
         )
+        if not has_mgr_cred:
+            log_audit(
+                db,
+                acao="FECHAMENTO_CEGO_BLOQUEADO",
+                detalhes={
+                    "sessao_id": session.id,
+                    "operador": session.operador,
+                    "valor_contado": round(valor_contado, 2),
+                    "recontagem_previa": recontagem_previa,
+                },
+                user_id=user.id,
+                username=user.username,
+            )
+            db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=(
+                    "Fechamento cego requer autorização do gerente (crachá ou login e senha) para concluir após divergência."
+                ),
+            )
+        try:
+            if manager_auth_tokens:
+                grants = consume_manager_auth_tokens(
+                    db,
+                    requester=user,
+                    permission="GESTAO_OPERACAO",
+                    tokens=manager_auth_tokens,
+                    required_count=1,
+                )
+                autorizado_por_fechamento = grants[0].manager_username
+            else:
+                autorizado_por_fechamento = verify_permission(
+                    db,
+                    user,
+                    "GESTAO_OPERACAO",
+                    manager_username=manager_username,
+                    manager_password=manager_password,
+                    manager_card_code=manager_card_code,
+                    manager_pin=manager_pin,
+                )
+        except HTTPException:
+            log_audit(
+                db,
+                acao="FECHAMENTO_CEGO_BLOQUEADO",
+                detalhes={
+                    "sessao_id": session.id,
+                    "operador": session.operador,
+                    "valor_contado": round(valor_contado, 2),
+                    "recontagem_previa": True,
+                    "motivo": "Autorização de gerente inválida",
+                },
+                user_id=user.id,
+                username=user.username,
+            )
+            db.commit()
+            raise
 
     session.fechamento = datetime.now()
     session.valor_contado = round(valor_contado, 2)
@@ -207,9 +289,11 @@ def close_cash_session_blind(
             "diferenca": diferenca,
             "total_vendas": total_vendas,
             "quantidade_vendas": len(concluded_sales),
+            "divergencia_acima_limite": abs(diferenca) > BLIND_CLOSE_RECOUNT_LIMIT,
         },
         user_id=user.id,
         username=user.username,
+        autorizado_por=autorizado_por_fechamento,
     )
     db.commit()
     db.refresh(session)
@@ -406,6 +490,25 @@ def create_sale(
             product = _get_or_create_diverso_product(db)
             preco_unit = round(float(item_in.preco_unitario), 2)
             desc_avulsa = item_in.descricao_avulsa.strip()
+            ncm_av = None
+            if item_in.ncm_avulso and str(item_in.ncm_avulso).strip():
+                from app.validators import is_valid_ncm, only_digits as _only_digits
+
+                if not is_valid_ncm(item_in.ncm_avulso):
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=f"NCM inválido ('{item_in.ncm_avulso}') no item avulso '{desc_avulsa}'. Informe 8 dígitos válidos.",
+                    )
+                ncm_av = _only_digits(item_in.ncm_avulso)
+            fg_av = item_in.fiscal_group_id_avulso
+            if fg_av is not None:
+                from app.models.settings import FiscalGroup
+
+                if db.query(FiscalGroup).filter(FiscalGroup.id == fg_av).first() is None:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=f"Grupo fiscal #{fg_av} não encontrado para item avulso.",
+                    )
             can_view_cost = user_has_permission(user, "VISUALIZAR_CUSTO")
             if item_in.custo_unitario_avulso is not None and not can_view_cost:
                 raise HTTPException(
@@ -437,6 +540,8 @@ def create_sale(
                     "custo_unitario": custo_est,
                     "desconto_item": round(float(item_in.desconto_item), 2),
                     "descricao_avulsa": desc_avulsa,
+                    "ncm_avulso": ncm_av,
+                    "fiscal_group_id_avulso": fg_av,
                     "skip_stock": True,
                 }
             )
@@ -456,6 +561,8 @@ def create_sale(
 
         skip_stock = product.codigo_interno == "__DIVERSO__"
         desc_avulsa = item_in.descricao_avulsa.strip() if item_in.descricao_avulsa else None
+        ncm_av_branch: str | None = None
+        fg_av_branch: int | None = None
 
         if skip_stock:
             if item_in.preco_unitario is None or item_in.preco_unitario <= 0:
@@ -463,6 +570,24 @@ def create_sale(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="Informe preco_unitario > 0 para Produto Diverso.",
                 )
+            if item_in.ncm_avulso is not None and str(item_in.ncm_avulso).strip():
+                from app.validators import is_valid_ncm as _is_valid_ncm, only_digits as _only_digits
+
+                if not _is_valid_ncm(item_in.ncm_avulso):
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="NCM do item avulso inválido: informe 8 dígitos numéricos.",
+                    )
+                ncm_av_branch = _only_digits(item_in.ncm_avulso)
+            if item_in.fiscal_group_id_avulso is not None:
+                from app.models.settings import FiscalGroup
+
+                if db.query(FiscalGroup).filter(FiscalGroup.id == item_in.fiscal_group_id_avulso).first() is None:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=f"Grupo fiscal #{item_in.fiscal_group_id_avulso} não encontrado para item avulso.",
+                    )
+                fg_av_branch = item_in.fiscal_group_id_avulso
             preco_unit = round(float(item_in.preco_unitario), 2)
             can_view_cost = user_has_permission(user, "VISUALIZAR_CUSTO")
             if item_in.custo_unitario_avulso is not None and not can_view_cost:
@@ -545,6 +670,8 @@ def create_sale(
                     "custo_unitario": alloc["custo_unitario"],
                     "desconto_item": round(desc_lote, 2),
                     "descricao_avulsa": desc_avulsa,
+                    "ncm_avulso": ncm_av_branch,
+                    "fiscal_group_id_avulso": fg_av_branch,
                     "skip_stock": skip_stock,
                     "promocao_lote": alloc.get("promocao_lote", False),
                 }
@@ -585,6 +712,7 @@ def create_sale(
                 payload.manager_username,
                 payload.manager_password,
                 payload.manager_card_code,
+                manager_pin=payload.manager_pin,
             )
             auth_methods = ["CARTAO" if (payload.manager_card_code and payload.manager_card_code.strip()) else "SENHA"]
         elif total_discounts_count > 1:
@@ -706,6 +834,8 @@ def create_sale(
                 sale_id=sale.id,
                 produto_id=product.id,
                 descricao_avulsa=line["descricao_avulsa"],
+                ncm_avulso=line.get("ncm_avulso"),
+                fiscal_group_id_avulso=line.get("fiscal_group_id_avulso"),
                 batch_id=batch_id,
                 quantidade=qty,
                 preco_unitario=line["preco_unitario"],
@@ -850,7 +980,7 @@ def _restore_item_fefo_batches(
     )
 
 
-def _assert_can_cancel_sale(db: Session, sale: Sale, user: User) -> None:
+def _assert_can_cancel_sale(db: Session, sale: Sale, user: User, *, allow_fiscal_role: bool = False) -> None:
     """Valida trava de período contábil e restrição de sessão aberta para operador."""
     from app.services.payroll_service import assert_period_open
 
@@ -859,7 +989,10 @@ def _assert_can_cancel_sale(db: Session, sale: Sale, user: User) -> None:
         sale.data.date(),
         "cancelamento retroativo de venda (registre estorno/devolução na competência corrente)",
     )
-    if not user_has_permission(user, "GESTAO_OPERACAO"):
+    has_elevated = user_has_permission(user, "GESTAO_OPERACAO") or (
+        allow_fiscal_role and user_has_permission(user, "NOTAS_FISCAIS")
+    )
+    if not has_elevated:
         sess = db.query(CashSession).filter(CashSession.id == sale.sessao_id).first()
         if (
             sess is None
@@ -892,7 +1025,7 @@ def cancel_sale(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Venda não encontrada.")
     if sale.status == SaleStatus.CANCELADA.value:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Venda já está cancelada.")
-    _assert_can_cancel_sale(db, sale, user)
+    _assert_can_cancel_sale(db, sale, user, allow_fiscal_role=skip_fiscal_check)
 
     if not skip_fiscal_check:
         from app.models.fiscal import FiscalDocStatus, FiscalDocument
@@ -1320,8 +1453,16 @@ def get_registers_panel(db: Session, target_date: date | None = None) -> dict[st
     }
 
 
+def _check_ean13_digit(digits: str) -> tuple[bool, int, int]:
+    """Valida dígito verificador EAN-13 (módulo 10)."""
+    soma = sum(int(digits[i]) * (1 if i % 2 == 0 else 3) for i in range(12))
+    esperado = (10 - (soma % 10)) % 10
+    lido = int(digits[12])
+    return esperado == lido, esperado, lido
+
+
 def parse_scale_barcode(db: Session, codigo: str) -> dict[str, Any] | None:
-    """Interpreta etiqueta de balança padrão brasileiro (EAN-13 começando com '2').
+    """Interpreta etiqueta de balança padrão brasileiro (EAN-13 começando com '2') com validação de dígito verificador e estoque.
 
     Formatos suportados (13 dígitos):
     - 2 + CCCCC (5 dígitos código balança) + PPPPP (5 dígitos peso em gramas ou preço em centavos) + D
@@ -1333,18 +1474,33 @@ def parse_scale_barcode(db: Session, codigo: str) -> dict[str, Any] | None:
     if len(digits) != 13 or not digits.startswith("2"):
         return None
 
-    # Tenta localizar o produto por codigo_balanca ou codigo_interno usando fatias comuns de 6, 5 ou 4 dígitos
+    digito_ok, dig_esperado, dig_lido = _check_ean13_digit(digits)
+    if not digito_ok:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"Etiqueta de balança inválida: dígito verificador EAN-13 incorreto "
+                f"(esperado {dig_esperado}, lido {dig_lido}). Passe a etiqueta novamente ou confira o código."
+            ),
+        )
+
+    # Tenta localizar o produto por codigo_balanca ou codigo_interno usando fatias comuns (prefixos 20/21 e 2+PLU)
     candidates: list[tuple[str, str]] = [
-        (digits[1:7], digits[7:12]),  # 1 + 6 + 5 + 1
-        (digits[1:6], digits[7:12]),  # 1 + 5 + 1 + 5 + 1 (padrão Toledo/Filizola)
-        (digits[1:5], digits[7:12]),  # 1 + 4 + 2 + 5 + 1
-        (digits[1:6], digits[6:11]),  # 1 + 5 + 5 + 2
-        (digits[1:5], digits[6:11]),  # 1 + 4 + 1 + 5 + 2
+        (digits[2:7], digits[7:12]),  # 20/21 + 5 PLU + 5 valor/peso + 1 DV
+        (digits[2:6], digits[7:12]),  # 20/21 + 4 PLU + 1 pad + 5 valor/peso + 1 DV
+        (digits[1:7], digits[7:12]),  # 2 + 6 + 5 + 1
+        (digits[1:6], digits[7:12]),  # 2 + 5 + 1 + 5 + 1 (padrão Toledo/Filizola)
+        (digits[1:5], digits[7:12]),  # 2 + 4 + 2 + 5 + 1
+        (digits[1:6], digits[6:11]),  # 2 + 5 + 5 + 2
+        (digits[1:5], digits[6:11]),  # 2 + 4 + 1 + 5 + 2
     ]
 
     products = (
         db.query(Product)
-        .filter((Product.codigo_balanca.is_not(None)) | (Product.vendido_por_peso.is_(True)) | (Product.unidade == "KG"))
+        .filter(
+            Product.status == ProductStatus.ATIVO.value,
+            (Product.codigo_balanca.is_not(None)) | (Product.vendido_por_peso.is_(True)) | (Product.unidade == "KG"),
+        )
         .all()
     )
     by_code: dict[str, Product] = {}
@@ -1365,7 +1521,12 @@ def parse_scale_barcode(db: Session, codigo: str) -> dict[str, Any] | None:
         if raw_val <= 0:
             continue
         # Prefixo 21 = etiqueta por preço total (centavos); caso contrário peso em gramas (kg = g / 1000)
-        if digits.startswith("21") and preco_efetivo > 0:
+        if digits.startswith("21"):
+            if preco_efetivo <= 0:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Etiqueta por preço (prefixo 21) recusada: '{prod.nome}' está sem preço de venda configurado.",
+                )
             valor_etiqueta = round(raw_val / 100.0, 2)
             peso_kg = round(valor_etiqueta / preco_efetivo, 3)
             modo = "PRECO"
@@ -1373,6 +1534,20 @@ def parse_scale_barcode(db: Session, codigo: str) -> dict[str, Any] | None:
             peso_kg = round(raw_val / 1000.0, 3)
             valor_etiqueta = round(peso_kg * preco_efetivo, 2)
             modo = "PESO"
+        if peso_kg <= 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Etiqueta de balança inválida: peso calculado igual a zero.",
+            )
+        estoque_disp = get_sellable_stock(prod)
+        if peso_kg > estoque_disp + 1e-6:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"Etiqueta de balança recusada: peso lido ({peso_kg:.3f} kg) excede o estoque disponível "
+                    f"de '{prod.nome}' ({estoque_disp:.3f} kg). Confira se a etiqueta foi impressa corretamente."
+                ),
+            )
         return {
             "etiqueta_balanca": True,
             "codigo_lido": digits,
@@ -1385,7 +1560,7 @@ def parse_scale_barcode(db: Session, codigo: str) -> dict[str, Any] | None:
             "promocao_ativa": promo_ativa,
             "quantidade_kg": peso_kg,
             "valor_calculado": valor_etiqueta,
-            "estoque_atual": get_sellable_stock(prod),
+            "estoque_atual": estoque_disp,
         }
     return None
 

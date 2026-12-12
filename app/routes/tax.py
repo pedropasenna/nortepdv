@@ -72,7 +72,8 @@ def comparar_regimes(
             rec_ap = float(ap.get("receita_bruta") or 0.0)
             if rec_ap > 0:
                 seg = ap.get("segregacao_cst") or {}
-                pct_mono = min(1.0, (float(seg.get("vendas_monofasicas_cst04") or 0.0) + float(seg.get("vendas_aliquota_zero_cst06") or 0.0)) / rec_ap)
+                # No Simples Nacional, somente monofásico (CST 04) reduz PIS/COFINS no DAS (LC 123/2006 + SC COSIT 173/2017)
+                pct_mono = min(1.0, float(seg.get("vendas_monofasicas_cst04") or 0.0) / rec_ap)
                 pct_st = min(1.0, float(seg.get("vendas_icms_st") or 0.0) / rec_ap)
         except Exception:
             pass

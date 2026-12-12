@@ -22,6 +22,7 @@ from app.auth import (
     invalidate_manager_grants,
     mask_card_hint,
     require_permission,
+    validate_manager_card_code,
     verify_password,
 )
 from app.config import LOGIN_LOCKOUT_MINUTES, LOGIN_MAX_ATTEMPTS
@@ -137,6 +138,7 @@ def post_autorizar_gerente(
         manager_username=payload.manager_username,
         manager_password=payload.manager_password,
         manager_card_code=payload.manager_card_code,
+        manager_pin=payload.manager_pin,
     )
     db.commit()
     return ManagerAuthorizeResponse(
@@ -182,9 +184,7 @@ def create_user(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Cartão de autorização é permitido apenas para perfis GERENTE ou ADMIN.",
             )
-        clean_card = payload.manager_card_code.strip()
-        if len(clean_card) < 4:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Código do cartão deve ter ao menos 4 caracteres.")
+        clean_card = validate_manager_card_code(payload.manager_card_code)
         card_hash = hash_manager_card(clean_card)
         if db.query(User).filter(User.manager_card_hash == card_hash).first():
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Este código de cartão já está vinculado a outro gerente.")
@@ -276,9 +276,10 @@ def update_user(
                 )
         user.role = payload.role
         campos_alterados.append("role")
-        if user.role not in (UserRole.GERENTE.value, UserRole.ADMIN.value) and user.manager_card_hash:
+        if user.role not in (UserRole.GERENTE.value, UserRole.ADMIN.value) and (user.manager_card_hash or user.manager_pin_hash):
             user.manager_card_hash = None
             user.manager_card_hint = None
+            user.manager_pin_hash = None
             cartao_removido_por_perfil = True
 
     if payload.ativo is not None and bool(payload.ativo) != bool(user.ativo):
@@ -367,14 +368,27 @@ def update_user_manager_card(
         )
 
     plain_code: str | None = None
-    if payload.gerar_automatico:
-        plain_code = f"MGR-{user.id:02d}-{secrets.token_hex(4).upper()}"
-    elif payload.card_code is not None and payload.card_code.strip():
-        plain_code = payload.card_code.strip()
-        if len(plain_code) < 4:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Código do cartão deve ter ao menos 4 caracteres.")
+    if not payload.remover_cartao:
+        if payload.gerar_automatico:
+            plain_code = f"NP-{secrets.token_hex(6).upper()}"
+        elif payload.card_code is not None and payload.card_code.strip():
+            plain_code = validate_manager_card_code(payload.card_code)
 
-    if plain_code:
+    pin_alterado = False
+    if payload.remover_pin:
+        user.manager_pin_hash = None
+        pin_alterado = True
+    elif payload.manager_pin is not None and payload.manager_pin.strip():
+        clean_pin = payload.manager_pin.strip()
+        if not clean_pin.isdigit() or not (4 <= len(clean_pin) <= 6):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="PIN do crachá deve conter de 4 a 6 dígitos numéricos.",
+            )
+        user.manager_pin_hash = hash_password(clean_pin)
+        pin_alterado = True
+
+    if plain_code and not payload.remover_cartao:
         card_hash = hash_manager_card(plain_code)
         dup = db.query(User).filter(User.manager_card_hash == card_hash, User.id != user.id).first()
         if dup is not None:
@@ -382,9 +396,17 @@ def update_user_manager_card(
         user.manager_card_hash = card_hash
         user.manager_card_hint = mask_card_hint(plain_code)
         acao_detalhe = "CADASTRADO"
+    elif pin_alterado and user.manager_card_hash and not payload.remover_cartao:
+        acao_detalhe = "PIN_ATUALIZADO"
+    elif pin_alterado and not user.manager_card_hash and not payload.remover_cartao:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cadastre ou gere um crachá antes de configurar o PIN.",
+        )
     else:
         user.manager_card_hash = None
         user.manager_card_hint = None
+        user.manager_pin_hash = None
         acao_detalhe = "REMOVIDO"
 
     invalidate_manager_grants(db, user.id)

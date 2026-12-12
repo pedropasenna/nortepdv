@@ -257,12 +257,6 @@ class TaxCalculator:
         irpj_adicional = round(excedente_adicional * 0.10, 2)
         irpj_total = round(irpj_normal + irpj_adicional, 2)
 
-        csll = round(base_csll * 0.09, 2)
-        fator_pis_cofins = max(0.0, 1.0 - max(0.0, min(1.0, pct_monofasico_zero)))
-        base_pis_cofins = round(receita * fator_pis_cofins, 2)
-        pis = round(base_pis_cofins * 0.0065, 2)
-        cofins = round(base_pis_cofins * 0.03, 2)
-
         icms_est = 0.0
         inss_patronal_est = 0.0
         if incluir_icms_e_inss:
@@ -271,6 +265,15 @@ class TaxCalculator:
                 icms_est = round(receita * fator_icms * (max(0.0, aliquota_icms_liquida_pct) / 100.0), 2)
             # INSS Patronal 20% + RAT 2% + Terceiros 5,8% = 27,8% sobre folha (incluído no DAS no Simples)
             inss_patronal_est = round(max(0.0, folha_mensal) * 0.278, 2)
+
+        csll = round(base_csll * 0.09, 2)
+        fator_pis_cofins = max(0.0, 1.0 - max(0.0, min(1.0, pct_monofasico_zero)))
+        # Tema 69 STF (RE 574.706 / IN RFB 2.121/2022): exclui ICMS destacado proporcional à parcela tributada de PIS/COFINS
+        fator_icms_tema69 = max(0.0, 1.0 - max(0.0, min(1.0, pct_st))) if ativ not in ("SERVICOS", "SERVICO") else 0.0
+        icms_exclusao_tema69 = round(receita * fator_pis_cofins * fator_icms_tema69 * (max(0.0, aliquota_icms_liquida_pct) / 100.0), 2) if incluir_icms_e_inss else 0.0
+        base_pis_cofins = round(max(0.0, receita * fator_pis_cofins - icms_exclusao_tema69), 2)
+        pis = round(base_pis_cofins * 0.0065, 2)
+        cofins = round(base_pis_cofins * 0.03, 2)
 
         imposto = round(irpj_total + csll + pis + cofins + icms_est + inss_patronal_est, 2)
         aliquota_efetiva_pct = round((imposto / receita) * 100.0, 4) if receita > 0 else 0.0
@@ -298,6 +301,7 @@ class TaxCalculator:
                 "presuncao_csll_pct": round(presuncao_csll * 100.0, 2),
                 "base_irpj": base_irpj,
                 "base_csll": base_csll,
+                "base_pis_cofins": base_pis_cofins,
                 "irpj_normal": irpj_normal,
                 "irpj_adicional": irpj_adicional,
                 "irpj_total": irpj_total,
@@ -354,7 +358,9 @@ class TaxCalculator:
         csll = round(lucro_real * 0.09, 2)
 
         fator_pis_cofins = max(0.0, 1.0 - max(0.0, min(1.0, pct_monofasico_zero)))
-        base_pis_cofins = round(max(0.0, receita * fator_pis_cofins - (icms_est if incluir_icms_e_inss else 0.0)), 2)
+        fator_icms_tema69 = max(0.0, 1.0 - max(0.0, min(1.0, pct_st)))
+        icms_exclusao_tema69 = round(receita * fator_pis_cofins * fator_icms_tema69 * (max(0.0, aliquota_icms_liquida_pct) / 100.0), 2) if incluir_icms_e_inss else 0.0
+        base_pis_cofins = round(max(0.0, receita * fator_pis_cofins - icms_exclusao_tema69), 2)
         pis_bruto = round(base_pis_cofins * 0.0165, 2)
         cofins_bruto = round(base_pis_cofins * 0.0760, 2)
         pis_cofins_liquido = max(0.0, round((pis_bruto + cofins_bruto) - creditos, 2))

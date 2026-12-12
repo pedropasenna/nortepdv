@@ -17,6 +17,7 @@ from app.services.expiry_service import (
     apply_batch_promotion,
     check_expiry,
     confirm_batch_discard,
+    deactivate_batch_promotion,
     get_expiry_alerts,
     get_expiry_summary,
 )
@@ -53,6 +54,21 @@ def validade_aplicar_promocao(
         db,
         batch_id,
         preco_promocional=payload.preco_promocional,
+        user_id=current_user.id,
+        username=current_user.username,
+    )
+
+
+@router.delete("/lotes/{batch_id}/promocao")
+@require_permission("GERENCIAR_PRODUTOS")
+def validade_encerrar_promocao(
+    batch_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    return deactivate_batch_promotion(
+        db,
+        batch_id,
         user_id=current_user.id,
         username=current_user.username,
     )

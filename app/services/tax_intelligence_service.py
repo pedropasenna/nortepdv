@@ -153,9 +153,9 @@ def classify_ncm_tax_profile(
             "base_legal": (
                 "Lei 10.925/2004 (PIS/COFINS 0% CST 06) · Redução base ICMS estadual (CST 20) · LC 214/2025 (IBS/CBS 0%)"
                 if normal
-                else "Lei 10.925/2004 (PIS/COFINS 0% CST 06) · Simples Nacional: CSOSN 102 (ICMS apurado no DAS, coerente com PGDAS-D)"
+                else "Lei 10.925/2004 (Alíquota Zero no Regime Normal) · Simples Nacional: CSOSN 102 e PIS/COFINS CST 49 (sem segregação de alíquota zero no DAS — LC 123/2006 e SC COSIT 173/2017)"
             ),
-            "pis_cofins_cst": "06",
+            "pis_cofins_cst": "06" if normal else "49",
             "aliquota_zero_pis_cofins": True,
             "monofasico": False,
             "st_recolhida": False,
@@ -193,7 +193,7 @@ def classify_ncm_tax_profile(
             "valido": True,
             "categoria_fiscal": "MONOFASICO_HIGIENE",
             "label": (
-                "Higiene (Monofásico + Redução 60% IBS/CBS Anexo VIII)"
+                "Higiene Essencial (Monofásico + Redução 60% IBS/CBS Anexo VIII)"
                 if has_anexo_viii
                 else "Higiene e Perfumaria (Monofásico PIS/COFINS · Regra Geral IBS/CBS)"
             ),
@@ -212,7 +212,26 @@ def classify_ncm_tax_profile(
             "reducao_base_icms_pct": 0.0,
             "ibs_cbs_beneficio": "REDUCAO_60" if has_anexo_viii else "PADRAO",
             "requer_confirmacao_manual": False,
-            "grupo_sugerido_chave": "HIGIENE",
+            "grupo_sugerido_chave": "HIGIENE_ESSENCIAL" if has_anexo_viii else "HIGIENE",
+        }
+
+    if clean and clean in ANEXO_VIII_HIGIENE_EXACT_NCMS:
+        return {
+            "valido": True,
+            "categoria_fiscal": "ANEXO_VIII_HIGIENE_ESSENCIAL",
+            "label": "Higiene e Limpeza Essencial (Anexo VIII LC 214/2025 · Redução 60% IBS/CBS)",
+            "base_legal": "Anexo VIII LC 214/2025 (Redução 60% IBS/CBS) · Fora da Lei 10.147/2000 (PIS/COFINS tributado normalmente)",
+            "pis_cofins_cst": "01" if normal else "49",
+            "aliquota_zero_pis_cofins": False,
+            "monofasico": False,
+            "st_recolhida": False,
+            "csosn_cst": "00" if normal else "102",
+            "cfop_padrao": "5102",
+            "aliquota_icms": icms_modal if normal else 0.0,
+            "reducao_base_icms_pct": 0.0,
+            "ibs_cbs_beneficio": "REDUCAO_60",
+            "requer_confirmacao_manual": False,
+            "grupo_sugerido_chave": "HIGIENE_ESSENCIAL_TRIBUTADO",
         }
 
     if clean and clean.startswith(MONOFASICO_FARMA_PREFIXES):
@@ -232,7 +251,7 @@ def classify_ncm_tax_profile(
             "ibs_cbs_beneficio": "PADRAO",
             "requer_confirmacao_manual": True,
             "aviso_lista_farma": "Confirme se o medicamento pertence à Lista Positiva/Negativa (monofásico CST 04) ou Lista Neutra (tributado).",
-            "grupo_sugerido_chave": "HIGIENE",
+            "grupo_sugerido_chave": "REVENDA_COMUM",
         }
 
     if clean and clean.startswith(MONOFASICO_COMBUSTIVEIS_PREFIXES):
@@ -313,10 +332,10 @@ def check_supplier_cst_divergence(
             f"Divergência NCM {ncm}: fornecedor enviou PIS/COFINS CST '{sup_cst or 'N/I'}', mas o NCM é MONOFÁSICO "
             f"({profile['base_legal']}). Classificado como CST 04 para evitar pagar PIS/COFINS em duplicidade."
         )
-    elif profile["aliquota_zero_pis_cofins"] and sup_cst in ("01", "02", "49", ""):
+    elif profile["aliquota_zero_pis_cofins"] and is_normal_regime(regime) and sup_cst in ("01", "02", "49", ""):
         alertas.append(
             f"Benefício Cesta Básica (NCM {ncm}): fornecedor enviou CST '{sup_cst or 'N/I'}', mas o item tem ALÍQUOTA ZERO "
-            f"de PIS/COFINS (Lei 10.925/2004 → CST 06). Sugerido enquadramento com alíquota zero."
+            f"de PIS/COFINS no Regime Normal (Lei 10.925/2004 → CST 06). Sugerido enquadramento com alíquota zero."
         )
 
     return {
@@ -369,8 +388,8 @@ def build_regime_fiscal_groups_templates(regime: str, uf: str = "SP") -> list[di
                 "padrao": False,
             },
             {
-                "nome": "Higiene e perfumaria (Monofásico)",
-                "descricao": "PIS/COFINS monofásico CST 04 (Lei 10.147/2000), ICMS-ST (CST 60) e redução 60% IBS/CBS (LC 214/2025).",
+                "nome": "Higiene e perfumaria (Monofásico — fora Anexo VIII)",
+                "descricao": "PIS/COFINS monofásico CST 04 (Lei 10.147/2000) e ICMS-ST (CST 60): desodorante, shampoo e cosméticos (sem redução 60% IBS/CBS).",
                 "ramo": "Higiene",
                 "csosn_cst": "60",
                 "cfop_padrao": "5405",
@@ -379,6 +398,38 @@ def build_regime_fiscal_groups_templates(regime: str, uf: str = "SP") -> list[di
                 "monofasico": True,
                 "aliquota_zero_pis_cofins": False,
                 "aliquota_icms": 0.0,
+                "reducao_base_icms_pct": 0.0,
+                "regime_alvo": "NORMAL",
+                "ibs_cbs_beneficio": "PADRAO",
+                "padrao": False,
+            },
+            {
+                "nome": "Higiene essencial (Anexo VIII LC 214 — Monofásico, Redução 60%)",
+                "descricao": "Exclusivo para os 2 NCMs monofásicos do Anexo VIII LC 214/2025 (sabonete 3401.11.90 e dentifrício 3306.10.00): PIS/COFINS CST 04 e redução 60% IBS/CBS.",
+                "ramo": "Higiene",
+                "csosn_cst": "60",
+                "cfop_padrao": "5405",
+                "pis_cofins_cst": "04",
+                "st_recolhida": True,
+                "monofasico": True,
+                "aliquota_zero_pis_cofins": False,
+                "aliquota_icms": 0.0,
+                "reducao_base_icms_pct": 0.0,
+                "regime_alvo": "NORMAL",
+                "ibs_cbs_beneficio": "REDUCAO_60",
+                "padrao": False,
+            },
+            {
+                "nome": "Higiene e limpeza essencial (Anexo VIII LC 214 — Tributado, Redução 60%)",
+                "descricao": "Para os 5 NCMs NÃO-monofásicos do Anexo VIII LC 214/2025 (papel higiênico 4818.10.00, escova dental 9603.21.00, absorvente/fralda 9619.00.00, sabão 3402.50.00, água sanitária 2828.90.11): tributado em PIS/COFINS/ICMS + redução 60% IBS/CBS.",
+                "ramo": "Higiene",
+                "csosn_cst": "00",
+                "cfop_padrao": "5102",
+                "pis_cofins_cst": "01",
+                "st_recolhida": False,
+                "monofasico": False,
+                "aliquota_zero_pis_cofins": False,
+                "aliquota_icms": icms_modal,
                 "reducao_base_icms_pct": 0.0,
                 "regime_alvo": "NORMAL",
                 "ibs_cbs_beneficio": "REDUCAO_60",
@@ -437,8 +488,8 @@ def build_regime_fiscal_groups_templates(regime: str, uf: str = "SP") -> list[di
             "padrao": False,
         },
         {
-            "nome": "Higiene e perfumaria (Monofásico)",
-            "descricao": "PIS/COFINS monofásico CST 04 (Lei 10.147/2000), CSOSN 500 e redução 60% IBS/CBS (LC 214/2025).",
+            "nome": "Higiene e perfumaria (Monofásico — fora Anexo VIII)",
+            "descricao": "PIS/COFINS monofásico CST 04 (Lei 10.147/2000) e CSOSN 500: desodorante, shampoo e cosméticos (sem redução 60% IBS/CBS).",
             "ramo": "Higiene",
             "csosn_cst": "500",
             "cfop_padrao": "5405",
@@ -453,12 +504,44 @@ def build_regime_fiscal_groups_templates(regime: str, uf: str = "SP") -> list[di
             "padrao": False,
         },
         {
+            "nome": "Higiene essencial (Anexo VIII LC 214 — Monofásico, Redução 60%)",
+            "descricao": "Exclusivo para os 2 NCMs monofásicos do Anexo VIII LC 214/2025 (sabonete 3401.11.90 e dentifrício 3306.10.00): CSOSN 500, PIS/COFINS CST 04 e redução 60% IBS/CBS.",
+            "ramo": "Higiene",
+            "csosn_cst": "500",
+            "cfop_padrao": "5405",
+            "pis_cofins_cst": "04",
+            "st_recolhida": True,
+            "monofasico": True,
+            "aliquota_zero_pis_cofins": False,
+            "aliquota_icms": 0.0,
+            "reducao_base_icms_pct": 0.0,
+            "regime_alvo": "SIMPLES",
+            "ibs_cbs_beneficio": "REDUCAO_60",
+            "padrao": False,
+        },
+        {
+            "nome": "Higiene e limpeza essencial (Anexo VIII LC 214 — Tributado, Redução 60%)",
+            "descricao": "Para os 5 NCMs NÃO-monofásicos do Anexo VIII LC 214/2025 (papel higiênico 4818.10.00, escova dental 9603.21.00, absorvente/fralda 9619.00.00, sabão 3402.50.00, água sanitária 2828.90.11): CSOSN 102, PIS/COFINS CST 49 no Simples e redução 60% IBS/CBS.",
+            "ramo": "Higiene",
+            "csosn_cst": "102",
+            "cfop_padrao": "5102",
+            "pis_cofins_cst": "49",
+            "st_recolhida": False,
+            "monofasico": False,
+            "aliquota_zero_pis_cofins": False,
+            "aliquota_icms": 0.0,
+            "reducao_base_icms_pct": 0.0,
+            "regime_alvo": "SIMPLES",
+            "ibs_cbs_beneficio": "REDUCAO_60",
+            "padrao": False,
+        },
+        {
             "nome": "Hortifrúti e cesta básica (Alíquota Zero PIS/COFINS)",
-            "descricao": "Produtos in natura e cesta básica: CSOSN 102 (ICMS apurado no DAS, coerente com PGDAS-D), PIS/COFINS alíquota zero CST 06 (Lei 10.925/2004) e IBS/CBS zero.",
+            "descricao": "Produtos in natura e cesta básica: CSOSN 102 e PIS/COFINS CST 49 no Simples (alíquota zero da Lei 10.925/2004 não segrega no PGDAS-D — SC COSIT 173/2017) e IBS/CBS zero.",
             "ramo": "Hortifruti",
             "csosn_cst": "102",
             "cfop_padrao": "5102",
-            "pis_cofins_cst": "06",
+            "pis_cofins_cst": "49",
             "st_recolhida": False,
             "monofasico": False,
             "aliquota_zero_pis_cofins": True,
@@ -501,6 +584,8 @@ def sync_fiscal_groups_to_regime(db: Session, regime: str, uf: str = "SP") -> di
                     g.pis_cofins_cst = "01"
             if g.monofasico:
                 g.pis_cofins_cst = "04"
+            if "perfumaria" in g.nome.lower() and "anexo viii" not in g.nome.lower() and g.ibs_cbs_beneficio == "REDUCAO_60":
+                g.ibs_cbs_beneficio = "PADRAO"
             if "(Simples)" in g.nome:
                 g.nome = g.nome.replace("(Simples)", "(Lucro Presumido/Real)")
             updated += 1
@@ -511,7 +596,7 @@ def sync_fiscal_groups_to_regime(db: Session, regime: str, uf: str = "SP") -> di
                 g.cfop_padrao = "5405"
             elif g.aliquota_zero_pis_cofins or g.pis_cofins_cst == "06" or "cesta" in g.nome.lower() or "hortifr" in g.nome.lower():
                 g.csosn_cst = "102"
-                g.pis_cofins_cst = "06"
+                g.pis_cofins_cst = "49"
                 g.aliquota_zero_pis_cofins = True
                 g.ibs_cbs_beneficio = "ALIQUOTA_ZERO"
             else:
@@ -520,6 +605,8 @@ def sync_fiscal_groups_to_regime(db: Session, regime: str, uf: str = "SP") -> di
                     g.pis_cofins_cst = "49"
             if g.monofasico:
                 g.pis_cofins_cst = "04"
+            if "perfumaria" in g.nome.lower() and "anexo viii" not in g.nome.lower() and g.ibs_cbs_beneficio == "REDUCAO_60":
+                g.ibs_cbs_beneficio = "PADRAO"
             g.aliquota_icms = 0.0
             g.reducao_base_icms_pct = 0.0
             if "(Lucro Presumido/Real)" in g.nome:
@@ -543,7 +630,26 @@ def find_matching_fiscal_group_for_ncm(db: Session, ncm: str | None, regime: str
         for g in groups:
             if g.aliquota_zero_pis_cofins or g.pis_cofins_cst == "06" or "cesta" in g.nome.lower():
                 return g
+    elif key == "HIGIENE_ESSENCIAL_TRIBUTADO":
+        # Somente grupos NÃO-monofásicos (nunca atribui CST 04/CSOSN 500 a NCMs fora da Lei 10.147/2000)
+        for g in groups:
+            if g.ibs_cbs_beneficio == "REDUCAO_60" and not g.monofasico and not g.st_recolhida:
+                return g
+        for g in groups:
+            if g.padrao:
+                return g
+        return groups[0]
+    elif key == "HIGIENE_ESSENCIAL":
+        for g in groups:
+            if g.ibs_cbs_beneficio == "REDUCAO_60" and g.monofasico and ("essencial" in g.nome.lower() or "anexo viii" in g.nome.lower() or "higiene" in g.nome.lower()):
+                return g
+        for g in groups:
+            if g.ibs_cbs_beneficio == "REDUCAO_60" and g.monofasico:
+                return g
     elif key == "HIGIENE":
+        for g in groups:
+            if g.monofasico and ("perfumaria" in g.nome.lower() or ("higiene" in g.nome.lower() and "essencial" not in g.nome.lower() and "anexo viii" not in g.nome.lower())):
+                return g
         for g in groups:
             if g.monofasico and ("higiene" in g.nome.lower() or "farma" in g.nome.lower()):
                 return g
@@ -607,16 +713,17 @@ def simulate_product_tax_100(db: Session, product: Product, st: StoreSettings) -
         aliq_das = simples_ctx["aliquota_efetiva_decimal"]
         rep = simples_ctx["reparticao"]
         fator_reducao = 1.0
-        if st_rec:
+        isencao_icms_sn = bool(getattr(group, "isencao_icms_simples", False)) or (csosn_cst == "400")
+        if st_rec or isencao_icms_sn:
             fator_reducao -= rep.get("icms", 0.0)
-        if mono or aliq_zero:
+        # LC 123/2006 + SC COSIT 173/2017: no Simples Nacional, SOMENTE monofásico (CST 04) segrega PIS/COFINS no DAS (alíquota zero Lei 10.925 não segrega)
+        if mono:
             fator_reducao -= (rep.get("pis", 0.0) + rep.get("cofins", 0.0))
         das_estimado = round(venda * aliq_das * max(0.0, fator_reducao), 2)
 
-    # Reforma Tributária 2026 (LC 214/2025): optantes do Simples e MEI estão dispensados das alíquotas teste (0,9% CBS / 0,1% IBS) em 2026!
+    # Regra exata LC 214/2025: benefício IBS/CBS SEMPRE determinado pelo NCM do produto quando houver NCM cadastrado!
+    ibs_cbs_eff = ncm_prof["ibs_cbs_beneficio"] if product.ncm else ibs_cbs_ben
     if normal:
-        # Regra exata: redução 60% somente se NCM estiver no Anexo VIII LC 214/2025 (ou benefício explícito)
-        ibs_cbs_eff = ncm_prof["ibs_cbs_beneficio"] if product.ncm else ibs_cbs_ben
         fator_ibs_cbs = 0.0 if ibs_cbs_eff == "ALIQUOTA_ZERO" else (0.4 if ibs_cbs_eff == "REDUCAO_60" else 1.0)
         base_reforma = round(venda * fator_ibs_cbs, 2)
         cbs_2026 = round(base_reforma * 0.009, 2)
@@ -626,9 +733,16 @@ def simulate_product_tax_100(db: Session, product: Product, st: StoreSettings) -
         ibs_2026 = 0.0
 
     total_trib = round(icms_valor + pis_valor + cofins_valor + das_estimado, 2)
+    pis_msg = ""
+    if normal and (mono or aliq_zero):
+        pis_msg = "PIS/COFINS zerado (monofásico ou cesta básica Lei 10.925/2004). "
+    elif not normal and mono:
+        pis_msg = "PIS/COFINS segregado no DAS (monofásico CST 04). "
+    elif not normal and aliq_zero:
+        pis_msg = "Cesta básica no Simples: alíquota zero da Lei 10.925 não reduz DAS (SC COSIT 173/2017). "
     explicacao = (
         f"CSOSN/CST {csosn_cst} · CFOP {cfop} · PIS/COFINS CST {pis_cst}. "
-        + ("PIS/COFINS zerado (monofásico ou cesta básica Lei 10.925). " if (mono or aliq_zero) else "")
+        + pis_msg
         + ("ICMS-ST já recolhido anteriormente. " if st_rec else "")
     )
     return {
@@ -652,7 +766,7 @@ def simulate_product_tax_100(db: Session, product: Product, st: StoreSettings) -
             "aliquota_zero_pis_cofins": aliq_zero,
             "aliquota_icms": icms_aliq,
             "reducao_base_icms_pct": red_icms,
-            "ibs_cbs_beneficio": ibs_cbs_ben,
+            "ibs_cbs_beneficio": ibs_cbs_eff,
         },
         "tributos_venda_100": {
             "icms": icms_valor,
@@ -936,6 +1050,7 @@ def get_monthly_tax_apuration(db: Session, *, ano: int, mes: int) -> dict[str, A
     vendas_aliquota_zero = 0.0
     vendas_icms_st = 0.0
     icms_debito = 0.0
+    icms_sobre_pis_trib_acc = 0.0
     cbs_2026 = 0.0
     ibs_2026 = 0.0
 
@@ -949,22 +1064,37 @@ def get_monthly_tax_apuration(db: Session, *, ano: int, mes: int) -> dict[str, A
             valor_item = round(liquido_item * fator_desc, 2)
             receita_bruta = round(receita_bruta + valor_item, 2)
             prod = products_by_id.get(item.produto_id)
-            grp = groups_by_id.get(prod.fiscal_group_id) if (prod and prod.fiscal_group_id) else None
-            ncm_prof = classify_ncm_tax_profile(prod.ncm if prod else None, regime=regime, uf=st.uf)
+            fg_id_eff = getattr(item, "fiscal_group_id_avulso", None) or (prod.fiscal_group_id if prod else None)
+            ncm_eff = getattr(item, "ncm_avulso", None) or (prod.ncm if prod else None)
+            grp = groups_by_id.get(fg_id_eff) if fg_id_eff else None
+            ncm_prof = classify_ncm_tax_profile(ncm_eff, regime=regime, uf=st.uf)
 
             st_rec = grp.st_recolhida if grp else ncm_prof["st_recolhida"]
+            csosn_item = grp.csosn_cst if grp else ncm_prof["csosn_cst"]
+            isencao_icms_sn = (not normal) and (bool(getattr(grp, "isencao_icms_simples", False)) or csosn_item == "400")
             mono = grp.monofasico if grp else ncm_prof["monofasico"]
             pis_cst = grp.pis_cofins_cst if grp else ncm_prof["pis_cofins_cst"]
             aliq_zero = (grp.aliquota_zero_pis_cofins or pis_cst == "06") if grp else ncm_prof["aliquota_zero_pis_cofins"]
-            aliq_icms = (grp.aliquota_icms if grp and grp.aliquota_icms > 0 else icms_modal) if normal else 0.0
+            icms_isento_normal = normal and csosn_item in ("40", "41", "50")
+            if normal:
+                if icms_isento_normal:
+                    aliq_icms = 0.0
+                elif grp is not None and grp.aliquota_icms is not None:
+                    aliq_icms = float(grp.aliquota_icms)
+                else:
+                    aliq_icms = icms_modal
+            else:
+                aliq_icms = 0.0
             red_icms = grp.reducao_base_icms_pct if grp else ncm_prof["reducao_base_icms_pct"]
             ibs_ben = grp.ibs_cbs_beneficio if grp else ncm_prof["ibs_cbs_beneficio"]
 
-            if st_rec:
+            icms_item = 0.0
+            if st_rec or isencao_icms_sn:
                 vendas_icms_st = round(vendas_icms_st + valor_item, 2)
-            elif normal:
+            elif normal and aliq_icms > 0:
                 base_icms_item = valor_item * (1.0 - (red_icms / 100.0))
-                icms_debito = round(icms_debito + (base_icms_item * (aliq_icms / 100.0)), 2)
+                icms_item = round(base_icms_item * (aliq_icms / 100.0), 2)
+                icms_debito = round(icms_debito + icms_item, 2)
 
             if mono or pis_cst == "04":
                 vendas_monofasicas = round(vendas_monofasicas + valor_item, 2)
@@ -972,11 +1102,13 @@ def get_monthly_tax_apuration(db: Session, *, ano: int, mes: int) -> dict[str, A
                 vendas_aliquota_zero = round(vendas_aliquota_zero + valor_item, 2)
             else:
                 vendas_tributadas_pis = round(vendas_tributadas_pis + valor_item, 2)
+                if normal and icms_item > 0:
+                    icms_sobre_pis_trib_acc = round(icms_sobre_pis_trib_acc + icms_item, 2)
 
             # Reforma Tributária 2026 (LC 214/2025): Simples e MEI dispensados das alíquotas teste em 2026;
             # nos regimes normais usa a MESMA base para CBS (0,9%) e IBS (0,1%) e Anexo VIII por NCM exato!
             if normal:
-                ibs_eff = ncm_prof["ibs_cbs_beneficio"] if (prod and prod.ncm) else ibs_ben
+                ibs_eff = ncm_prof["ibs_cbs_beneficio"] if ncm_eff else ibs_ben
                 fator_reforma = 0.0 if ibs_eff == "ALIQUOTA_ZERO" else (0.4 if ibs_eff == "REDUCAO_60" else 1.0)
                 base_item_ref = round(valor_item * fator_reforma, 2)
                 cbs_2026 = round(cbs_2026 + base_item_ref * 0.009, 2)
@@ -1028,7 +1160,8 @@ def get_monthly_tax_apuration(db: Session, *, ano: int, mes: int) -> dict[str, A
         pct_icms_faixa = simples_reparticao.get("icms", 0.0)
         pct_pis_cofins_faixa = simples_reparticao.get("pis", 0.0) + simples_reparticao.get("cofins", 0.0)
         reducao_st = round(vendas_icms_st * aliq_ef * pct_icms_faixa, 2)
-        reducao_mono_zero = round((vendas_monofasicas + vendas_aliquota_zero) * aliq_ef * pct_pis_cofins_faixa, 2)
+        # LC 123/2006 (art. 18, §4º-A, I e art. 24) + SC COSIT 173/2017: no Simples Nacional, APENAS monofásico (CST 04) reduz PIS/COFINS no DAS (alíquota zero Lei 10.925 não segrega)
+        reducao_mono_zero = round(vendas_monofasicas * aliq_ef * pct_pis_cofins_faixa, 2)
         das_segregado = round(max(0.0, das_bruto - reducao_st - reducao_mono_zero), 2)
         das_parcela_irpj = round(receita_bruta * aliq_ef * simples_reparticao.get("irpj", 0.055), 2)
         total_imposto_mes = das_segregado
@@ -1040,16 +1173,13 @@ def get_monthly_tax_apuration(db: Session, *, ano: int, mes: int) -> dict[str, A
             "como_calculado": (
                 f"RBT12 móvel R$ {rbt12:,.2f} (Faixa {simples_faixa}, alíq. efetiva {simples_aliquota_efetiva:.2f}%) · "
                 f"DAS Bruto R$ {das_bruto:.2f} − ICMS-ST ({pct_icms_faixa*100:.1f}% = R$ {reducao_st:.2f}) "
-                f"− Monofásico/Alíq. Zero ({pct_pis_cofins_faixa*100:.2f}% = R$ {reducao_mono_zero:.2f}) = R$ {das_segregado:.2f}."
+                f"− Monofásico CST 04 ({pct_pis_cofins_faixa*100:.2f}% = R$ {reducao_mono_zero:.2f}) = R$ {das_segregado:.2f}. "
+                f"(Cesta Básica/Alíq. Zero Lei 10.925: R$ {vendas_aliquota_zero:.2f} — sem segregação no DAS pela SC COSIT 173/2017.)"
             ),
         })
     elif regime == "REAL":
-        # LUCRO REAL — Não-cumulativo com créditos de NF-e de entrada e IRPJ/CSLL sobre LAIR real (R$ 0 em prejuízo)
-        icms_sobre_pis_trib = (
-            round(icms_debito * (vendas_tributadas_pis / max(receita_bruta - vendas_icms_st, 1.0)), 2)
-            if (receita_bruta - vendas_icms_st) > 0
-            else 0.0
-        )
+        # LUCRO REAL — Não-cumulativo com créditos de NF-e de entrada, Tema 69 STF item a item e IRPJ/CSLL sobre LAIR real (R$ 0 em prejuízo)
+        icms_sobre_pis_trib = round(icms_sobre_pis_trib_acc, 2)
         base_pis_cofins = round(max(0.0, vendas_tributadas_pis - icms_sobre_pis_trib), 2)
         pis_bruto = round(base_pis_cofins * 0.0165, 2)
         cofins_bruto = round(base_pis_cofins * 0.076, 2)
@@ -1156,12 +1286,8 @@ def get_monthly_tax_apuration(db: Session, *, ano: int, mes: int) -> dict[str, A
             ),
         })
     else:
-        # LUCRO PRESUMIDO — Cumulativo + Tema 69 STF + IRPJ/CSLL Trimestral (com adicional 10% > R$ 20k/mês)
-        icms_sobre_pis_trib = (
-            round(icms_debito * (vendas_tributadas_pis / max(receita_bruta - vendas_icms_st, 1.0)), 2)
-            if (receita_bruta - vendas_icms_st) > 0
-            else 0.0
-        )
+        # LUCRO PRESUMIDO — Cumulativo + Tema 69 STF item a item + IRPJ/CSLL Trimestral (com adicional 10% > R$ 20k/mês)
+        icms_sobre_pis_trib = round(icms_sobre_pis_trib_acc, 2)
         base_pis_cofins = round(max(0.0, vendas_tributadas_pis - icms_sobre_pis_trib), 2)
         pis = round(base_pis_cofins * 0.0065, 2)
         cofins = round(base_pis_cofins * 0.03, 2)

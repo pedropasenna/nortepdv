@@ -1,5 +1,5 @@
 /* Service Worker do NortePDV (escopo raiz / para controle total e operação offline no Caixa) */
-const CACHE_NAME = "nortepdv-shell-v22";
+const CACHE_NAME = "nortepdv-shell-v26";
 const SHELL_ASSETS = [
   "/",
   "/static/styles.css",

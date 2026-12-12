@@ -72,6 +72,8 @@ class SaleItem(Base):
     sale_id: Mapped[int] = mapped_column(Integer, ForeignKey("sales.id"), nullable=False, index=True)
     produto_id: Mapped[int] = mapped_column(Integer, ForeignKey("products.id"), nullable=False, index=True)
     descricao_avulsa: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    ncm_avulso: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    fiscal_group_id_avulso: Mapped[int | None] = mapped_column(Integer, nullable=True)
     batch_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("batches.id"), nullable=True)
     quantidade: Mapped[float] = mapped_column(Float, nullable=False)
     preco_unitario: Mapped[float] = mapped_column(Float, nullable=False)

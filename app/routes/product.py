@@ -9,17 +9,19 @@ from sqlalchemy.orm import Session
 from app.auth import get_current_user, require_permission, user_has_permission
 from app.database import get_db
 from app.models.product import Batch, Product, ProductStatus, StockMovement, StockMovementType
-from app.models.user import User
+from app.models.user import User, UserRole
 from app.schemas.product import (
     BatchCreate,
     BatchOut,
     KardexResponse,
     PriceLookupOut,
     ProductCreate,
+    ProductFiscalUpdate,
     ProductOut,
     ProductUpdate,
     StockAdjustmentRequest,
 )
+from app.services.audit_service import log_audit
 from app.services.stock_service import (
     add_batch,
     adjust_stock,
@@ -86,10 +88,19 @@ def list_products(
     tipo_produto: str | None = Query(default=None),
     estoque_filtro: str | None = Query(default=None, description="todos | baixo | zerado"),
     fiscal_group_id: int | None = Query(default=None),
+    sem_cest: bool = Query(default=False, description="Filtra apenas produtos com ST sem CEST"),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     query = db.query(Product).filter(or_(Product.codigo_interno.is_(None), Product.codigo_interno != "__DIVERSO__"))
+    if sem_cest:
+        st_group_ids = [g.id for g in db.query(FiscalGroup).filter(FiscalGroup.st_recolhida.is_(True)).all()]
+        if st_group_ids:
+            query = query.filter(Product.fiscal_group_id.in_(st_group_ids))
+            if not status_filtro:
+                query = query.filter(Product.status == ProductStatus.ATIVO.value)
+        else:
+            return []
     if q:
         like = f"%{q.strip()}%"
         query = query.filter(
@@ -117,6 +128,8 @@ def list_products(
 
     can_view_cost = user_has_permission(current_user, "VISUALIZAR_CUSTO")
     products = query.order_by(Product.nome.asc()).all()
+    if sem_cest:
+        products = [p for p in products if not is_valid_cest(p.cest)]
     return [_serialize_product(p, can_view_cost) for p in products]
 
 
@@ -291,10 +304,8 @@ def _validate_product_fiscal_fields(db: Session, ncm: str | None, cest: str | No
 
     if fiscal_group_id is not None:
         grp = db.query(FiscalGroup).filter(FiscalGroup.id == fiscal_group_id).first()
-        if grp is not None and grp.st_recolhida and not clean_cest:
-            # Permite salvar se o produto ainda está sem CEST somente quando não informado?
-            # Auditoria pede campo obrigatório quando o grupo tiver ST; aceita se já existir no produto no PUT.
-            pass
+        if grp is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Grupo fiscal não encontrado.")
     return clean_ncm, clean_cest
 
 
@@ -305,13 +316,58 @@ def post_product(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    data = payload.model_dump()
+    data = payload.model_dump(
+        exclude={
+            "confirmar_abaixo_custo",
+            "motivo_preco",
+            "manager_username",
+            "manager_password",
+            "manager_card_code",
+            "manager_pin",
+            "manager_auth_tokens",
+        }
+    )
+    custo_in = float(data.get("custo_atual") or 0.0)
+    preco_in = float(data.get("preco_venda") or 0.0)
+    preco_promo_in = data.get("preco_promocional")
+    abaixo_custo_create = custo_in > 0 and (
+        preco_in < custo_in or (preco_promo_in is not None and float(preco_promo_in) < custo_in)
+    )
+    if abaixo_custo_create:
+        if not payload.confirmar_abaixo_custo or not (payload.motivo_preco and len(payload.motivo_preco.strip()) >= 5):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"Preço de venda/promocional (R$ {min(preco_in, float(preco_promo_in)) if preco_promo_in is not None else preco_in:.2f}) "
+                    f"está abaixo do custo (R$ {custo_in:.2f}). "
+                    "Confirme explicitamente e informe um motivo (mínimo 5 caracteres) para cadastrar abaixo do custo."
+                ),
+            )
     clean_ncm, clean_cest = _validate_product_fiscal_fields(db, data.get("ncm"), data.get("cest"), data.get("fiscal_group_id"))
     if data.get("ncm"):
         data["ncm"] = clean_ncm
     if data.get("cest"):
         data["cest"] = clean_cest
     product = create_product(db, data)
+    if abaixo_custo_create:
+        log_audit(
+            db,
+            acao="ALTERACAO_PRECO",
+            detalhes={
+                "produto_id": product.id,
+                "produto_nome": product.nome,
+                "preco_anterior": None,
+                "preco_novo": preco_in,
+                "preco_promocional": preco_promo_in,
+                "custo_atual": custo_in,
+                "abaixo_do_custo": True,
+                "motivo": (payload.motivo_preco or "").strip(),
+            },
+            user_id=current_user.id,
+            username=current_user.username,
+            autorizado_por=getattr(current_user, "_authorized_by", None),
+        )
+        db.commit()
     return _serialize_product(product, True)
 
 
@@ -327,7 +383,44 @@ def update_product(
     if product is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Produto não encontrado.")
 
-    updates = payload.model_dump(exclude_unset=True)
+    updates = payload.model_dump(
+        exclude_unset=True,
+        exclude={
+            "confirmar_abaixo_custo",
+            "motivo_preco",
+            "forcar_ajuste_custo",
+            "motivo_ajuste_custo",
+            "manager_username",
+            "manager_password",
+            "manager_card_code",
+            "manager_pin",
+            "manager_auth_tokens",
+        },
+    )
+
+    # Proteção de integridade do CMV: custo médio vem das entradas (NF-e / planilha / lotes) e não pode ser editado livremente
+    custo_anterior = float(product.custo_atual or 0.0)
+    custo_alterado = False
+    if "custo_atual" in updates and updates["custo_atual"] is not None:
+        novo_custo = round(float(updates["custo_atual"]), 4)
+        if abs(novo_custo - custo_anterior) > 0.001:
+            if current_user.role != UserRole.ADMIN.value or not payload.forcar_ajuste_custo:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=(
+                        "O custo médio do produto é atualizado automaticamente pelas entradas de NF-e, planilha ou lotes "
+                        "e não pode ser digitado diretamente (protege margem e CMV)."
+                    ),
+                )
+            if not payload.motivo_ajuste_custo or len(payload.motivo_ajuste_custo.strip()) < 5:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Informe um motivo (mínimo 5 caracteres) para o ajuste excepcional de custo.",
+                )
+            custo_alterado = True
+        else:
+            updates.pop("custo_atual", None)
+
     if "ncm" in updates and updates["ncm"] is not None:
         if str(updates["ncm"]).strip():
             clean_ncm, _ = _validate_product_fiscal_fields(db, updates["ncm"], None, None)
@@ -353,13 +446,43 @@ def update_product(
         if dup:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Código interno já utilizado.")
 
-    novo_preco_venda = updates.get("preco_venda", product.preco_venda)
+    from app.validators import reject_null_for_not_null_columns
+
+    reject_null_for_not_null_columns(Product, updates)
+
+    if "fiscal_group_id" in updates and updates["fiscal_group_id"] is not None:
+        fg_exists = db.query(FiscalGroup).filter(FiscalGroup.id == updates["fiscal_group_id"]).first()
+        if fg_exists is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Grupo fiscal não encontrado.")
+
+    preco_anterior = float(product.preco_venda or 0.0)
+    promo_anterior = product.preco_promocional
+    novo_preco_venda = float(updates.get("preco_venda", product.preco_venda))
     novo_preco_promo = updates.get("preco_promocional", product.preco_promocional)
-    if novo_preco_promo is not None and novo_preco_venda > 0 and novo_preco_promo >= novo_preco_venda:
+    custo_efetivo = float(updates.get("custo_atual", product.custo_atual) or 0.0)
+
+    if novo_preco_promo is not None and novo_preco_promo >= novo_preco_venda:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Preço promocional deve ser menor que o preço de venda normal.",
         )
+
+    preco_mudou = "preco_venda" in updates and abs(novo_preco_venda - preco_anterior) > 0.001
+    promo_mudou = "preco_promocional" in updates and novo_preco_promo != promo_anterior
+    abaixo_do_custo = custo_efetivo > 0 and (
+        (preco_mudou and novo_preco_venda < custo_efetivo)
+        or (promo_mudou and novo_preco_promo is not None and float(novo_preco_promo) < custo_efetivo)
+    )
+    if abaixo_do_custo:
+        if not payload.confirmar_abaixo_custo or not (payload.motivo_preco and len(payload.motivo_preco.strip()) >= 5):
+            alvo_p = float(novo_preco_promo) if (promo_mudou and novo_preco_promo is not None and float(novo_preco_promo) < custo_efetivo) else novo_preco_venda
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"Atenção: o novo preço de venda/promocional (R$ {alvo_p:.2f}) está abaixo do custo atual "
+                    f"(R$ {custo_efetivo:.2f}). Confirme explicitamente e informe o motivo (mínimo 5 caracteres)."
+                ),
+            )
 
     for field, value in updates.items():
         setattr(product, field, value)
@@ -367,9 +490,108 @@ def update_product(
         product.vendido_por_peso = True
 
     product.margem = calculate_margin(product.preco_venda, product.custo_atual)
+
+    if preco_mudou or promo_mudou:
+        log_audit(
+            db,
+            acao="ALTERACAO_PRECO",
+            detalhes={
+                "produto_id": product.id,
+                "produto_nome": product.nome,
+                "preco_anterior": round(preco_anterior, 2),
+                "preco_novo": round(novo_preco_venda, 2),
+                "preco_promocional_anterior": promo_anterior,
+                "preco_promocional_novo": novo_preco_promo,
+                "custo_atual": round(custo_efetivo, 2),
+                "abaixo_do_custo": abaixo_do_custo,
+                "motivo": (payload.motivo_preco or "").strip() or None,
+            },
+            user_id=current_user.id,
+            username=current_user.username,
+            autorizado_por=getattr(current_user, "_authorized_by", None),
+        )
+
+    if custo_alterado:
+        log_audit(
+            db,
+            acao="AJUSTE_CUSTO",
+            detalhes={
+                "produto_id": product.id,
+                "produto_nome": product.nome,
+                "custo_anterior": round(custo_anterior, 4),
+                "custo_novo": round(float(product.custo_atual), 4),
+                "motivo": (payload.motivo_ajuste_custo or "").strip(),
+            },
+            user_id=current_user.id,
+            username=current_user.username,
+        )
+
     db.commit()
     db.refresh(product)
     return _serialize_product(product, True)
+
+
+@router.put("/{produto_id}/fiscal", response_model=ProductOut)
+@require_permission("EDITAR_FISCAL_PRODUTO")
+def update_product_fiscal_only(
+    produto_id: int,
+    payload: ProductFiscalUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Permite ao Contador (e Gerente/Admin) corrigir NCM, CEST, Origem, Grupo Fiscal e IBS/CBS sem alterar preço/custo/estoque."""
+    product = db.query(Product).filter(Product.id == produto_id).first()
+    if product is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Produto não encontrado.")
+
+    updates = payload.model_dump(exclude_unset=True)
+    from app.validators import reject_null_for_not_null_columns
+
+    reject_null_for_not_null_columns(Product, updates)
+    if "ncm" in updates and updates["ncm"] is not None:
+        if str(updates["ncm"]).strip():
+            clean_ncm, _ = _validate_product_fiscal_fields(db, updates["ncm"], None, None)
+            updates["ncm"] = clean_ncm
+        else:
+            updates["ncm"] = None
+    if "cest" in updates and updates["cest"] is not None:
+        if str(updates["cest"]).strip():
+            _, clean_cest = _validate_product_fiscal_fields(db, None, updates["cest"], None)
+            updates["cest"] = clean_cest
+        else:
+            updates["cest"] = None
+    if "fiscal_group_id" in updates and updates["fiscal_group_id"] is not None:
+        grp = db.query(FiscalGroup).filter(FiscalGroup.id == updates["fiscal_group_id"]).first()
+        if grp is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Grupo fiscal não encontrado.")
+
+    antes = {
+        "ncm": product.ncm,
+        "cest": product.cest,
+        "origem": product.origem,
+        "fiscal_group_id": product.fiscal_group_id,
+        "ibs_cbs_cst": product.ibs_cbs_cst,
+        "c_class_trib": product.c_class_trib,
+    }
+    for field, value in updates.items():
+        setattr(product, field, value)
+
+    log_audit(
+        db,
+        acao="ATUALIZAR_FISCAL_PRODUTO",
+        detalhes={
+            "produto_id": product.id,
+            "produto_nome": product.nome,
+            "campos": sorted(updates.keys()),
+            "antes": antes,
+            "depois": {k: getattr(product, k) for k in antes},
+        },
+        user_id=current_user.id,
+        username=current_user.username,
+    )
+    db.commit()
+    db.refresh(product)
+    return _serialize_product(product, user_has_permission(current_user, "VISUALIZAR_CUSTO"))
 
 
 @router.post("/{produto_id}/lotes", response_model=BatchOut, status_code=status.HTTP_201_CREATED)

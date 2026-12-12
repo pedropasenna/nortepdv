@@ -13,7 +13,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.auth import seed_default_users
-from app.config import CORS_ORIGINS, IS_PRODUCTION, SEED_DEFAULT_USERS, STATIC_DIR, ensure_directories
+from app.config import CORS_ORIGINS, ENABLE_DOCS, IS_PRODUCTION, SEED_DEFAULT_USERS, STATIC_DIR, ensure_directories
 from app.database import SessionLocal, init_db
 from app.routes import (
     accountant,
@@ -53,9 +53,9 @@ app = FastAPI(
     description="NortePDV: Sistema completo de Frente de Caixa, Estoque FEFO, Validade, Financeiro/DRE, NF-e XML, Impostos, Fiscal Focus NFe e Auditoria.",
     version="1.0.0",
     lifespan=lifespan,
-    docs_url=None if IS_PRODUCTION else "/docs",
-    redoc_url=None if IS_PRODUCTION else "/redoc",
-    openapi_url=None if IS_PRODUCTION else "/openapi.json",
+    docs_url="/docs" if (ENABLE_DOCS and not IS_PRODUCTION) else None,
+    redoc_url="/redoc" if (ENABLE_DOCS and not IS_PRODUCTION) else None,
+    openapi_url="/openapi.json" if (ENABLE_DOCS and not IS_PRODUCTION) else None,
 )
 
 app.add_middleware(

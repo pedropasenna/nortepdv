@@ -18,7 +18,7 @@ class FiscalCancelRequest(BaseModel):
     fiscal_id: int | None = None
     ref: str | None = None
     justificativa: str = Field(..., min_length=15, max_length=255)
-    cancelar_venda: bool = False
+    cancelar_venda: bool = True
 
 
 class FiscalInutilizarRequest(BaseModel):
@@ -27,6 +27,7 @@ class FiscalInutilizarRequest(BaseModel):
     numero_inicial: int = Field(..., ge=1)
     numero_final: int = Field(..., ge=1)
     justificativa: str = Field(..., min_length=15, max_length=255)
+    confirmar_salto: bool = False
 
 
 class FiscalDocumentOut(BaseModel):
@@ -37,6 +38,7 @@ class FiscalDocumentOut(BaseModel):
     ref: str
     modelo: str
     numero: int
+    numero_inicial: int | None = None
     serie: int
     chave_acesso: str | None
     cpf_cnpj: str | None
@@ -50,4 +52,6 @@ class FiscalDocumentOut(BaseModel):
     tp_emis: str = "1"
     prazo_contingencia: datetime | None = None
     cfop_operacao: str | None = None
+    venda_cancelada_junto: bool | None = None
+    erro_cancelamento_venda: str | None = None
     criado_em: datetime

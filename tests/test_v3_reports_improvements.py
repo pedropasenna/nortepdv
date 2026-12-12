@@ -147,12 +147,27 @@ def test_v3_payroll_dre_accounting_close_lock_and_card_pix_reconciliation(test_e
         assert any("exportacao_contabil_padrao" in n for n in names)
 
     # 4. Fechamento mensal com trava + ajuste/comentário na DRE -> bloqueia nova venda com HTTP 423
-    close_res = client.post(
+    # Fechamento do mês em andamento deve ser bloqueado (400); mês anterior encerra normalmente
+    cur_block = client.post(
         "/contador/fechamento-mes",
         headers=admin,
         json={
             "ano": hoje.year,
             "mes": hoje.month,
+            "fechado": True,
+            "comentario_contador": "Tentativa mes aberto",
+        },
+    )
+    assert cur_block.status_code == 400
+
+    prev_ano = hoje.year - 1 if hoje.month == 1 else hoje.year
+    prev_mes = 12 if hoje.month == 1 else hoje.month - 1
+    close_res = client.post(
+        "/contador/fechamento-mes",
+        headers=admin,
+        json={
+            "ano": prev_ano,
+            "mes": prev_mes,
             "fechado": True,
             "ajuste_dre_valor": -100.0,
             "ajuste_dre_descricao": "Depreciação equipamentos",
@@ -162,32 +177,42 @@ def test_v3_payroll_dre_accounting_close_lock_and_card_pix_reconciliation(test_e
     assert close_res.status_code == 200
     assert close_res.json()["fechado"] is True
 
-    dre = client.get(f"/financeiro/dre?ano={hoje.year}&mes={hoje.month}", headers=admin).json()
-    assert dre["custo_folha_total"] == folha["custo_total_folha"]
+    dre = client.get(f"/financeiro/dre?ano={prev_ano}&mes={prev_mes}", headers=admin).json()
     assert dre["ajuste_contador"] == -100.0
     assert dre["fechamento_contabil"]["fechado"] is True
     assert "distribuicao_lucros" in dre
 
-    locked_sale = client.post(
-        "/venda",
+    # Mês anterior fechado bloqueia lançamento retroativo (423)
+    locked_exp = client.post(
+        "/financeiro/despesas",
         headers=admin,
-        json={"itens": [{"produto_id": prod["id"], "quantidade": 1}], "pagamentos": [{"forma": "DINHEIRO", "valor": 12.0}]},
+        json={
+            "descricao": "Despesa retroativa bloqueada",
+            "categoria": "Servicos",
+            "valor": 50.0,
+            "data_vencimento": date(prev_ano, prev_mes, 15).isoformat(),
+        },
     )
-    assert locked_sale.status_code == 423
+    assert locked_exp.status_code == 423
 
-    # Reabre o mês -> volta a permitir venda normalmente
+    # Reabre o mês anterior -> volta a permitir lançamento normalmente
     reopen = client.post(
         "/contador/fechamento-mes",
         headers=admin,
-        json={"ano": hoje.year, "mes": hoje.month, "fechado": False},
+        json={"ano": prev_ano, "mes": prev_mes, "fechado": False},
     )
     assert reopen.status_code == 200
-    ok_sale = client.post(
-        "/venda",
+    ok_exp = client.post(
+        "/financeiro/despesas",
         headers=admin,
-        json={"itens": [{"produto_id": prod["id"], "quantidade": 1}], "pagamentos": [{"forma": "DINHEIRO", "valor": 12.0}]},
+        json={
+            "descricao": "Despesa retroativa liberada",
+            "categoria": "Servicos",
+            "valor": 50.0,
+            "data_vencimento": date(prev_ano, prev_mes, 15).isoformat(),
+        },
     )
-    assert ok_sale.status_code == 201
+    assert ok_exp.status_code == 201
 
 
 def test_v3_scale_barcode_registers_panel_expiry_turnover_and_nfe_link_divergence(test_env):
@@ -214,8 +239,12 @@ def test_v3_scale_barcode_registers_panel_expiry_turnover_and_nfe_link_divergenc
     ).json()
     assert p_kg["vendido_por_peso"] is True
 
-    # Etiqueta 13 dígitos: 2 + 00123 + 0 (pad) + 00500 (500g) + 7 => "2001230005007"
-    scale_res = client.get("/caixa/ler-etiqueta?codigo=2001230005007", headers=operador)
+    # Etiqueta 13 dígitos com DV EAN-13 inválido deve retornar 400
+    bad_dv = client.get("/caixa/ler-etiqueta?codigo=2001230005007", headers=operador)
+    assert bad_dv.status_code == 400
+
+    # Etiqueta 13 dígitos válida (DV EAN-13 mod 10 = 9): 2 + 00123 + 0 + 00500 (500g) + 9 => "2001230005009"
+    scale_res = client.get("/caixa/ler-etiqueta?codigo=2001230005009", headers=operador)
     assert scale_res.status_code == 200
     sd = scale_res.json()
     assert sd["produto_id"] == p_kg["id"]

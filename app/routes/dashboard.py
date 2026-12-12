@@ -45,6 +45,7 @@ def get_busca_global(
     res = global_search(db, q=q)
     if not user_has_permission(current_user, "GESTAO_OPERACAO"):
         res["clientes"] = []
+    if not user_has_permission(current_user, "CONSULTAR_PRODUTO"):
         res["produtos"] = []
     if not user_has_permission(current_user, "FINANCEIRO"):
         res["fornecedores"] = []

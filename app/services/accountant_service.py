@@ -11,6 +11,7 @@ from datetime import date, datetime, time
 from pathlib import Path
 from typing import Any
 
+from fastapi import HTTPException, status
 from fpdf import FPDF
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
@@ -410,3 +411,166 @@ def render_livro_caixa_pdf(db: Session, *, data_inicio: date | None, data_fim: d
         pdf.cell(28, 5.5, f"{item['saldo_acumulado']:.2f}", border=1, align="R", new_x="LMARGIN", new_y="NEXT")
 
     return bytes(pdf.output())
+
+
+def reconcile_external_card_pix_statement(
+    db: Session,
+    *,
+    csv_bytes: bytes,
+    ano: int,
+    mes: int,
+    fonte: str = "ADQUIRENTE",
+) -> dict[str, Any]:
+    """Cruza extrato externo CSV (maquininha/adquirente ou banco PIX) contra PDV e NFC-e autorizadas do mês (DIMP)."""
+    from app.services.tax_intelligence_service import get_card_pix_fiscal_reconciliation
+
+    try:
+        text = csv_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = csv_bytes.decode("latin-1", errors="replace")
+
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if len(lines) < 2:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Arquivo CSV de extrato vazio. Informe ao menos cabeçalho e 1 lançamento (colunas: data, meio, valor).",
+        )
+
+    delimiter = ";" if lines[0].count(";") >= lines[0].count(",") else ","
+    reader = csv.DictReader(io.StringIO("\n".join(lines)), delimiter=delimiter)
+
+    def _parse_brl(raw: str) -> float:
+        s = (raw or "").strip().replace("R$", "").replace(" ", "")
+        if "," in s and "." in s:
+            if s.rfind(",") > s.rfind("."):
+                s = s.replace(".", "").replace(",", ".")
+            else:
+                s = s.replace(",", "")
+        elif "," in s:
+            s = s.replace(",", ".")
+        val = float(s)
+        if val != val or abs(val) == float("inf"):
+            raise ValueError("valor inválido")
+        return round(val, 2)
+
+    def _parse_row_date(raw: str) -> date | None:
+        s = (raw or "").strip()
+        if not s:
+            return None
+        s = s.split(" ")[0].split("T")[0]
+        for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y"):
+            try:
+                return datetime.strptime(s, fmt).date()
+            except ValueError:
+                continue
+        return None
+
+    total_extrato_pix = 0.0
+    total_extrato_cartao = 0.0
+    total_extrato_geral = 0.0
+    total_estornos = 0.0
+    qtd_estornos = 0
+    qtd_fora_competencia = 0
+    qtd_lancamentos = 0
+    erros_linhas: list[str] = []
+
+    for idx, row in enumerate(reader, start=2):
+        norm: dict[str, str] = {}
+        for k, v in row.items():
+            if k is None:
+                if v:
+                    erros_linhas.append(f"Linha {idx}: coluna(s) extra(s) ignorada(s)")
+                continue
+            val_str = v[0] if isinstance(v, list) else (v or "")
+            norm[str(k).strip().lower()] = str(val_str).strip()
+        raw_val = norm.get("valor") or norm.get("valor_bruto") or norm.get("amount") or norm.get("credito") or ""
+        if not raw_val:
+            continue
+        raw_dt = norm.get("data") or norm.get("data_venda") or norm.get("data_transacao") or norm.get("date") or ""
+        if raw_dt:
+            parsed_dt = _parse_row_date(raw_dt)
+            if parsed_dt is None:
+                erros_linhas.append(f"Linha {idx}: data inválida '{raw_dt}'")
+                continue
+            if parsed_dt.year != ano or parsed_dt.month != mes:
+                qtd_fora_competencia += 1
+                continue
+        try:
+            v = _parse_brl(raw_val)
+        except ValueError:
+            erros_linhas.append(f"Linha {idx}: valor inválido '{raw_val}'")
+            continue
+        if v == 0:
+            continue
+        meio_raw = (norm.get("meio") or norm.get("forma") or norm.get("tipo") or norm.get("modalidade") or fonte).upper()
+        if v < 0:
+            qtd_estornos += 1
+            est_abs = abs(v)
+            total_estornos = round(total_estornos + est_abs, 2)
+            if "PIX" in meio_raw:
+                total_extrato_pix = round(total_extrato_pix - est_abs, 2)
+            else:
+                total_extrato_cartao = round(total_extrato_cartao - est_abs, 2)
+            continue
+        qtd_lancamentos += 1
+        total_extrato_geral = round(total_extrato_geral + v, 2)
+        if "PIX" in meio_raw:
+            total_extrato_pix = round(total_extrato_pix + v, 2)
+        else:
+            total_extrato_cartao = round(total_extrato_cartao + v, 2)
+
+    if qtd_lancamentos == 0:
+        msg_extra = f" ({qtd_fora_competencia} linha(s) de outra competência ignorada(s))" if qtd_fora_competencia else ""
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Nenhum lançamento positivo encontrado para {mes:02d}/{ano}{msg_extra}. Colunas esperadas: data;meio;valor.",
+        )
+
+    total_extrato_pix = round(max(0.0, total_extrato_pix), 2)
+    total_extrato_cartao = round(max(0.0, total_extrato_cartao), 2)
+    total_extrato_liquido = round(max(0.0, total_extrato_geral - total_estornos), 2)
+    interno = get_card_pix_fiscal_reconciliation(db, ano=ano, mes=mes)
+    pdv_eletronico = float(interno.get("total_eletronico", 0.0) or 0.0)
+    nfce_autorizadas = float(interno.get("eletronico_com_nota", 0.0) or 0.0)
+
+    dif_extrato_vs_pdv = round(total_extrato_liquido - pdv_eletronico, 2)
+    dif_extrato_vs_nfce = round(total_extrato_liquido - nfce_autorizadas, 2)
+
+    alertas: list[str] = []
+    if qtd_fora_competencia > 0:
+        alertas.append(f"{qtd_fora_competencia} lançamento(s) com data fora de {mes:02d}/{ano} foram ignorados na conciliação.")
+    if qtd_estornos > 0:
+        alertas.append(f"Detectados {qtd_estornos} estorno(s)/chargeback(s) somando R$ {total_estornos:.2f} (líquido considerado: R$ {total_extrato_liquido:.2f}).")
+    if dif_extrato_vs_nfce > 1.0:
+        alertas.append(
+            f"Risco DIMP/Malha Fina: o extrato bancário/adquirente líquido (R$ {total_extrato_liquido:.2f}) excede as NFC-e autorizadas "
+            f"(R$ {nfce_autorizadas:.2f}) em R$ {dif_extrato_vs_nfce:.2f}."
+        )
+    if abs(dif_extrato_vs_pdv) > 1.0:
+        alertas.append(
+            f"Divergência Extrato × PDV de R$ {dif_extrato_vs_pdv:+.2f}: confira vendas passadas na maquininha sem lançamento no PDV ou taxas descontadas."
+        )
+    if not alertas:
+        alertas.append("Conciliação externa OK: extrato de adquirente/PIX compatível com o PDV e com as notas fiscais autorizadas.")
+
+    return {
+        "ano": ano,
+        "mes": mes,
+        "fonte": fonte.upper(),
+        "qtd_lancamentos_extrato": qtd_lancamentos,
+        "qtd_fora_competencia": qtd_fora_competencia,
+        "qtd_estornos": qtd_estornos,
+        "total_estornos": total_estornos,
+        "total_estornos_extrato": total_estornos,
+        "total_extrato_geral": total_extrato_geral,
+        "total_extrato_liquido": total_extrato_liquido,
+        "total_extrato_pix": total_extrato_pix,
+        "total_extrato_cartao": total_extrato_cartao,
+        "total_pdv_eletronico": pdv_eletronico,
+        "total_nfce_autorizadas": nfce_autorizadas,
+        "diferenca_extrato_vs_pdv": dif_extrato_vs_pdv,
+        "diferenca_extrato_vs_nfce": dif_extrato_vs_nfce,
+        "status_conciliacao": "DIVERGENTE" if (dif_extrato_vs_nfce > 1.0 or abs(dif_extrato_vs_pdv) > 1.0) else "CONCILIADO",
+        "alertas": alertas,
+        "erros_linhas": erros_linhas[:10],
+    }

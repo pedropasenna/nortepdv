@@ -22,6 +22,7 @@ class UserOut(BaseModel):
     role: str
     ativo: bool
     manager_card_hint: str | None = None
+    tem_pin_gerente: bool = False
     criado_em: datetime
 
 
@@ -51,6 +52,9 @@ class UserUpdate(BaseModel):
 class ManagerCardUpdateRequest(BaseModel):
     card_code: str | None = Field(default=None, max_length=80)
     gerar_automatico: bool = False
+    manager_pin: str | None = Field(default=None, max_length=12)
+    remover_pin: bool = False
+    remover_cartao: bool = False
 
 
 class ManagerCardPdfRequest(BaseModel):
@@ -62,6 +66,7 @@ class ManagerAuthorizeRequest(BaseModel):
     manager_username: str | None = None
     manager_password: str | None = None
     manager_card_code: str | None = None
+    manager_pin: str | None = Field(default=None, max_length=12)
 
 
 class ManagerAuthorizeResponse(BaseModel):
@@ -77,4 +82,5 @@ class ManagerAuthFields(BaseModel):
     manager_username: str | None = None
     manager_password: str | None = None
     manager_card_code: str | None = None
+    manager_pin: str | None = Field(default=None, max_length=12)
     manager_auth_tokens: list[str] = Field(default_factory=list)

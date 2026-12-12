@@ -15,7 +15,7 @@ from typing import Any, Callable
 from fastapi import Depends, Header, HTTPException, status
 from sqlalchemy.orm import Session
 
-from app.config import LOGIN_LOCKOUT_MINUTES, LOGIN_MAX_ATTEMPTS, SECRET_KEY, TOKEN_TTL_HOURS
+from app.config import IS_PRODUCTION, LOGIN_LOCKOUT_MINUTES, LOGIN_MAX_ATTEMPTS, SECRET_KEY, TOKEN_TTL_HOURS
 from app.database import get_db
 from app.models.user import ManagerAuthGrant, User, UserRole
 
@@ -99,6 +99,7 @@ ROLE_PERMISSIONS: dict[str, set[str]] = {
         "VISUALIZAR_CUSTO",
         "DESCARTE_LOTE",
         "GERENCIAR_PRODUTOS",
+        "EDITAR_FISCAL_PRODUTO",
         "NOTAS_FISCAIS",
         "CONSULTAR_NFE",
         "IMPORTAR_NFE",
@@ -109,6 +110,7 @@ ROLE_PERMISSIONS: dict[str, set[str]] = {
         "ACESSAR_GESTAO",
         "CONSULTAR_PRODUTO",
         "VISUALIZAR_CUSTO",
+        "EDITAR_FISCAL_PRODUTO",
         "NOTAS_FISCAIS",
         "CONSULTAR_NFE",
         "FINANCEIRO",
@@ -130,6 +132,7 @@ ROLE_PERMISSIONS: dict[str, set[str]] = {
         "VISUALIZAR_CUSTO",
         "DESCARTE_LOTE",
         "GERENCIAR_PRODUTOS",
+        "EDITAR_FISCAL_PRODUTO",
         "NOTAS_FISCAIS",
         "CONSULTAR_NFE",
         "IMPORTAR_NFE",
@@ -143,6 +146,34 @@ ROLE_PERMISSIONS: dict[str, set[str]] = {
         "GERENCIAR_USUARIOS",
     },
 }
+
+_WEAK_CARD_CODES = {
+    "123456", "12345678", "000000", "00000000", "111111", "11111111",
+    "ABCDEF", "ABCDEFGH", "GERENTE", "ADMIN123",
+}
+
+
+def validate_manager_card_code(card_code: str) -> str:
+    """Valida que o código do crachá não é curto, trivial ou previsível."""
+    clean = (card_code or "").strip()
+    if len(clean) < 8:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Código do crachá deve ter ao menos 8 caracteres (use 'Gerar automático' para código aleatório seguro).",
+        )
+    upper = clean.upper()
+    alnum = upper.replace("-", "")
+    if len(set(alnum)) <= 2 or alnum in _WEAK_CARD_CODES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Código do crachá muito previsível ou repetitivo. Use um código aleatório forte.",
+        )
+    if IS_PRODUCTION and (upper.startswith("MGR-ADMIN") or upper.startswith("MGR-GERENTE") or len(clean) < 10):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Em produção, o crachá do gerente deve ter ao menos 10 caracteres aleatórios e não pode usar códigos padrão.",
+        )
+    return clean
 
 # Seed inicial documentado (Seção 9)
 DEFAULT_USERS: list[tuple[str, str, str, str]] = [
@@ -248,10 +279,6 @@ def seed_default_users(db: Session) -> None:
                 )
             )
             changed = True
-        elif default_card and not existing.manager_card_hash:
-            existing.manager_card_hash = hash_manager_card(default_card)
-            existing.manager_card_hint = mask_card_hint(default_card)
-            changed = True
     if changed:
         db.commit()
 
@@ -332,8 +359,9 @@ def authenticate_manager_by_card(
     card_code: str,
     *,
     requester: User | None = None,
+    manager_pin: str | None = None,
 ) -> User | None:
-    """Autentica um gerente/admin ativo pelo código escaneado do seu cartão de autorização."""
+    """Autentica um gerente/admin ativo pelo código escaneado do seu cartão de autorização (+ PIN se configurado)."""
     _check_and_record_card_failure(db, requester, record_failure=False)
     clean = (card_code or "").strip()
     if len(clean) < 4:
@@ -353,12 +381,43 @@ def authenticate_manager_by_card(
         _check_and_record_card_failure(db, requester, record_failure=True)
         return None
     now = datetime.now()
-    if user.locked_until and user.locked_until > now:
-        remaining = max(1, int((user.locked_until - now).total_seconds() // 60) + 1)
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail=f"Conta do gerente temporariamente bloqueada. Aguarde {remaining} minuto(s).",
-        )
+    if user.locked_until:
+        if user.locked_until > now:
+            remaining = max(1, int((user.locked_until - now).total_seconds() // 60) + 1)
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=f"Conta do gerente temporariamente bloqueada. Aguarde {remaining} minuto(s).",
+            )
+        # Lockout expirado: zera tentativas acumuladas
+        user.failed_login_attempts = 0
+        user.locked_until = None
+        db.commit()
+    if user.manager_pin_hash:
+        clean_pin = (manager_pin or "").strip()
+        if not clean_pin:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="PIN do crachá obrigatório: informe o PIN numérico do gerente para confirmar.",
+            )
+        if not verify_password(clean_pin, user.manager_pin_hash):
+            # Persiste falha e locked_until ANTES de levantar HTTP 429 em memória (evita perder lockout na 5ª tentativa)
+            user.failed_login_attempts = int(user.failed_login_attempts or 0) + 1
+            if user.failed_login_attempts >= LOGIN_MAX_ATTEMPTS:
+                user.locked_until = now + timedelta(minutes=LOGIN_LOCKOUT_MINUTES)
+            db.commit()
+            _check_and_record_card_failure(db, requester, record_failure=True)
+            if user.locked_until and user.locked_until > now:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail=f"Conta do gerente temporariamente bloqueada após {LOGIN_MAX_ATTEMPTS} tentativas inválidas.",
+                )
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="PIN do crachá do gerente incorreto.",
+            )
+        if user.failed_login_attempts:
+            user.failed_login_attempts = 0
+            user.locked_until = None
     _clear_card_failures(requester)
     return user
 
@@ -371,6 +430,7 @@ def create_manager_auth_grant(
     manager_username: str | None = None,
     manager_password: str | None = None,
     manager_card_code: str | None = None,
+    manager_pin: str | None = None,
     ttl_minutes: int = 15,
 ) -> tuple[ManagerAuthGrant, User]:
     """Cria um token de autorização pontual de USO ÚNICO sem alterar a sessão do operador."""
@@ -378,7 +438,7 @@ def create_manager_auth_grant(
     metodo = "SENHA"
 
     if manager_card_code and manager_card_code.strip():
-        manager = authenticate_manager_by_card(db, manager_card_code, requester=requester)
+        manager = authenticate_manager_by_card(db, manager_card_code, requester=requester, manager_pin=manager_pin)
         metodo = "CARTAO"
         if manager is None or not user_has_permission(manager, permission):
             raise HTTPException(
@@ -516,6 +576,7 @@ def verify_permission(
     manager_username: str | None = None,
     manager_password: str | None = None,
     manager_card_code: str | None = None,
+    manager_pin: str | None = None,
 ) -> str | None:
     """Valida permissão do usuário ou elevação pontual por credenciais ou cartão de gerente/admin.
 
@@ -525,7 +586,7 @@ def verify_permission(
         return None
 
     if manager_card_code and manager_card_code.strip():
-        manager = authenticate_manager_by_card(db, manager_card_code, requester=user)
+        manager = authenticate_manager_by_card(db, manager_card_code, requester=user, manager_pin=manager_pin)
         if manager is not None and user_has_permission(manager, permission):
             return manager.username
         raise HTTPException(
@@ -592,25 +653,26 @@ def get_optional_user(
     return user
 
 
-def _extract_manager_credentials(kwargs: dict[str, Any]) -> tuple[str | None, str | None, str | None]:
+def _extract_manager_credentials(kwargs: dict[str, Any]) -> tuple[str | None, str | None, str | None, str | None]:
     m_user = kwargs.get("manager_username")
     m_pass = kwargs.get("manager_password")
     m_card = kwargs.get("manager_card_code")
+    m_pin = kwargs.get("manager_pin")
     if (m_user and m_pass) or m_card:
-        return m_user, m_pass, m_card
+        return m_user, m_pass, m_card, m_pin
 
     for val in kwargs.values():
         if hasattr(val, "manager_card_code") and getattr(val, "manager_card_code"):
-            return None, None, getattr(val, "manager_card_code")
+            return None, None, getattr(val, "manager_card_code"), getattr(val, "manager_pin", None)
         if hasattr(val, "manager_username") and hasattr(val, "manager_password"):
             if val.manager_username and val.manager_password:
-                return val.manager_username, val.manager_password, None
+                return val.manager_username, val.manager_password, None, None
         elif isinstance(val, dict):
             if val.get("manager_card_code"):
-                return None, None, str(val["manager_card_code"])
+                return None, None, str(val["manager_card_code"]), val.get("manager_pin")
             if val.get("manager_username") and val.get("manager_password"):
-                return str(val["manager_username"]), str(val["manager_password"]), None
-    return None, None, None
+                return str(val["manager_username"]), str(val["manager_password"]), None, None
+    return None, None, None, None
 
 
 def require_any_permission(*permissions: str) -> Callable:
@@ -660,8 +722,8 @@ def require_permission(permission: str) -> Callable:
                 current_user: User | None = kwargs.get("current_user")
                 if db is None or current_user is None:
                     raise HTTPException(status_code=500, detail="Dependências de autenticação ausentes na rota.")
-                m_user, m_pass, m_card = _extract_manager_credentials(kwargs)
-                authorized_by = verify_permission(db, current_user, permission, m_user, m_pass, m_card)
+                m_user, m_pass, m_card, m_pin = _extract_manager_credentials(kwargs)
+                authorized_by = verify_permission(db, current_user, permission, m_user, m_pass, m_card, m_pin)
                 setattr(current_user, "_authorized_by", authorized_by)
                 return await func(*args, **kwargs)
 
@@ -673,8 +735,8 @@ def require_permission(permission: str) -> Callable:
             current_user: User | None = kwargs.get("current_user")
             if db is None or current_user is None:
                 raise HTTPException(status_code=500, detail="Dependências de autenticação ausentes na rota.")
-            m_user, m_pass, m_card = _extract_manager_credentials(kwargs)
-            authorized_by = verify_permission(db, current_user, permission, m_user, m_pass, m_card)
+            m_user, m_pass, m_card, m_pin = _extract_manager_credentials(kwargs)
+            authorized_by = verify_permission(db, current_user, permission, m_user, m_pass, m_card, m_pin)
             setattr(current_user, "_authorized_by", authorized_by)
             return func(*args, **kwargs)
 

@@ -35,8 +35,12 @@ ACTION_LABELS: dict[str, str] = {
     "CANCELAR_CARRINHO": "Venda cancelada no caixa",
     "DESCONTO_ACIMA_LIMITE": "Desconto especial",
     "AJUSTE_ESTOQUE": "Ajuste de estoque",
+    "ALTERACAO_PRECO": "Alteração de preço",
+    "AJUSTE_CUSTO": "Ajuste de custo",
+    "ATUALIZAR_FISCAL_PRODUTO": "Cadastro fiscal atualizado",
     "DESCARTE_LOTE": "Descarte de lote",
     "APLICAR_PROMOCAO_LOTE": "Promoção de validade",
+    "DESATIVAR_PROMOCAO_LOTE": "Promoção encerrada",
     "IMPORTAR_NFE": "Importação de NF-e",
     "IMPORTAR_PLANILHA_ESTOQUE": "Importação de planilha",
     "EMITIR_DOCUMENTO_FISCAL": "Nota fiscal emitida",
@@ -391,6 +395,36 @@ def format_audit_details(
             if labels:
                 metodo_txt = f" · via {' e '.join(labels)}"
         return f"{'; '.join(partes)}{venda_txt} (de {_fmt_brl(subtotal)} para {_fmt_brl(total)}){metodo_txt}."
+
+    if code == "ALTERACAO_PRECO":
+        nome_prod = data.get("produto_nome") or f"Produto #{data.get('produto_id', '')}"
+        ant = data.get("preco_anterior")
+        novo = _fmt_brl(data.get("preco_novo", 0))
+        custo = _fmt_brl(data.get("custo_atual", 0))
+        abaixo = f" (⚠ abaixo do custo de {custo})" if data.get("abaixo_do_custo") else ""
+        motivo = f" — Motivo: {data.get('motivo')}" if data.get("motivo") else ""
+        if ant is not None:
+            return f"Preço de {nome_prod} alterado de {_fmt_brl(ant)} para {novo}{abaixo}{motivo}."
+        return f"Preço de {nome_prod} definido em {novo}{abaixo}{motivo}."
+
+    if code == "AJUSTE_CUSTO":
+        nome_prod = data.get("produto_nome") or f"Produto #{data.get('produto_id', '')}"
+        ant = _fmt_brl(data.get("custo_anterior", 0))
+        novo = _fmt_brl(data.get("custo_novo", 0))
+        motivo = f" — Motivo: {data.get('motivo')}" if data.get("motivo") else ""
+        return f"Custo médio de {nome_prod} ajustado manualmente de {ant} para {novo}{motivo}."
+
+    if code == "ATUALIZAR_FISCAL_PRODUTO":
+        nome_prod = data.get("produto_nome") or f"Produto #{data.get('produto_id', '')}"
+        campos = ", ".join(data.get("campos") or [])
+        depois = data.get("depois") or {}
+        detalhe = f" (NCM: {depois.get('ncm') or '-'}, CEST: {depois.get('cest') or '-'})"
+        return f"Campos fiscais de {nome_prod} atualizados ({campos}){detalhe}."
+
+    if code == "DESATIVAR_PROMOCAO_LOTE":
+        nome_prod = data.get("produto_nome") or f"Produto #{data.get('produto_id', '')}"
+        lote = data.get("codigo_lote") or f"#{data.get('batch_id', '')}"
+        return f"Promoção do lote {lote} de {nome_prod} encerrada (voltou ao preço normal)."
 
     if code == "AJUSTE_ESTOQUE":
         pid = data.get("produto_id")

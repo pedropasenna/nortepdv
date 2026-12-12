@@ -66,13 +66,19 @@ def test_v4_price_tampering_payment_enum_and_sangria_limit(test_env):
     )
     assert ok_san.status_code == 201, ok_san.text
 
-    # 5. Fechamento cego com divergência > R$ 50 exige recontagem (409) antes de confirmar
+    # 5. Fechamento cego com divergência > R$ 50 exige recontagem (409) e autorização de gerente na 2ª tentativa (403 sem gerente)
     recount = client.post("/caixa/fechar", headers=operador, json={"valor_contado": 100.0})
     assert recount.status_code == 409
-    confirmed = client.post(
+    no_mgr = client.post(
         "/caixa/fechar",
         headers=operador,
         json={"valor_contado": 100.0, "confirmar_diferenca": True},
+    )
+    assert no_mgr.status_code == 403
+    confirmed = client.post(
+        "/caixa/fechar",
+        headers=operador,
+        json={"valor_contado": 100.0, "confirmar_diferenca": True, "manager_card_code": "MGR-GERENTE-001"},
     )
     assert confirmed.status_code == 200
     assert confirmed.json()["fechamento_cego"] is True

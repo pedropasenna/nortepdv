@@ -130,6 +130,11 @@ def post_fechar_caixa(
         user=current_user,
         sessao_id=payload.sessao_id,
         confirmar_diferenca=payload.confirmar_diferenca,
+        manager_username=payload.manager_username,
+        manager_password=payload.manager_password,
+        manager_card_code=payload.manager_card_code,
+        manager_pin=payload.manager_pin,
+        manager_auth_tokens=payload.manager_auth_tokens,
     )
 
 

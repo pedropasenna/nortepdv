@@ -80,11 +80,11 @@
   --primary-fg: #C8FF00;
   --primary-soft: #E5F5A8;
   --primary-soft-text: #1B2B00;
-  --accent: #3F6212;
-  --success: #0F766E;
-  --success-hover: #0B5E57;
+  --accent: #2D4A0A;
+  --success: #0B5E4E;
+  --success-hover: #08483C;
   --success-fg: #FFFFFF;
-  --success-soft: #CCFBF1;
+  --success-soft: #D1FAE5;
   --warning: #B45309;
   --warning-hover: #92400E;
   --warning-fg: #FFFFFF;
@@ -1439,6 +1439,37 @@ tbody tr:hover { background: var(--surface-hover); }
   display: block;
   font-size: 28px;
   line-height: 1.1;
+}
+.receipt-line {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 3px 0;
+}
+.receipt-line-val {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.text-warn { color: var(--warning); font-weight: 700; }
+.text-danger { color: var(--danger); font-weight: 700; }
+.text-ok { color: var(--success); font-weight: 700; }
+.row-alert-high { background: var(--danger-soft) !important; }
+.fiscal-tip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  background: var(--bg-subtle);
+  color: var(--text-muted);
+  font-size: 10px;
+  font-weight: 800;
+  cursor: help;
+  margin-left: 3px;
+  vertical-align: middle;
 }
 
 @media (max-width: 1024px) {

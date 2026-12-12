@@ -20,6 +20,7 @@ DATABASE_URL: str = os.getenv("PDV_DATABASE_URL", f"sqlite:///{DB_PATH.as_posix(
 _DEFAULT_INSECURE_SECRET = "pdv-offline-first-local-secret-key-v1"
 ENVIRONMENT: str = os.getenv("PDV_ENV", "development").strip().lower()
 IS_PRODUCTION: bool = ENVIRONMENT in ("prod", "production")
+ENABLE_DOCS: bool = os.getenv("PDV_ENABLE_DOCS", "false").strip().lower() in ("1", "true", "yes")
 
 
 def _load_or_generate_secret_key() -> str:

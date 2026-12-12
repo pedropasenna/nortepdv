@@ -35,7 +35,7 @@ class BatchOut(BaseModel):
     data_fim_promocao: datetime | None
 
 
-class ProductCreate(BaseModel):
+class ProductCreate(ManagerAuthFields):
     model_config = ConfigDict(allow_inf_nan=False)
 
     nome: str = Field(..., min_length=1, max_length=200)
@@ -61,15 +61,17 @@ class ProductCreate(BaseModel):
     codigo_balanca: str | None = Field(default=None, max_length=10)
     data_validade_inicial: date | None = None
     codigo_lote_inicial: str | None = None
+    confirmar_abaixo_custo: bool = False
+    motivo_preco: str | None = Field(default=None, max_length=255)
 
     @model_validator(mode="after")
     def _validate_promo_price(self):
-        if self.preco_promocional is not None and self.preco_venda > 0 and self.preco_promocional >= self.preco_venda:
+        if self.preco_promocional is not None and self.preco_promocional >= self.preco_venda:
             raise ValueError("Preço promocional deve ser menor que o preço de venda normal.")
         return self
 
 
-class ProductUpdate(BaseModel):
+class ProductUpdate(ManagerAuthFields):
     model_config = ConfigDict(allow_inf_nan=False)
 
     nome: str | None = Field(default=None, min_length=1, max_length=200)
@@ -92,6 +94,23 @@ class ProductUpdate(BaseModel):
     fiscal_group_id: int | None = None
     vendido_por_peso: bool | None = None
     codigo_balanca: str | None = Field(default=None, max_length=10)
+    confirmar_abaixo_custo: bool = False
+    motivo_preco: str | None = Field(default=None, max_length=255)
+    forcar_ajuste_custo: bool = False
+    motivo_ajuste_custo: str | None = Field(default=None, max_length=255)
+
+
+class ProductFiscalUpdate(BaseModel):
+    """Permite ao Contador (e Gerente/Admin) editar exclusivamente campos fiscais do produto (sem preço/custo/estoque)."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    ncm: str | None = Field(default=None, max_length=20)
+    cest: str | None = Field(default=None, max_length=12)
+    origem: str | None = Field(default=None, max_length=2)
+    fiscal_group_id: int | None = None
+    ibs_cbs_cst: str | None = Field(default=None, max_length=10)
+    c_class_trib: str | None = Field(default=None, max_length=20)
 
 
 class ProductOut(BaseModel):

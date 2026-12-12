@@ -170,28 +170,27 @@ def test_redteam_cash_offline_bypass_blind_close_oracle_and_nfce_cancel_lock(tes
     )
     assert c_blocked.status_code == 409
 
-    # Cancela NFC-e primeiro (gerente) -> agora o cancelamento da venda funciona
-    assert (
-        client.post(
-            "/fiscal/cancelar",
-            headers=gerente,
-            json={
-                "fiscal_id": nf1.json()["id"],
-                "justificativa": "Cancelamento de teste com mais de quinze caracteres",
-            },
-        ).status_code
-        == 200
+    # Cancela NFC-e primeiro (gerente) -> com cancelar_venda=True (padrão seguro), já cancela a venda vinculada e estorna estoque
+    r_canc_nf = client.post(
+        "/fiscal/cancelar",
+        headers=gerente,
+        json={
+            "fiscal_id": nf1.json()["id"],
+            "justificativa": "Cancelamento de teste com mais de quinze caracteres",
+        },
     )
+    assert r_canc_nf.status_code == 200
+    # Venda já foi cancelada junto com a NFC-e -> tentar cancelar de novo retorna 400
     assert (
         client.post(
             f"/venda/{sale['id']}/cancelar",
             headers=operador,
             json={"motivo": "Cancelamento apos cancelamento fiscal"},
         ).status_code
-        == 200
+        == 400
     )
 
-    # 5. Nova venda em dinheiro para testar Fechamento Cego sem oráculo e sem vazamento de DINHEIRO
+    # 5. Nova venda em dinheiro para testar Fechamento Cego sem oráculo e com gerente na 2ª tentativa > R$ 50
     client.post(
         "/venda",
         headers=operador,
@@ -203,8 +202,13 @@ def test_redteam_cash_offline_bypass_blind_close_oracle_and_nfce_cancel_lock(tes
     # Esperado = 130.0; envia 10.0 (dif > 50) -> 409 exige recontagem
     r_c1 = client.post("/caixa/fechar", headers=operador, json={"valor_contado": 10.0})
     assert r_c1.status_code == 409
-    # Segunda tentativa sem confirmar_recontagem ainda exige confirmação ou fecha com confirmar_recontagem=True
-    r_c2 = client.post("/caixa/fechar", headers=operador, json={"valor_contado": 10.0, "confirmar_recontagem": True})
+    # Segunda tentativa sem gerente -> 403 sem vazar esperado/diferença; com crachá de gerente fecha
+    assert client.post("/caixa/fechar", headers=operador, json={"valor_contado": 10.0, "confirmar_recontagem": True}).status_code == 403
+    r_c2 = client.post(
+        "/caixa/fechar",
+        headers=operador,
+        json={"valor_contado": 10.0, "confirmar_recontagem": True, "manager_card_code": "MGR-GERENTE-001"},
+    )
     assert r_c2.status_code == 200
     body_close = r_c2.json()
     assert body_close["valor_esperado"] is None
@@ -326,15 +330,18 @@ def test_redteam_nfe_xxe_payable_partial_cashbook_lucro_real_and_month_lock(test
     assert ap_data["regime"] == "REAL"
     assert ap_data["irpj_csll_mes"] == 0.0
 
-    # 5. Trava contábil HTTP 423 também bloqueia edição/exclusão de despesa no mês fechado
+    # 5. Trava contábil HTTP 423 bloqueia edição/exclusão de despesa em mês anterior fechado (mês atual retorna 400 ao tentar fechar)
+    prev_ano = hoje.year - 1 if hoje.month == 1 else hoje.year
+    prev_mes = 12 if hoje.month == 1 else hoje.month - 1
+    prev_dt = date(prev_ano, prev_mes, 15)
     exp_r = client.post(
         "/financeiro/despesas",
         headers=admin,
         json={
-            "descricao": "Internet Loja",
+            "descricao": "Internet Loja Mes Anterior",
             "categoria": "Servicos",
             "valor": 120.0,
-            "data_vencimento": hoje.isoformat(),
+            "data_vencimento": prev_dt.isoformat(),
         },
     )
     exp_id = exp_r.json()["id"]
@@ -342,18 +349,26 @@ def test_redteam_nfe_xxe_payable_partial_cashbook_lucro_real_and_month_lock(test
         client.post(
             "/contador/fechamento-mes",
             headers=admin,
-            json={"ano": hoje.year, "mes": hoje.month, "acao": "FECHAR", "observacao": "Fechamento RedTeam"},
+            json={"ano": hoje.year, "mes": hoje.month, "fechado": True, "comentario_contador": "Mes em curso bloqueado"},
+        ).status_code
+        == 400
+    )
+    assert (
+        client.post(
+            "/contador/fechamento-mes",
+            headers=admin,
+            json={"ano": prev_ano, "mes": prev_mes, "fechado": True, "comentario_contador": "Fechamento RedTeam"},
         ).status_code
         == 200
     )
     assert client.put(f"/financeiro/despesas/{exp_id}", headers=admin, json={"valor": 150.0}).status_code == 423
     assert client.delete(f"/financeiro/despesas/{exp_id}", headers=admin).status_code == 423
-    # Reabre o mês para não interferir
+    # Reabre o mês anterior para não interferir
     assert (
         client.post(
             "/contador/fechamento-mes",
             headers=admin,
-            json={"ano": hoje.year, "mes": hoje.month, "acao": "REABRIR", "observacao": "Reabertura teste"},
+            json={"ano": prev_ano, "mes": prev_mes, "fechado": False, "comentario_contador": "Reabertura teste"},
         ).status_code
         == 200
     )
@@ -712,11 +727,26 @@ def test_redteam_round3_hardening(test_env, monkeypatch):
     assert xml_call["auth"] == ("tok_test_focus_secret", "")
     assert s3_call["auth"] is None
 
-    # Inutilização em modo real Focus NFe também funciona sem AttributeError
+    # Inutilização em modo real Focus NFe exige confirmar_salto=True quando há salto e funciona sem AttributeError
+    assert (
+        client.post(
+            "/fiscal/inutilizar",
+            headers=admin,
+            json={"modelo": "65", "serie": 1, "numero_inicial": 950, "numero_final": 951, "justificativa": "Teste inutilizacao real R3"},
+        ).status_code
+        == 409
+    )
     r_inut = client.post(
         "/fiscal/inutilizar",
         headers=admin,
-        json={"modelo": "65", "serie": 1, "numero_inicial": 950, "numero_final": 951, "justificativa": "Teste inutilizacao real R3"},
+        json={
+            "modelo": "65",
+            "serie": 1,
+            "numero_inicial": 950,
+            "numero_final": 951,
+            "justificativa": "Teste inutilizacao real R3",
+            "confirmar_salto": True,
+        },
     )
     assert r_inut.status_code == 201, r_inut.text
     assert r_inut.json()["modo"] == "HOMOLOGACAO"

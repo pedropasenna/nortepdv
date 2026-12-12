@@ -83,7 +83,11 @@ def update_supplier(
     supplier = db.query(Supplier).filter(Supplier.id == supplier_id).first()
     if supplier is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Fornecedor não encontrado.")
-    for field, val in payload.model_dump(exclude_unset=True).items():
+    updates = payload.model_dump(exclude_unset=True)
+    from app.validators import reject_null_for_not_null_columns
+
+    reject_null_for_not_null_columns(Supplier, updates)
+    for field, val in updates.items():
         setattr(supplier, field, val)
     db.commit()
     db.refresh(supplier)
@@ -136,6 +140,10 @@ def create_expense(
     assert_period_open(db, payload.data_vencimento, "despesa")
     if payload.data_pagamento is not None:
         assert_period_open(db, payload.data_pagamento, "pagamento de despesa")
+    if payload.fornecedor_id is not None:
+        sup = db.query(Supplier).filter(Supplier.id == payload.fornecedor_id).first()
+        if sup is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Fornecedor não encontrado.")
     expense = Expense(
         descricao=payload.descricao,
         categoria=payload.categoria,
@@ -219,6 +227,13 @@ def update_expense(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Despesa não encontrada.")
     _assert_expense_periods_open(db, expense, "alteração de despesa")
     updates = payload.model_dump(exclude_unset=True)
+    from app.validators import reject_null_for_not_null_columns
+
+    reject_null_for_not_null_columns(Expense, updates)
+    if updates.get("fornecedor_id") is not None:
+        sup = db.query(Supplier).filter(Supplier.id == updates["fornecedor_id"]).first()
+        if sup is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Fornecedor não encontrado.")
     if updates.get("data_vencimento") is not None:
         assert_period_open(db, updates["data_vencimento"], "alteração de despesa")
     if updates.get("data_pagamento") is not None:
@@ -268,6 +283,14 @@ def create_payable(
     current_user: User = Depends(get_current_user),
 ):
     assert_period_open(db, payload.data_vencimento, "conta a pagar")
+    if payload.fornecedor_id is not None:
+        sup = db.query(Supplier).filter(Supplier.id == payload.fornecedor_id).first()
+        if sup is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Fornecedor não encontrado.")
+    if payload.expense_id is not None:
+        exp_ref = db.query(Expense).filter(Expense.id == payload.expense_id).first()
+        if exp_ref is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Despesa vinculada não encontrada.")
     payable = Payable(
         expense_id=payload.expense_id,
         fornecedor_id=payload.fornecedor_id,
@@ -462,6 +485,9 @@ def update_employee(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Funcionário/sócio não encontrado.")
     _assert_payroll_periods_open(db, emp.data_admissao, "alteração de funcionário/sócio na folha")
     updates = payload.model_dump(exclude_unset=True)
+    from app.validators import reject_null_for_not_null_columns
+
+    reject_null_for_not_null_columns(Employee, updates)
     if updates.get("data_admissao") is not None:
         _assert_payroll_periods_open(db, updates["data_admissao"], "alteração da data de admissão na folha")
     for field, val in updates.items():

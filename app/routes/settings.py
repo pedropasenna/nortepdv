@@ -16,7 +16,7 @@ from app.auth import get_current_user, require_permission, user_has_permission
 from app.config import DATA_DIR, ensure_directories
 from app.database import get_db
 from app.models.product import Product
-from app.models.settings import FiscalGroup, HistoricalRevenue
+from app.models.settings import FiscalGroup, HistoricalRevenue, StoreSettings
 from app.models.user import User
 from app.services.audit_service import log_audit
 from app.services.settings_service import (
@@ -119,6 +119,7 @@ class FiscalGroupCreate(BaseModel):
     cfop_padrao: str = Field(default="5102", max_length=10)
     pis_cofins_cst: str = Field(default="49", max_length=10)
     st_recolhida: bool = False
+    isencao_icms_simples: bool = False
     monofasico: bool = False
     aliquota_zero_pis_cofins: bool = False
     aliquota_icms: float = Field(default=0.0, ge=0, le=35)
@@ -138,6 +139,7 @@ class FiscalGroupUpdate(BaseModel):
     cfop_padrao: str | None = Field(default=None, max_length=10)
     pis_cofins_cst: str | None = Field(default=None, max_length=10)
     st_recolhida: bool | None = None
+    isencao_icms_simples: bool | None = None
     monofasico: bool | None = None
     aliquota_zero_pis_cofins: bool | None = None
     aliquota_icms: float | None = Field(default=None, ge=0, le=35)
@@ -391,6 +393,9 @@ def update_loja_settings(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=f"Acesso negado para o perfil '{current_user.role}'.",
             )
+    from app.validators import reject_null_for_not_null_columns
+
+    reject_null_for_not_null_columns(StoreSettings, changes)
     st = get_or_create_store_settings(db)
     # Ignora placeholder mascarado de csc_token caso reenviado pelo formulário
     if "csc_token" in changes and isinstance(changes["csc_token"], str) and changes["csc_token"].strip().startswith("••••"):
@@ -441,6 +446,31 @@ def post_testar_sefaz(
     return test_sefaz_connection(db)
 
 
+@router.get("/caixa/grupos-fiscais")
+@require_permission("OPERAR_CAIXA")
+def list_fiscal_groups_for_cash(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Lista enxuta de grupos fiscais para classificação de Produto Diverso no Caixa."""
+    from app.services.settings_service import seed_default_fiscal_groups
+
+    seed_default_fiscal_groups(db)
+    groups = db.query(FiscalGroup).order_by(FiscalGroup.padrao.desc(), FiscalGroup.id.asc()).all()
+    return {
+        "grupos": [
+            {
+                "id": g.id,
+                "nome": g.nome,
+                "csosn_cst": g.csosn_cst,
+                "cfop_padrao": g.cfop_padrao,
+                "padrao": bool(g.padrao),
+            }
+            for g in groups
+        ]
+    }
+
+
 @router.get("/tributacao/grupos")
 @require_permission("TRIBUTACAO")
 def get_fiscal_groups(
@@ -482,8 +512,11 @@ def create_fiscal_group(
         "cfop_padrao": grp.cfop_padrao,
         "pis_cofins_cst": grp.pis_cofins_cst,
         "st_recolhida": grp.st_recolhida,
+        "isencao_icms_simples": bool(getattr(grp, "isencao_icms_simples", False)),
         "monofasico": grp.monofasico,
+        "aliquota_zero_pis_cofins": bool(getattr(grp, "aliquota_zero_pis_cofins", False)),
         "aliquota_icms": grp.aliquota_icms,
+        "ibs_cbs_beneficio": getattr(grp, "ibs_cbs_beneficio", "PADRAO"),
         "conferido_contador": grp.conferido_contador,
         "padrao": grp.padrao,
     }
@@ -501,6 +534,9 @@ def update_fiscal_group(
     if grp is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Grupo fiscal não encontrado.")
     data = payload.model_dump(exclude_unset=True)
+    from app.validators import reject_null_for_not_null_columns
+
+    reject_null_for_not_null_columns(FiscalGroup, data)
     if "nome" in data and data["nome"] is not None:
         clean_nome = data["nome"].strip()
         dup = db.query(FiscalGroup).filter(FiscalGroup.nome == clean_nome, FiscalGroup.id != group_id).first()
@@ -530,7 +566,11 @@ def update_fiscal_group(
         "cfop_padrao": grp.cfop_padrao,
         "pis_cofins_cst": grp.pis_cofins_cst,
         "st_recolhida": grp.st_recolhida,
+        "isencao_icms_simples": bool(getattr(grp, "isencao_icms_simples", False)),
         "monofasico": grp.monofasico,
+        "aliquota_zero_pis_cofins": bool(getattr(grp, "aliquota_zero_pis_cofins", False)),
+        "aliquota_icms": grp.aliquota_icms,
+        "ibs_cbs_beneficio": getattr(grp, "ibs_cbs_beneficio", "PADRAO"),
         "conferido_contador": grp.conferido_contador,
         "padrao": grp.padrao,
     }

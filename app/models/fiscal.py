@@ -25,6 +25,7 @@ class FiscalDocument(Base):
     sale_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("sales.id"), nullable=True, index=True)
     ref: Mapped[str] = mapped_column(String(80), unique=True, nullable=False, index=True)
     modelo: Mapped[str] = mapped_column(String(10), nullable=False, default="65")  # 65=NFC-e, 55=NF-e
+    numero_inicial: Mapped[int | None] = mapped_column(Integer, nullable=True)  # Faixa de inutilização (início)
     numero: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     serie: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     chave_acesso: Mapped[str | None] = mapped_column(String(60), nullable=True, index=True)

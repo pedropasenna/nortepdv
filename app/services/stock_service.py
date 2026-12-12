@@ -632,7 +632,11 @@ def restore_stock_return(
         if batch is not None:
             batch.quantidade = round(batch.quantidade + quantidade, 4)
             if batch.status == BatchStatus.ESGOTADO.value and batch.quantidade > 0:
-                batch.status = BatchStatus.ATIVO.value
+                batch.status = (
+                    BatchStatus.DESCARTAR.value
+                    if batch.data_validade < date.today()
+                    else BatchStatus.ATIVO.value
+                )
 
     product.estoque_atual = round(product.estoque_atual + quantidade, 4)
     movement = StockMovement(

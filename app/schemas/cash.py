@@ -19,7 +19,7 @@ class OpenCashRequest(BaseModel):
     operador: str | None = None
 
 
-class CloseCashRequest(BaseModel):
+class CloseCashRequest(ManagerAuthFields):
     model_config = ConfigDict(allow_inf_nan=False)
 
     valor_contado: float = Field(..., ge=0, le=1e9)
@@ -57,6 +57,7 @@ class SaleItemIn(BaseModel):
     produto_id: int | None = None
     descricao_avulsa: str | None = Field(default=None, max_length=200)
     ncm_avulso: str | None = Field(default=None, max_length=20)
+    fiscal_group_id_avulso: int | None = None
     custo_unitario_avulso: float | None = Field(default=None, ge=0, le=1e9)
     quantidade: float = Field(..., gt=0, le=1e6)
     preco_unitario: float | None = Field(default=None, ge=0, le=1e9)

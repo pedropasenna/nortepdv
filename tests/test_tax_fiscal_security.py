@@ -137,7 +137,20 @@ def test_fiscal_simulator_xml_danfe_cancel_and_inutilizar(test_env):
     assert canc.status_code == 200
     assert canc.json()["status"] == "CANCELADO"
 
-    # Inutilização de faixa
+    # Inutilização de faixa com salto exige confirmar_salto=True (409 sem confirmação)
+    inut_block = client.post(
+        "/fiscal/inutilizar",
+        headers=gerente,
+        json={
+            "modelo": "65",
+            "serie": 1,
+            "numero_inicial": 50,
+            "numero_final": 55,
+            "justificativa": "Salto de numeracao por falha de energia local",
+        },
+    )
+    assert inut_block.status_code == 409
+
     inut = client.post(
         "/fiscal/inutilizar",
         headers=gerente,
@@ -147,6 +160,7 @@ def test_fiscal_simulator_xml_danfe_cancel_and_inutilizar(test_env):
             "numero_inicial": 50,
             "numero_final": 55,
             "justificativa": "Salto de numeracao por falha de energia local",
+            "confirmar_salto": True,
         },
     )
     assert inut.status_code == 201

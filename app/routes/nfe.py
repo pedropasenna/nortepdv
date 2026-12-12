@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 from app.auth import get_current_user, require_permission
 from app.database import get_db
 from app.models.nfe import ImportedNFe, ProductSupplierMapping
+from app.models.product import Product
 from app.models.user import User
 from app.services.finance_service import normalize_cnpj
 from app.services.nfe_service import (
@@ -31,6 +32,8 @@ class NFeItemOverride(BaseModel):
     nome: str | None = Field(default=None, max_length=200)
     categoria: str | None = Field(default=None, max_length=120)
     tipo_produto: Literal["CONSUMO_IMEDIATO", "PREPARO"] | None = None
+    codigo_lote: str | None = Field(default=None, max_length=80)
+    data_validade: str | None = Field(default=None, max_length=20)
 
 
 class NFeConfirmRequest(BaseModel):
@@ -43,8 +46,33 @@ class NFeConfirmRequest(BaseModel):
 MAX_NFE_UPLOAD_BYTES = 5 * 1024 * 1024  # 5 MB
 
 
+async def _read_bounded_request_body(request: Request, max_bytes: int = MAX_NFE_UPLOAD_BYTES) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail="Arquivo excede o limite máximo permitido (5 MB).",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 async def _extract_upload_bytes(request: Request) -> bytes:
     content_type = (request.headers.get("content-type") or "").lower()
+    cl_header = request.headers.get("content-length")
+    if cl_header:
+        try:
+            if int(cl_header) > MAX_NFE_UPLOAD_BYTES + 256 * 1024:
+                raise HTTPException(
+                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                    detail="Arquivo excede o limite máximo permitido (5 MB).",
+                )
+        except ValueError:
+            pass
+
     if "multipart/form-data" in content_type:
         form = await request.form()
         upload = form.get("file") or form.get("xml")
@@ -55,11 +83,26 @@ async def _extract_upload_bytes(request: Request) -> bytes:
         else:
             data = str(upload).encode("utf-8")
     elif "application/json" in content_type:
-        body = await request.json()
-        raw = body.get("xml_content") or body.get("xml") or body.get("csv_content") or ""
+        raw_body = await _read_bounded_request_body(request, MAX_NFE_UPLOAD_BYTES + 256 * 1024)
+        try:
+            import json as _json
+            body = _json.loads(raw_body.decode("utf-8"))
+        except Exception as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Corpo JSON inválido.") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Corpo JSON deve ser um objeto.")
+        raw = body.get("xml_content")
+        if raw is None:
+            raw = body.get("xml")
+        if raw is None:
+            raw = body.get("csv_content")
+        if raw is None:
+            raw = ""
+        if not isinstance(raw, str):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Conteúdo XML/CSV deve ser texto.")
         data = raw.encode("utf-8")
     else:
-        data = await request.body()
+        data = await _read_bounded_request_body(request, MAX_NFE_UPLOAD_BYTES)
     if len(data) > MAX_NFE_UPLOAD_BYTES:
         raise HTTPException(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
@@ -194,6 +237,9 @@ def upsert_mapping(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    prod_exists = db.query(Product).filter(Product.id == payload.produto_id).first()
+    if prod_exists is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Produto informado para mapeamento não encontrado.")
     cnpj = normalize_cnpj(payload.fornecedor_cnpj)
     existing = (
         db.query(ProductSupplierMapping)

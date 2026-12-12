@@ -131,8 +131,21 @@ def _apply_stock_entry_with_batch_integrity(
 
     now_dt = datetime.now()
     if has_rastros:
+        # Se há exatamente 1 <rastro> com qLote == 0 e dVal preenchido, assume qLote = qty_total preservando dVal
+        norm_rastros = [dict(r) for r in rastros]
+        if len(norm_rastros) == 1 and float(norm_rastros[0].get("qLote") or 0.0) <= 0:
+            norm_rastros[0]["qLote"] = qty_total
+        soma_preview = round(sum(float(r.get("qLote") or 0.0) for r in norm_rastros if float(r.get("qLote") or 0.0) > 0), 4)
+        if soma_preview > qty_total + 1e-4:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"Inconsistência na NF-e para '{product.nome}': soma dos lotes (<rastro>={soma_preview:.4f}) "
+                    f"excede a quantidade da nota (qCom={qty_total:.4f})."
+                ),
+            )
         total_rastros = 0.0
-        for idx_r, r in enumerate(rastros, start=1):
+        for idx_r, r in enumerate(norm_rastros, start=1):
             q_lote = float(r.get("qLote") or 0.0)
             if q_lote <= 0:
                 continue
@@ -558,6 +571,20 @@ def preview_nfe_xml(db: Session, xml_bytes: bytes) -> dict[str, Any]:
                 "ncm_classificacao": tax_check["ncm_classificacao"],
                 "grupo_fiscal_sugerido_id": grp_sug.id if grp_sug else None,
                 "grupo_fiscal_sugerido_nome": grp_sug.nome if grp_sug else None,
+                "rastros": [
+                    {
+                        "codigo_lote": r.get("nLote"),
+                        "quantidade": r.get("qLote"),
+                        "data_validade": r["dVal"].isoformat() if hasattr(r.get("dVal"), "isoformat") else r.get("dVal"),
+                    }
+                    for r in (item.get("rastros") or [])
+                ],
+                "codigo_lote_sugerido": (item["rastros"][0].get("nLote") if item.get("rastros") else f"NFE-{parsed['numero']}-{c_prod}"),
+                "data_validade_sugerida": (
+                    item["rastros"][0]["dVal"].isoformat()
+                    if (item.get("rastros") and hasattr(item["rastros"][0].get("dVal"), "isoformat"))
+                    else None
+                ),
                 "acao": "ATUALIZAR" if product else "NOVO_PRODUTO",
             }
         )
@@ -735,6 +762,38 @@ def import_nfe_xml(
         # Custo médio ponderado + integridade estrita de lotes/Kardex
         estoque_ant = max(0.0, float(product.estoque_atual))
         custo_ant = float(product.custo_atual)
+        rastros_eff = list(item.get("rastros") or [])
+        ov_val_str = str(item_ov.get("data_validade") or "").strip() if item_ov else ""
+        ov_lote_str = str(item_ov.get("codigo_lote") or "").strip() if item_ov else ""
+        if not rastros_eff and ov_val_str:
+            try:
+                ov_dval = date.fromisoformat(ov_val_str[:10])
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Data de validade inválida ('{ov_val_str}') para o item '{item['xProd']}'. Use AAAA-MM-DD.",
+                ) from exc
+            rastros_eff = [
+                {
+                    "nLote": ov_lote_str or f"NFE-{parsed['numero']}-{c_prod}",
+                    "qLote": q_nova,
+                    "dVal": ov_dval,
+                }
+            ]
+        elif rastros_eff and (ov_lote_str or ov_val_str):
+            first_r = dict(rastros_eff[0])
+            if ov_lote_str:
+                first_r["nLote"] = ov_lote_str
+            if ov_val_str:
+                try:
+                    first_r["dVal"] = date.fromisoformat(ov_val_str[:10])
+                except ValueError as exc:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=f"Data de validade inválida ('{ov_val_str}') para o item '{item['xProd']}'. Use AAAA-MM-DD.",
+                    ) from exc
+            rastros_eff[0] = first_r
+
         q_efetiva = _apply_stock_entry_with_batch_integrity(
             db,
             product,
@@ -742,8 +801,8 @@ def import_nfe_xml(
             custo_ant=custo_ant,
             qty_total=q_nova,
             custo_novo=custo_novo,
-            rastros=item["rastros"],
-            fallback_lot_code=f"NFE-{parsed['numero']}-{c_prod}",
+            rastros=rastros_eff,
+            fallback_lot_code=ov_lote_str or f"NFE-{parsed['numero']}-{c_prod}",
             motivo=f"Importação NF-e {parsed['numero']} (CFOP {item['CFOP'] or '-'})",
             referencia=chave,
         )
@@ -896,7 +955,11 @@ def import_spreadsheet_csv(db: Session, csv_bytes: bytes, user: User) -> dict[st
     itens_resumo: list[dict[str, Any]] = []
 
     for idx, row in enumerate(reader, start=2):
-        norm = {(k or "").strip().lower(): (v or "").strip() for k, v in row.items()}
+        norm = {
+            str(k).strip().lower(): (str(v[0]).strip() if isinstance(v, list) and v else (str(v).strip() if v is not None else ""))
+            for k, v in row.items()
+            if k is not None
+        }
         nome = norm.get("nome") or norm.get("produto") or ""
         if not nome:
             continue

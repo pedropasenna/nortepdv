@@ -684,7 +684,7 @@
                 <div class="card-title">Produtos</div>
                 <div class="card-subtitle" id="produtosCountSubtitle">Clique em qualquer produto ou em Editar para alterar preço, NCM, CEST ou grupo fiscal.</div>
               </div>
-              <button type="button" class="btn btn-primary btn-sm" onclick="openNewProductModal()">+ Novo produto</button>
+              <button type="button" class="btn btn-primary btn-sm" id="btnNovoProduto" onclick="openNewProductModal()">+ Novo produto</button>
             </div>
             <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:12px;">
               <input id="produtosSearch" type="text" placeholder="Procurar por nome, código de barras ou código interno..." style="max-width:360px;" oninput="resetProdPageAndRender()" />
@@ -692,6 +692,7 @@
                 <button type="button" class="pill-tab active" data-pfilter="todos" onclick="setProdutosFilter('todos')">Todos</button>
                 <button type="button" class="pill-tab" data-pfilter="baixo" onclick="setProdutosFilter('baixo')">Estoque baixo</button>
                 <button type="button" class="pill-tab" data-pfilter="zerado" onclick="setProdutosFilter('zerado')">Zerados</button>
+                <button type="button" class="pill-tab" data-pfilter="sem_cest" onclick="setProdutosFilter('sem_cest')">ST sem CEST</button>
               </div>
             </div>
             <div class="table-wrap">
@@ -1024,7 +1025,14 @@
             <div class="card-header">
               <div>
                 <div class="card-title">Grupos fiscais dos produtos</div>
-                <div class="card-subtitle">Define CSOSN/CST, ICMS-ST e PIS/COFINS monofásico para evitar pagamento duplicado de imposto.</div>
+                <div class="card-subtitle">
+                  Define
+                  <span title="Código de Situação da Operação no Simples Nacional (ex.: 102 tributada, 500 ST já recolhida)"><strong>CSOSN</strong><span class="fiscal-tip">?</span></span> /
+                  <span title="Código de Situação Tributária no Lucro Presumido e Lucro Real (ex.: 00 tributada, 20 redução de base, 60 ST)"><strong>CST</strong><span class="fiscal-tip">?</span></span>,
+                  <span title="Código Fiscal de Operações e Prestações (ex.: 5102 revenda comum, 5405 revenda com ST)"><strong>CFOP</strong><span class="fiscal-tip">?</span></span>,
+                  <span title="Substituição Tributária do ICMS já recolhida pela indústria/atacado"><strong>ICMS-ST</strong><span class="fiscal-tip">?</span></span> e
+                  <span title="PIS e COFINS recolhidos de forma concentrada na indústria (CST 04) ou alíquota zero (CST 06)"><strong>PIS/COFINS</strong><span class="fiscal-tip">?</span></span>.
+                </div>
               </div>
               <div class="btn-row">
                 <button type="button" class="btn btn-outline btn-sm" onclick="syncGroupsToRegime()">↻ Sincronizar ao regime</button>
@@ -1104,8 +1112,8 @@
                 </div>
               </div>
               <div class="form-row">
-                <div class="field"><label>Ano</label><input id="contZipYear" type="number" /></div>
-                <div class="field"><label>Mês</label><input id="contZipMonth" type="number" min="1" max="12" /></div>
+                <div class="field"><label>Ano</label><input id="contZipYear" type="number" onchange="loadCruzamentoFiscal();loadFechamentoMesCard();" /></div>
+                <div class="field"><label>Mês</label><input id="contZipMonth" type="number" min="1" max="12" onchange="loadCruzamentoFiscal();loadFechamentoMesCard();" /></div>
               </div>
               <button type="button" class="btn btn-primary" onclick="downloadAccountantZip()">⬇ Baixar pacote mensal (ZIP)</button>
             </div>
@@ -1135,11 +1143,16 @@
               <div class="card-header">
                 <div>
                   <div class="card-title">Cruzamento Cartão + PIX × Notas Fiscais</div>
-                  <div class="card-subtitle">Antecipa a malha fina da SEFAZ/DIMP comparando recebimentos eletrônicos com NFC-e autorizadas.</div>
+                  <div class="card-subtitle">Antecipa a malha fina da SEFAZ/DIMP comparando recebimentos eletrônicos (e extrato externo da maquininha/banco) com NFC-e autorizadas.</div>
                 </div>
-                <button type="button" class="btn btn-outline btn-sm" onclick="loadCruzamentoFiscal()">Cruzar mês</button>
+                <div class="btn-row">
+                  <button type="button" class="btn btn-outline btn-sm" onclick="loadCruzamentoFiscal()">Cruzar mês</button>
+                  <button type="button" class="btn btn-primary btn-sm" onclick="document.getElementById('extratoDimpInput').click()">⤓ Importar extrato CSV</button>
+                  <input id="extratoDimpInput" type="file" accept=".csv,.txt" class="hidden" onchange="uploadExtratoCartaoPix(this)" />
+                </div>
               </div>
               <div id="cruzamentoFiscalBox"></div>
+              <div id="cruzamentoExtratoExternoBox" style="margin-top:10px;"></div>
             </div>
 
             <div class="card" style="margin-bottom:0;">

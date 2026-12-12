@@ -49,8 +49,8 @@ DEFAULT_FISCAL_GROUPS: list[dict[str, Any]] = [
         "padrao": False,
     },
     {
-        "nome": "Higiene e perfumaria (Monofásico)",
-        "descricao": "PIS/COFINS monofásico (Lei 10.147/2000): sabonete, xampu, creme dental, desodorante e cosméticos.",
+        "nome": "Higiene e perfumaria (Monofásico — fora Anexo VIII)",
+        "descricao": "PIS/COFINS monofásico (Lei 10.147/2000) e ICMS-ST: xampu, desodorante e cosméticos. Sem redução de 60% IBS/CBS.",
         "ramo": "Higiene",
         "csosn_cst": "500",
         "cfop_padrao": "5405",
@@ -58,18 +58,47 @@ DEFAULT_FISCAL_GROUPS: list[dict[str, Any]] = [
         "st_recolhida": True,
         "monofasico": True,
         "aliquota_icms": 0.0,
+        "ibs_cbs_beneficio": "PADRAO",
         "padrao": False,
     },
     {
-        "nome": "Hortifrúti e cesta básica (Isento/Reduzido)",
-        "descricao": "Produtos in natura, frutas, legumes e itens com isenção ou alíquota zero de PIS/COFINS.",
-        "ramo": "Hortifruti",
-        "csosn_cst": "400",
+        "nome": "Higiene essencial (Anexo VIII LC 214 — Monofásico, Redução 60%)",
+        "descricao": "Apenas os 2 NCMs monofásicos do Anexo VIII LC 214/2025 (sabonete 3401.11.90 e dentifrício 3306.10.00): PIS/COFINS CST 04 e redução 60% IBS/CBS.",
+        "ramo": "Higiene",
+        "csosn_cst": "500",
+        "cfop_padrao": "5405",
+        "pis_cofins_cst": "04",
+        "st_recolhida": True,
+        "monofasico": True,
+        "aliquota_icms": 0.0,
+        "ibs_cbs_beneficio": "REDUCAO_60",
+        "padrao": False,
+    },
+    {
+        "nome": "Higiene e limpeza essencial (Anexo VIII LC 214 — Tributado, Redução 60%)",
+        "descricao": "Para os 5 NCMs NÃO-monofásicos do Anexo VIII LC 214/2025 (papel higiênico, escova dental, absorvente, fralda, sabão, água sanitária): CSOSN 102, PIS/COFINS CST 49 e redução 60% IBS/CBS.",
+        "ramo": "Higiene",
+        "csosn_cst": "102",
         "cfop_padrao": "5102",
-        "pis_cofins_cst": "06",
+        "pis_cofins_cst": "49",
         "st_recolhida": False,
         "monofasico": False,
         "aliquota_icms": 0.0,
+        "ibs_cbs_beneficio": "REDUCAO_60",
+        "padrao": False,
+    },
+    {
+        "nome": "Hortifrúti e cesta básica (Alíquota Zero PIS/COFINS)",
+        "descricao": "Cesta básica e hortifrúti: CSOSN 102 e PIS/COFINS CST 49 no Simples (Lei 10.925/2004 alíquota zero aplica-se ao Regime Normal — SC COSIT 173/2017).",
+        "ramo": "Hortifruti",
+        "csosn_cst": "102",
+        "cfop_padrao": "5102",
+        "pis_cofins_cst": "49",
+        "st_recolhida": False,
+        "monofasico": False,
+        "aliquota_zero_pis_cofins": True,
+        "aliquota_icms": 0.0,
+        "ibs_cbs_beneficio": "ALIQUOTA_ZERO",
         "padrao": False,
     },
 ]
@@ -176,9 +205,23 @@ def detect_pending_inutilizacao(db: Session) -> list[dict[str, Any]]:
     pending: list[dict[str, Any]] = []
     by_series: dict[tuple[str, int], list[FiscalDocument]] = {}
 
+    # Mapa de números já resolvidos (AUTORIZADO, CANCELADO ou cobertos por faixa INUTILIZADO)
+    resolved_nums: dict[tuple[str, int], set[int]] = {}
     for doc in docs:
-        by_series.setdefault((doc.modelo, doc.serie), []).append(doc)
+        key = (doc.modelo, doc.serie)
+        by_series.setdefault(key, []).append(doc)
+        if doc.status in (FiscalDocStatus.AUTORIZADO.value, FiscalDocStatus.CANCELADO.value) and doc.numero:
+            resolved_nums.setdefault(key, set()).add(int(doc.numero))
+        elif doc.status == FiscalDocStatus.INUTILIZADO.value and doc.numero:
+            ini = int(doc.numero_inicial if doc.numero_inicial is not None else doc.numero)
+            fim = int(doc.numero)
+            lo, hi = min(ini, fim), max(ini, fim)
+            resolved_nums.setdefault(key, set()).update(range(lo, hi + 1))
+
+    for doc in docs:
         if doc.status == FiscalDocStatus.ERRO.value:
+            if doc.numero and int(doc.numero) in resolved_nums.get((doc.modelo, doc.serie), set()):
+                continue
             motivo_txt = doc.motivo_recusa or "Rejeição SEFAZ"
             is_539 = "539" in motivo_txt
             pending.append(
@@ -201,21 +244,35 @@ def detect_pending_inutilizacao(db: Session) -> list[dict[str, Any]]:
             )
 
     for (modelo, serie), sdocs in by_series.items():
-        used_numbers = sorted({d.numero for d in sdocs if d.numero > 0})
-        if len(used_numbers) < 2:
+        # Expande intervalos completos [numero_inicial, numero] para não gerar falso positivo em faixas inutilizadas
+        intervals: list[tuple[int, int]] = []
+        for d in sdocs:
+            if d.numero and d.numero > 0:
+                ini = int(d.numero_inicial if (d.status == FiscalDocStatus.INUTILIZADO.value and d.numero_inicial is not None) else d.numero)
+                fim = int(d.numero)
+                intervals.append((min(ini, fim), max(ini, fim)))
+        if len(intervals) < 2:
             continue
-        for prev_n, curr_n in zip(used_numbers, used_numbers[1:]):
-            if curr_n - prev_n > 1:
+        intervals.sort()
+        merged: list[tuple[int, int]] = [intervals[0]]
+        for ini, fim in intervals[1:]:
+            p_ini, p_fim = merged[-1]
+            if ini <= p_fim + 1:
+                merged[-1] = (p_ini, max(p_fim, fim))
+            else:
+                merged.append((ini, fim))
+        for (_, prev_fim), (curr_ini, _) in zip(merged, merged[1:]):
+            if curr_ini - prev_fim > 1:
                 pending.append(
                     {
                         "doc_id": None,
                         "modelo": modelo,
                         "modelo_label": "NFC-e" if modelo == "65" else "NF-e",
                         "serie": serie,
-                        "numero_inicial": prev_n + 1,
-                        "numero_final": curr_n - 1,
+                        "numero_inicial": prev_fim + 1,
+                        "numero_final": curr_ini - 1,
                         "situacao": "salto de numeração pendente de inutilização",
-                        "motivo": f"Números {prev_n + 1} a {curr_n - 1} pulados na sequência.",
+                        "motivo": f"Números {prev_fim + 1} a {curr_ini - 1} pulados na sequência.",
                     }
                 )
     return pending
@@ -248,11 +305,33 @@ def get_fiscal_health_checklist(db: Session) -> dict[str, Any]:
 
     last_nfce = (
         db.query(FiscalDocument)
-        .filter(FiscalDocument.modelo == "65", FiscalDocument.serie == st.serie_nfce)
+        .filter(
+            FiscalDocument.modelo == "65",
+            FiscalDocument.serie == st.serie_nfce,
+            FiscalDocument.status != FiscalDocStatus.INUTILIZADO.value,
+        )
         .order_by(FiscalDocument.numero.desc())
         .first()
     )
     prox_nfce = (last_nfce.numero + 1) if last_nfce else 1
+    inut_ranges = (
+        db.query(FiscalDocument.numero_inicial, FiscalDocument.numero)
+        .filter(
+            FiscalDocument.modelo == "65",
+            FiscalDocument.serie == st.serie_nfce,
+            FiscalDocument.status == FiscalDocStatus.INUTILIZADO.value,
+            FiscalDocument.numero >= prox_nfce,
+        )
+        .all()
+    )
+    ranges = [(int(ini if ini is not None else fim), int(fim)) for ini, fim in inut_ranges]
+    changed = True
+    while changed:
+        changed = False
+        for ini, fim in ranges:
+            if ini <= prox_nfce <= fim:
+                prox_nfce = fim + 1
+                changed = True
 
     pendentes_inut = detect_pending_inutilizacao(db)
     groups_total = db.query(FiscalGroup).count()
@@ -299,6 +378,9 @@ def get_fiscal_health_checklist(db: Session) -> dict[str, Any]:
             "id": "ncm_produtos",
             "titulo": "Classificação NCM e CEST dos produtos",
             "status": "OK" if (sem_ncm == 0 and sem_cest_st == 0) else "ATENCAO",
+            "acao_tab": "produtos" if (sem_ncm > 0 or sem_cest_st > 0) else None,
+            "acao_filtro": "sem_cest" if sem_cest_st > 0 else ("todos" if sem_ncm > 0 else None),
+            "acao_label": "Corrigir produtos →" if (sem_ncm > 0 or sem_cest_st > 0) else None,
             "detalhe": (
                 f"Todos os {len(active_products)} produtos ativos têm NCM válido (8 dígitos) e CEST nos itens com ST."
                 if (sem_ncm == 0 and sem_cest_st == 0)
@@ -374,6 +456,7 @@ def list_fiscal_groups_with_counts(db: Session) -> dict[str, Any]:
                 "cfop_padrao": g.cfop_padrao,
                 "pis_cofins_cst": g.pis_cofins_cst,
                 "st_recolhida": g.st_recolhida,
+                "isencao_icms_simples": bool(getattr(g, "isencao_icms_simples", False)),
                 "monofasico": g.monofasico,
                 "aliquota_zero_pis_cofins": bool(g.aliquota_zero_pis_cofins or g.pis_cofins_cst == "06"),
                 "aliquota_icms": g.aliquota_icms,

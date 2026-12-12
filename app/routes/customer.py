@@ -162,6 +162,9 @@ def put_cliente(
     if customer is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Cliente não encontrado.")
     updates = payload.model_dump(exclude_unset=True)
+    from app.validators import reject_null_for_not_null_columns
+
+    reject_null_for_not_null_columns(Customer, updates)
     if "cpf_cnpj" in updates:
         updates["cpf_cnpj"] = _validate_and_normalize_customer_doc(db, updates["cpf_cnpj"], exclude_id=customer_id)
     for field, val in updates.items():

@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 
+import app.auth as auth_mod
 import app.config as config_mod
 import app.database as db_mod
 import app.main as main_mod
@@ -28,6 +29,9 @@ def test_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     backups_dir = tmp_path / "backups"
     for d in (xml_dir, danfe_dir, backups_dir):
         d.mkdir(parents=True, exist_ok=True)
+
+    # Garante isolamento do rate-limiter em memória entre testes
+    auth_mod._CARD_FAIL_TRACKER.clear()
 
     # Redireciona caminhos de artefatos gerados para tmp_path
     monkeypatch.setattr(config_mod, "DATA_DIR", tmp_path)

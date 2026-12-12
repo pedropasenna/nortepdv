@@ -70,7 +70,7 @@ function fmtBRL(v) {
 function fmtDate(iso) {
   if (!iso) return "-";
   const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return String(iso);
+  if (Number.isNaN(d.getTime())) return escapeHtml(String(iso));
   return d.toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" });
 }
 
@@ -81,14 +81,16 @@ function fmtDateTime(iso) {
 function fmtShortDate(iso) {
   if (!iso) return "-";
   const parts = String(iso).slice(0, 10).split("-");
-  if (parts.length === 3) return `${parts[2]}/${parts[1]}/${parts[0]}`;
-  return String(iso);
+  if (parts.length === 3 && /^\d{4}$/.test(parts[0]) && /^\d{2}$/.test(parts[1]) && /^\d{2}$/.test(parts[2])) {
+    return `${parts[2]}/${parts[1]}/${parts[0]}`;
+  }
+  return escapeHtml(String(iso));
 }
 
 function fmtCnpj(raw) {
   const d = String(raw || "").replace(/\D/g, "");
   if (d.length === 14) return d.replace(/^(\d{2})(\d{3})(\d{3})(\d{4})(\d{2})$/, "$1.$2.$3/$4-$5");
-  return raw || "-";
+  return escapeHtml(raw || "-");
 }
 
 function greetingText() {
@@ -124,7 +126,6 @@ const OFFLINE_KEYS = {
   queue: "nortepdv_offline_queue_v1",
   products: "nortepdv_cache_products_v1",
   bestsellers: "nortepdv_cache_bestsellers_v1",
-  customers: "nortepdv_cache_customers_v1",
   store: "nortepdv_cache_store_v1",
   user: "nortepdv_cache_user_v1",
 };
@@ -219,11 +220,14 @@ function removeLocalJson(key) {
 }
 
 async function hydrateOfflineStorage() {
+  // Purga imediatamente eventual cache legado de clientes/CPFs (LGPD) em qualquer perfil
+  removeLocalJson("nortepdv_cache_customers_v1");
   const keys = [
     OFFLINE_KEYS.queue,
     OFFLINE_KEYS.products,
     OFFLINE_KEYS.bestsellers,
     OFFLINE_KEYS.user,
+    OFFLINE_KEYS.store,
     "nortepdv_cache_cash_session_v1",
   ];
   for (const k of keys) {
@@ -821,6 +825,7 @@ function logout(silent = false) {
   state.cashSession = null;
   state.customers = [];
   state.products = [];
+  state.produtosSemCestList = null;
   state.bestsellers = [];
   state.fiscalGroups = [];
   state.storeSettings = null;
@@ -829,7 +834,7 @@ function logout(silent = false) {
   state.lastSaleReceipt = null;
   localStorage.removeItem("pdv_token");
   removeLocalJson(OFFLINE_KEYS.user);
-  removeLocalJson(OFFLINE_KEYS.customers);
+  removeLocalJson("nortepdv_cache_customers_v1");
   removeLocalJson(OFFLINE_KEYS.store);
   removeLocalJson(OFFLINE_KEYS.products);
   removeLocalJson(OFFLINE_KEYS.bestsellers);
@@ -867,7 +872,7 @@ const ROLE_ALLOWED_TABS = {
     "notas", "entrada", "loja",
   ],
   CONTADOR: [
-    "notas", "entrada", "financeiro", "tributacao", "contador", "empresa",
+    "produtos", "notas", "entrada", "financeiro", "tributacao", "contador", "empresa",
   ],
   OPERADOR: [],
 };
@@ -1004,7 +1009,13 @@ async function enterModule(mod) {
   }
   if (mod === "balcao") {
     showOnlyView("balcaoView");
-    await Promise.all([refreshCashSession(), loadCatalogProducts(), loadBestsellers(), loadCustomersCache()]);
+    await Promise.all([
+      refreshCashSession(),
+      loadCatalogProducts(),
+      loadBestsellers(),
+      loadCustomersCache(),
+      loadBalcaoFiscalGroups(),
+    ]);
     renderBalcaoCart();
     setTimeout(() => {
       const inp = document.getElementById("balcaoScannerInput");
@@ -1115,15 +1126,16 @@ async function loadCatalogProducts() {
 }
 
 async function loadCustomersCache() {
+  // Segurança/LGPD: nunca persistir CPFs/base de clientes no localStorage
+  removeLocalJson("nortepdv_cache_customers_v1");
   if (!canAccessTab("clientes")) {
     state.customers = [];
     return;
   }
   try {
     state.customers = await api("/clientes?filtro=ativos");
-    writeLocalJson(OFFLINE_KEYS.customers, state.customers);
   } catch {
-    state.customers = readLocalJson(OFFLINE_KEYS.customers, []);
+    state.customers = [];
   }
 }
 
@@ -1178,14 +1190,26 @@ async function refreshCashSession() {
     const dot = document.getElementById("balcaoCashDot");
     const txt = document.getElementById("balcaoCashStatusText");
     const drawerSum = document.getElementById("drawerCashSummary");
+    const btnOpen = document.getElementById("btnDrawerAbrirCaixa");
+    const btnSup = document.getElementById("btnDrawerSuprimento");
+    const btnSan = document.getElementById("btnDrawerSangria");
+    const btnClose = document.getElementById("btnDrawerFecharCaixa");
     if (state.cashSession) {
       if (dot) { dot.classList.remove("closed"); dot.classList.add("ok"); }
       if (txt) txt.textContent = `Caixa #${state.cashSession.id} aberto`;
       if (drawerSum) drawerSum.textContent = `Sessão #${state.cashSession.id} ABERTA · Operador: ${state.cashSession.operador} · Fundo: ${fmtBRL(state.cashSession.valor_inicial)}`;
+      if (btnOpen) btnOpen.classList.add("hidden");
+      if (btnSup) btnSup.classList.remove("hidden");
+      if (btnSan) btnSan.classList.remove("hidden");
+      if (btnClose) btnClose.classList.remove("hidden");
     } else {
       if (dot) { dot.classList.remove("ok"); dot.classList.add("closed"); }
       if (txt) txt.textContent = "Caixa fechado";
       if (drawerSum) drawerSum.textContent = "CAIXA FECHADO — abra o caixa para iniciar as vendas.";
+      if (btnOpen) btnOpen.classList.remove("hidden");
+      if (btnSup) btnSup.classList.add("hidden");
+      if (btnSan) btnSan.classList.add("hidden");
+      if (btnClose) btnClose.classList.add("hidden");
     }
   } catch {
     const cachedSess = readLocalJson("nortepdv_cache_cash_session_v1", null);
@@ -1225,32 +1249,35 @@ function setupScannerInput() {
   const dd = document.getElementById("scannerDropdown");
   if (!inp || !dd) return;
 
-  inp.addEventListener("input", () => {
-    const q = inp.value.trim().toLowerCase();
-    if (!q) {
-      hideScannerDropdown();
-      return;
-    }
-    const matches = state.products
+  const getSortedScannerMatches = (ql) =>
+    state.products
       .filter(
         (p) =>
-          p.nome.toLowerCase().includes(q) ||
-          (p.ean || "").toLowerCase().includes(q) ||
-          (p.codigo_interno || "").toLowerCase().includes(q) ||
-          (p.codigo_balanca || "").toLowerCase().includes(q)
+          p.nome.toLowerCase().includes(ql) ||
+          (p.ean || "").toLowerCase().includes(ql) ||
+          (p.codigo_interno || "").toLowerCase().includes(ql) ||
+          (p.codigo_balanca || "").toLowerCase().includes(ql)
       )
-      .slice(0, 10);
+      .sort((a, b) => {
+        const an = a.nome.toLowerCase();
+        const bn = b.nome.toLowerCase();
+        const aExact = (a.ean || "").toLowerCase() === ql || (a.codigo_interno || "").toLowerCase() === ql ? 0 : 1;
+        const bExact = (b.ean || "").toLowerCase() === ql || (b.codigo_interno || "").toLowerCase() === ql ? 0 : 1;
+        if (aExact !== bExact) return aExact - bExact;
+        const aStart = an.startsWith(ql) ? 0 : 1;
+        const bStart = bn.startsWith(ql) ? 0 : 1;
+        if (aStart !== bStart) return aStart - bStart;
+        return an.localeCompare(bn, "pt-BR");
+      });
 
-    _scannerMatches = matches;
-    _scannerHighlightIdx = matches.length === 1 ? 0 : -1;
-
-    if (!matches.length) {
-      dd.innerHTML = `<div class="scanner-item"><span class="muted">Nenhum produto encontrado para "${escapeHtml(inp.value)}".</span><button type="button" class="btn btn-outline btn-sm" onclick="openDiverseItemModal(document.getElementById('balcaoScannerInput')?.value || '')">Vender como diverso</button></div>`;
+  const renderScannerDropdown = (matches, rawQuery) => {
+    _scannerMatches = matches.slice(0, 10);
+    if (!_scannerMatches.length) {
+      dd.innerHTML = `<div class="scanner-item"><span class="muted">Nenhum produto encontrado para "${escapeHtml(rawQuery)}".</span><button type="button" class="btn btn-outline btn-sm" onclick="openDiverseItemModal(document.getElementById('balcaoScannerInput')?.value || '')">Vender como diverso</button></div>`;
       dd.classList.remove("hidden");
       return;
     }
-
-    dd.innerHTML = matches
+    dd.innerHTML = _scannerMatches
       .map(
         (p, idx) => `
       <div class="scanner-item" data-idx="${idx}" onclick="selectFromScanner(${p.id})" onmouseenter="_scannerHighlightIdx=${idx};updateScannerHighlight();">
@@ -1265,6 +1292,17 @@ function setupScannerInput() {
       .join("");
     dd.classList.remove("hidden");
     updateScannerHighlight();
+  };
+
+  inp.addEventListener("input", () => {
+    const q = inp.value.trim().toLowerCase();
+    if (!q) {
+      hideScannerDropdown();
+      return;
+    }
+    const matches = getSortedScannerMatches(q);
+    _scannerHighlightIdx = matches.length === 1 ? 0 : -1;
+    renderScannerDropdown(matches, inp.value);
   });
 
   inp.addEventListener("keydown", async (e) => {
@@ -1302,8 +1340,13 @@ function setupScannerInput() {
         hideScannerDropdown();
         inp.focus();
         return;
-      } catch {
-        // segue busca normal se não for etiqueta cadastrada
+      } catch (scaleErr) {
+        if (scaleErr && scaleErr.status === 400) {
+          toast(scaleErr.message, "error");
+          inp.select();
+          return;
+        }
+        // 404: segue busca normal se não for etiqueta cadastrada
       }
     }
     const ql = q.toLowerCase();
@@ -1320,10 +1363,8 @@ function setupScannerInput() {
     }
 
     // 2. Cartão do gerente escaneado diretamente no mesmo leitor dos produtos
-    const nameMatches = state.products.filter(
-      (p) => p.nome.toLowerCase().includes(ql) || (p.ean || "").toLowerCase().includes(ql)
-    );
-    if (q.length >= 4 && (!nameMatches.length || q.toUpperCase().startsWith("MGR-"))) {
+    const nameMatches = getSortedScannerMatches(ql);
+    if (q.length >= 4 && (!nameMatches.length || q.toUpperCase().startsWith("MGR-") || q.toUpperCase().startsWith("NP-"))) {
       try {
         const grant = await api("/auth/autorizar-gerente", {
           method: "POST",
@@ -1341,7 +1382,13 @@ function setupScannerInput() {
         }
         openManagerCardQuickDiscountModal(grant);
         return;
-      } catch {
+      } catch (cardErr) {
+        if (cardErr && /PIN do crachá obrigatório/i.test(cardErr.message || "")) {
+          inp.value = "";
+          hideScannerDropdown();
+          openManagerCardPinPromptModal(q);
+          return;
+        }
         // Não é um cartão de gerente válido; segue fluxo normal de produto
       }
     }
@@ -1349,15 +1396,63 @@ function setupScannerInput() {
     if (nameMatches.length === 1) {
       selectFromScanner(nameMatches[0].id);
     } else if (nameMatches.length > 1) {
-      _scannerMatches = nameMatches.slice(0, 10);
       _scannerHighlightIdx = 0;
-      dd.classList.remove("hidden");
-      updateScannerHighlight();
+      renderScannerDropdown(nameMatches, q);
       toast(`${nameMatches.length} produtos encontrados. Use as setas ↑↓ e Enter ou clique no item desejado.`, "info");
     } else {
       toast(`Produto ou cartão "${q}" não encontrado.`, "error");
     }
   });
+}
+
+function openManagerCardPinPromptModal(cardCode) {
+  openModal(
+    "Confirmar PIN do Crachá do Gerente",
+    `<form id="mgrPinPromptForm">
+      <div class="alert-box alert-info" style="margin-bottom:10px;">
+        Este crachá possui <strong>PIN de segurança (2º fator)</strong>. Informe o PIN numérico do gerente para liberar o desconto pontual.
+      </div>
+      <div class="field" style="margin-bottom:12px;">
+        <label>PIN numérico do gerente (4–6 dígitos)</label>
+        <input id="mppPinInput" type="password" inputmode="numeric" minlength="4" maxlength="6" autocomplete="off" required placeholder="••••" />
+      </div>
+      <button type="submit" class="btn btn-primary btn-block">Validar Crachá + PIN</button>
+    </form>`
+  );
+  setTimeout(() => document.getElementById("mppPinInput")?.focus(), 40);
+  document.getElementById("mgrPinPromptForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const pin = document.getElementById("mppPinInput")?.value.trim() || "";
+    try {
+      const grant = await api("/auth/autorizar-gerente", {
+        method: "POST",
+        body: JSON.stringify({
+          permission: "DESCONTO_ACIMA_LIMITE",
+          manager_card_code: cardCode,
+          manager_pin: pin,
+        }),
+      });
+      closeModal();
+      if (!state.cart.length) {
+        toast(`Cartão de ${grant.manager_nome} validado! Adicione um produto ao carrinho antes de aplicar desconto.`, "warn");
+        document.getElementById("balcaoScannerInput")?.focus();
+        return;
+      }
+      openManagerCardQuickDiscountModal(grant);
+    } catch (err) {
+      toast(err.message, "error");
+      document.getElementById("mppPinInput")?.select();
+    }
+  });
+}
+
+async function loadBalcaoFiscalGroups() {
+  try {
+    const r = await api("/caixa/grupos-fiscais");
+    if (Array.isArray(r?.grupos)) state.fiscalGroups = r.grupos;
+  } catch {
+    // offline ou indisponível: mantém o que já existe em state.fiscalGroups
+  }
 }
 
 function selectFromScanner(prodId) {
@@ -1418,6 +1513,7 @@ function openWeightPromptModal(prod) {
 }
 
 function addProductIdToCart(prodId, customQty = null) {
+  hideScannerDropdown();
   const prod = state.products.find((p) => p.id === prodId);
   if (!prod) return;
   const isWeighted = Boolean(prod.vendido_por_peso || ["KG", "G"].includes(String(prod.unidade || "").toUpperCase()));
@@ -1458,6 +1554,10 @@ function addProductIdToCart(prodId, customQty = null) {
 }
 
 function openDiverseItemModal(prefillName = "") {
+  hideScannerDropdown();
+  const fgOpts = (state.fiscalGroups || [])
+    .map((g) => `<option value="${g.id}">${escapeHtml(g.nome)} (${escapeHtml(g.csosn_cst)} · CFOP ${escapeHtml(g.cfop_padrao)})</option>`)
+    .join("");
   openModal(
     "Adicionar Produto Diverso (Avulso)",
     `<form id="diverseItemForm">
@@ -1469,7 +1569,14 @@ function openDiverseItemModal(prefillName = "") {
         <div class="field"><label>Quantidade</label><input id="divQtd" type="number" step="0.01" min="0.01" value="1" required /></div>
         <div class="field"><label>Preço Unitário (R$)</label><input id="divPreco" type="number" step="0.01" min="0.01" required /></div>
       </div>
-      <p class="muted" style="margin-bottom:12px;">Venda rápida sem cadastro prévio e sem baixar estoque.</p>
+      <div class="form-row">
+        <div class="field">
+          <label>NCM (8 dígitos — opcional para NFC-e)</label>
+          <input id="divNcm" type="text" maxlength="10" placeholder="Ex.: 22019000 (padrão 21069090)" />
+        </div>
+        ${fgOpts ? `<div class="field"><label>Grupo Fiscal (opcional)</label><select id="divFiscalGroup"><option value="">Padrão (Revenda Tributada)</option>${fgOpts}</select></div>` : `<input id="divFiscalGroup" type="hidden" value="" />`}
+      </div>
+      <p class="muted" style="margin-bottom:12px;">Venda rápida sem cadastro prévio e sem baixar estoque. Informar o NCM garante tributação correta na NFC-e.</p>
       <button type="submit" class="btn btn-primary btn-block">Adicionar ao carrinho</button>
     </form>`
   );
@@ -1479,11 +1586,19 @@ function openDiverseItemModal(prefillName = "") {
     const nome = document.getElementById("divNome").value.trim();
     const qtd = Number(document.getElementById("divQtd").value);
     const preco = Number(document.getElementById("divPreco").value);
+    const rawNcm = (document.getElementById("divNcm")?.value || "").replace(/\D/g, "");
+    if (rawNcm && rawNcm.length !== 8) {
+      toast("NCM do produto diverso deve ter exatamente 8 dígitos (ou fique em branco).", "error");
+      return;
+    }
+    const fgRaw = document.getElementById("divFiscalGroup")?.value || "";
     const key = `div-${Date.now()}`;
     state.cart.push({
       key,
       produto_id: null,
       descricao_avulsa: nome,
+      ncm_avulso: rawNcm || null,
+      fiscal_group_id_avulso: fgRaw ? Number(fgRaw) : null,
       nome,
       ean: "DIVERSO",
       preco_unitario: preco,
@@ -1496,14 +1611,15 @@ function openDiverseItemModal(prefillName = "") {
       discount_auth_method: null,
       estoque_atual: null,
       unidade: "UN",
-      ncm: "Avulso",
+      ncm: rawNcm || "Avulso",
       tipo_produto: "CONSUMO_IMEDIATO",
       is_diverso: true,
     });
     state.selectedCartKey = key;
     closeModal();
     renderBalcaoCart();
-    document.getElementById("balcaoScannerInput")?.focus();
+    const inp = document.getElementById("balcaoScannerInput");
+    if (inp) { inp.value = ""; inp.focus(); }
   });
 }
 
@@ -1536,8 +1652,13 @@ function clearBalcaoCart() {
   state.selectedCartKey = null;
   state.checkoutGeneralDiscountPct = 0;
   state.checkoutGeneralDiscountAuth = null;
+  hideScannerDropdown();
+  const inp = document.getElementById("balcaoScannerInput");
+  if (inp) {
+    inp.value = "";
+    inp.focus();
+  }
   renderBalcaoCart();
-  document.getElementById("balcaoScannerInput")?.focus();
 }
 
 const CANCEL_REASON_PRESETS = [
@@ -1708,9 +1829,15 @@ function openItemDiscountModal(idx) {
           <button type="button" class="mgr-auth-tab" id="dmTabPass" onclick="switchDiscountAuthMode('pass')">🔑 Login e Senha</button>
         </div>
         <div id="dmPaneCard" class="mgr-card-scan-zone">
-          <div class="field" style="margin:0;">
-            <label>Passe o cartão do gerente no mesmo leitor de produtos</label>
-            <input id="dmCardCode" type="password" autocomplete="off" placeholder="Bipe o código do cartão do gerente e pressione Enter..." />
+          <div class="form-row" style="margin:0;">
+            <div class="field" style="margin:0;flex:2;">
+              <label>Passe o cartão do gerente no mesmo leitor de produtos</label>
+              <input id="dmCardCode" type="password" autocomplete="off" placeholder="Bipe o código do cartão do gerente e pressione Enter..." />
+            </div>
+            <div class="field" style="margin:0;max-width:140px;">
+              <label>PIN (se configurado)</label>
+              <input id="dmCardPin" type="password" inputmode="numeric" maxlength="6" autocomplete="off" placeholder="4–6 dígitos" />
+            </div>
           </div>
         </div>
         <div id="dmPanePass" class="form-row hidden" style="margin:0;">
@@ -1784,16 +1911,19 @@ function openItemDiscountModal(idx) {
 
     if (needsMgr) {
       const cardCode = document.getElementById("dmCardCode")?.value.trim() || "";
+      const cardPin = document.getElementById("dmCardPin")?.value.trim() || "";
       const mgrUser = document.getElementById("dmMgrUser")?.value.trim() || "";
       const mgrPass = document.getElementById("dmMgrPass")?.value || "";
       const payload = { permission: "DESCONTO_ACIMA_LIMITE" };
       if (authMode === "card" && cardCode) {
         payload.manager_card_code = cardCode;
+        if (cardPin) payload.manager_pin = cardPin;
       } else if (mgrUser && mgrPass) {
         payload.manager_username = mgrUser;
         payload.manager_password = mgrPass;
       } else if (cardCode) {
         payload.manager_card_code = cardCode;
+        if (cardPin) payload.manager_pin = cardPin;
       } else {
         toast("Passe o cartão do gerente ou informe login e senha do gerente.", "error");
         return;
@@ -1895,7 +2025,7 @@ function openManagerCardQuickDiscountModal(grant) {
       return;
     }
     if (target === "geral") {
-      const pct = Math.min(100, raw);
+      const pct = Math.min(99.9, raw);
       state.checkoutGeneralDiscountPct = pct;
       state.checkoutGeneralDiscountAuth = {
         auth_token: grant.auth_token,
@@ -2061,7 +2191,7 @@ function openCheckoutModal() {
     ? `<div class="field">
          <label>Desconto Geral (%) · requer gerente</label>
          <div style="display:flex;gap:6px;align-items:center;">
-           <input id="ckDiscountPct" type="number" step="0.5" min="0" max="100" value="${initialPct}" readonly style="width:90px;background:var(--surface-alt);" />
+           <input id="ckDiscountPct" type="number" step="0.5" min="0" max="99.9" value="${initialPct}" readonly style="width:90px;background:var(--surface-alt);" />
            <button type="button" class="btn btn-outline btn-sm" id="btnToggleCkMgrDiscount" onclick="toggleCkGeneralDiscountAuthBox()">${initialPct > 0 ? "Novo desconto" : "Autorizar desconto"}</button>
            ${initialPct > 0 ? `<button type="button" class="btn btn-outline btn-sm" onclick="clearCheckoutGeneralDiscount()">✕</button>` : ""}
          </div>
@@ -2071,7 +2201,7 @@ function openCheckoutModal() {
        </div>`
     : `<div class="field">
          <label>Desconto Geral (%)</label>
-         <input id="ckDiscountPct" type="number" step="0.5" min="0" max="100" value="${initialPct}" oninput="state.checkoutGeneralDiscountPct=Number(this.value||0);recalcCheckoutModal()" />
+         <input id="ckDiscountPct" type="number" step="0.5" min="0" max="99.9" value="${initialPct}" oninput="state.checkoutGeneralDiscountPct=Math.min(99.9, Math.max(0, Number(this.value||0)));recalcCheckoutModal()" />
        </div>`;
 
   const customerFieldHtml = canAccessTab("clientes")
@@ -2101,7 +2231,7 @@ function openCheckoutModal() {
         <div id="ckManagerBox" class="mgr-auth-box hidden">
           <div style="font-weight:800;font-size:13px;margin-bottom:4px;">Autorizar Desconto Geral (uso único · sem trocar conta)</div>
           <div class="form-row" style="margin-bottom:8px;">
-            <div class="field"><label>Percentual de desconto (%)</label><input id="ckAuthPct" type="number" step="0.5" min="0.1" max="100" placeholder="Ex.: 5" /></div>
+            <div class="field"><label>Percentual de desconto (%)</label><input id="ckAuthPct" type="number" step="0.5" min="0.1" max="99.9" placeholder="Ex.: 5" /></div>
             <div class="field">
               <label>Forma de autorização</label>
               <div class="mgr-auth-tabs" style="margin:0;">
@@ -2111,9 +2241,15 @@ function openCheckoutModal() {
             </div>
           </div>
           <div id="ckAuthPaneCard" class="mgr-card-scan-zone" style="margin-bottom:8px;">
-            <div class="field" style="margin:0;">
-              <label>Passe o cartão do gerente no leitor de produtos</label>
-              <input id="ckMgrCard" type="password" autocomplete="off" placeholder="Bipe o cartão do gerente aqui..." onkeydown="if(event.key==='Enter'){event.preventDefault();authorizeCheckoutGeneralDiscount();}" />
+            <div class="form-row" style="margin:0;">
+              <div class="field" style="margin:0;flex:2;">
+                <label>Passe o cartão do gerente no leitor de produtos</label>
+                <input id="ckMgrCard" type="password" autocomplete="off" placeholder="Bipe o cartão do gerente aqui..." onkeydown="if(event.key==='Enter'){event.preventDefault();authorizeCheckoutGeneralDiscount();}" />
+              </div>
+              <div class="field" style="margin:0;max-width:140px;">
+                <label>PIN (se configurado)</label>
+                <input id="ckMgrPin" type="password" inputmode="numeric" maxlength="6" autocomplete="off" placeholder="4–6 dígitos" onkeydown="if(event.key==='Enter'){event.preventDefault();authorizeCheckoutGeneralDiscount();}" />
+              </div>
             </div>
           </div>
           <div id="ckAuthPanePass" class="form-row hidden" style="margin-bottom:8px;">
@@ -2209,21 +2345,24 @@ function clearCheckoutGeneralDiscount() {
 
 async function authorizeCheckoutGeneralDiscount() {
   const pct = Number(document.getElementById("ckAuthPct")?.value || 0);
-  if (pct <= 0 || pct > 100) {
-    toast("Informe um percentual de desconto válido (entre 0,1% e 100%).", "error");
+  if (pct <= 0 || pct > 99.9) {
+    toast("Informe um percentual de desconto válido (entre 0,1% e 99,9%).", "error");
     return;
   }
   const cardCode = document.getElementById("ckMgrCard")?.value.trim() || "";
+  const cardPin = document.getElementById("ckMgrPin")?.value.trim() || "";
   const mgrUser = document.getElementById("ckMgrUser")?.value.trim() || "";
   const mgrPass = document.getElementById("ckMgrPass")?.value || "";
   const payload = { permission: "DESCONTO_ACIMA_LIMITE" };
   if (ckAuthMode === "card" && cardCode) {
     payload.manager_card_code = cardCode;
+    if (cardPin) payload.manager_pin = cardPin;
   } else if (mgrUser && mgrPass) {
     payload.manager_username = mgrUser;
     payload.manager_password = mgrPass;
   } else if (cardCode) {
     payload.manager_card_code = cardCode;
+    if (cardPin) payload.manager_pin = cardPin;
   } else {
     toast("Passe o cartão do gerente ou informe login e senha do gerente.", "error");
     return;
@@ -2344,6 +2483,27 @@ function applyQuickCashBill(mode, amount) {
   renderCheckoutPayments();
 }
 
+function onCheckoutPaymentAmountInput(idx, rawVal) {
+  const val = Number(rawVal) || 0;
+  if (!state.checkoutPayments[idx]) return;
+  state.checkoutPayments[idx].valor = val;
+  const lastIdx = state.checkoutPayments.length - 1;
+  if (state.checkoutPayments.length >= 2 && idx < lastIdx) {
+    const total = getCheckoutTotal();
+    const sumOthers = state.checkoutPayments.reduce(
+      (acc, p, i) => (i === lastIdx ? acc : acc + (Number(p.valor) || 0)),
+      0
+    );
+    const remaining = Math.max(0, Number((total - sumOthers).toFixed(2)));
+    state.checkoutPayments[lastIdx].valor = remaining;
+    const lastInput = document.getElementById(`ckPayAmt-${lastIdx}`);
+    if (lastInput && document.activeElement !== lastInput) {
+      lastInput.value = remaining.toFixed(2);
+    }
+  }
+  updateCheckoutPayStatus();
+}
+
 function renderCheckoutPayments() {
   const box = document.getElementById("ckPaymentsList");
   const billsEl = document.getElementById("ckQuickBillsRow");
@@ -2357,9 +2517,9 @@ function renderCheckoutPayments() {
           .map((f) => `<option value="${f}" ${p.forma === f ? "selected" : ""}>${f}</option>`)
           .join("")}
       </select>
-      <input type="number" step="0.01" min="0.01" value="${p.valor}" oninput="state.checkoutPayments[${i}].valor=Number(this.value)||0;updateCheckoutPayStatus();" />
+      <input id="ckPayAmt-${i}" type="number" step="0.01" min="${state.checkoutPayments.length > 1 && i > 0 ? "0" : "0.01"}" value="${Number(p.valor || 0).toFixed(2)}" oninput="onCheckoutPaymentAmountInput(${i}, this.value)" />
       <input type="number" min="1" max="12" value="${p.parcelas}" ${p.forma !== "CREDITO" ? "disabled" : ""} onchange="state.checkoutPayments[${i}].parcelas=Math.max(1,Number(this.value)||1);" title="Parcelas" />
-      <button type="button" class="btn btn-outline btn-sm" ${state.checkoutPayments.length === 1 ? "disabled" : ""} onclick="state.checkoutPayments.splice(${i},1);renderCheckoutPayments();">✕</button>
+      <button type="button" class="btn btn-outline btn-sm" ${state.checkoutPayments.length === 1 ? "disabled" : ""} onclick="state.checkoutPayments.splice(${i},1);recalcCheckoutModal();">✕</button>
     </div>`
     )
     .join("");
@@ -2643,9 +2803,24 @@ async function submitCheckoutSale(e) {
   }
 
   const totalVenda = getCheckoutTotal();
-  const totalPago = Number(state.checkoutPayments.reduce((a, p) => a + Number(p.valor || 0), 0).toFixed(2));
+  if (totalVenda <= 0) {
+    toast("O total da venda deve ser maior que R$ 0,00 (desconto de 100% não é permitido no caixa).", "error");
+    return;
+  }
+  const activePayments = state.checkoutPayments
+    .filter((p) => Number(p.valor || 0) > 0)
+    .map((p) => ({
+      forma: p.forma,
+      valor: Number(p.valor),
+      parcelas: p.forma === "CREDITO" ? Number(p.parcelas || 1) : 1,
+    }));
+  if (!activePayments.length) {
+    toast("Informe pelo menos uma forma de pagamento com valor maior que R$ 0,00.", "error");
+    return;
+  }
+  const totalPago = Number(activePayments.reduce((a, p) => a + Number(p.valor || 0), 0).toFixed(2));
   const totalDinheiro = Number(
-    state.checkoutPayments
+    activePayments
       .filter((p) => (p.forma || "").toUpperCase() === "DINHEIRO")
       .reduce((a, p) => a + Number(p.valor || 0), 0)
       .toFixed(2)
@@ -2670,15 +2845,17 @@ async function submitCheckoutSale(e) {
     itens: state.cart.map((it) => ({
       produto_id: it.produto_id,
       descricao_avulsa: it.descricao_avulsa,
+      ...(it.produto_id === null
+        ? {
+            preco_unitario: it.preco_unitario,
+            ...(it.ncm_avulso ? { ncm_avulso: it.ncm_avulso } : {}),
+            ...(it.fiscal_group_id_avulso ? { fiscal_group_id_avulso: it.fiscal_group_id_avulso } : {}),
+          }
+        : {}),
       quantidade: it.quantidade,
-      ...(it.produto_id === null ? { preco_unitario: it.preco_unitario } : {}),
       desconto_item: it.desconto_item,
     })),
-    pagamentos: state.checkoutPayments.map((p) => ({
-      forma: p.forma,
-      valor: Number(p.valor),
-      parcelas: p.forma === "CREDITO" ? Number(p.parcelas || 1) : 1,
-    })),
+    pagamentos: activePayments,
   };
 
   const cpfNota = document.getElementById("ckCpfNota")?.value?.trim() || null;
@@ -2703,7 +2880,7 @@ async function submitCheckoutSale(e) {
       }
     }
     const cartSnapshot = state.cart.map((it) => ({ ...it }));
-    const paySnapshot = state.checkoutPayments.map((p) => ({ ...p }));
+    const paySnapshot = activePayments.map((p) => ({ ...p }));
     toast(msg, "ok");
     clearBalcaoCart();
     openPostSaleReceiptModal(sale, doc, cartSnapshot, paySnapshot);
@@ -2716,7 +2893,7 @@ async function submitCheckoutSale(e) {
         toast("Em modo offline, descontos de operador exigem autorização prévia do gerente. Remova o desconto ou reconecte.", "error");
         return;
       }
-      const formasTxt = state.checkoutPayments.map((p) => p.forma).join(" + ");
+      const formasTxt = activePayments.map((p) => p.forma).join(" + ");
       enqueueOfflineSale(
         { ...basePayload, data_offline: nowIso },
         {
@@ -2816,7 +2993,7 @@ async function loadRecentSalesDrawer() {
       .map(
         (s) => `<tr>
         <td>#${s.id}</td>
-        <td>${fmtDate(s.data).slice(11, 16)}</td>
+        <td style="font-size:12px;">${fmtDate(s.data)}</td>
         <td class="tabular"><strong>${fmtBRL(s.total)}</strong></td>
         <td><span class="badge ${s.status === "CONCLUIDA" ? "badge-green" : "badge-red"}">${escapeHtml(s.status)}</span></td>
         <td>
@@ -2917,9 +3094,15 @@ function openMovementModal(tipo) {
       ${needsMgr ? `
       <div class="mgr-auth-box" style="margin-bottom:12px;">
         <div style="font-weight:800;font-size:12.5px;margin-bottom:6px;">Autorização do Gerente para Sangria</div>
-        <div class="field" style="margin-bottom:8px;">
-          <label>💳 Cartão do Gerente (bipe no leitor)</label>
-          <input id="cmMgrCard" type="password" autocomplete="off" placeholder="Passe o cartão do gerente ou use login/senha abaixo" />
+        <div class="form-row" style="margin-bottom:8px;">
+          <div class="field" style="flex:2;">
+            <label>💳 Cartão do Gerente (bipe no leitor)</label>
+            <input id="cmMgrCard" type="password" autocomplete="off" placeholder="Passe o cartão do gerente ou use login/senha abaixo" />
+          </div>
+          <div class="field" style="max-width:130px;">
+            <label>PIN (opcional)</label>
+            <input id="cmMgrPin" type="password" inputmode="numeric" maxlength="6" autocomplete="off" placeholder="4–6 dígitos" />
+          </div>
         </div>
         <div class="form-row">
           <div class="field"><label>🔑 Login Gerente</label><input id="cmMgrU" type="text" autocomplete="off" placeholder="opcional se usar cartão" /></div>
@@ -2938,6 +3121,7 @@ function openMovementModal(tipo) {
           valor: Number(document.getElementById("cmValor").value),
           motivo: document.getElementById("cmMotivo").value.trim(),
           manager_card_code: document.getElementById("cmMgrCard")?.value.trim() || null,
+          manager_pin: document.getElementById("cmMgrPin")?.value.trim() || null,
           manager_username: document.getElementById("cmMgrU")?.value.trim() || null,
           manager_password: document.getElementById("cmMgrP")?.value || null,
         }),
@@ -2950,22 +3134,49 @@ function openMovementModal(tipo) {
 
 function openCloseCashModal() {
   let pendingRecount = false;
+  let needsManagerClose = false;
   openModal(
     "Fechamento Cego de Caixa",
     `<div class="alert-box alert-warn">Conte o dinheiro físico na gaveta e informe o valor exato. Para operadores, a conferência da diferença fica restrita ao gerente/administrador.</div>
      <div id="ccRecountAlert" class="alert-box alert-danger hidden" style="margin-bottom:10px;"></div>
      <form id="closeCashForm">
       <div class="field" style="margin-bottom:12px;"><label>Valor contado na gaveta (R$)</label><input id="ccValor" type="number" step="0.01" min="0" required /></div>
+      <div id="ccManagerAuthBox" class="mgr-auth-box hidden" style="margin-bottom:12px;">
+        <div style="font-weight:800;font-size:12.5px;margin-bottom:6px;">Autorização do Gerente (divergência acima de R$ 50,00)</div>
+        <div class="muted" style="font-size:11.5px;margin-bottom:8px;">Sem revelar o saldo esperado. Bipe o crachá do gerente (com PIN se configurado) ou informe login e senha do gerente.</div>
+        <div class="form-row" style="margin-bottom:8px;">
+          <div class="field" style="flex:2;"><label>💳 Cartão do Gerente</label><input id="ccMgrCard" type="password" autocomplete="off" placeholder="Passe o crachá do gerente" /></div>
+          <div class="field" style="max-width:130px;"><label>PIN (se configurado)</label><input id="ccMgrPin" type="password" inputmode="numeric" maxlength="6" autocomplete="off" placeholder="4–6 dígitos" /></div>
+        </div>
+        <div class="form-row">
+          <div class="field"><label>🔑 Login Gerente</label><input id="ccMgrUser" type="text" autocomplete="off" placeholder="gerente" /></div>
+          <div class="field"><label>Senha Gerente</label><input id="ccMgrPass" type="password" autocomplete="off" /></div>
+        </div>
+      </div>
       <button type="submit" id="ccSubmitBtn" class="btn btn-primary btn-block">Encerrar Sessão &amp; Conferir</button>
     </form>`
   );
   document.getElementById("closeCashForm").addEventListener("submit", async (e) => {
     e.preventDefault();
     const val = Number(document.getElementById("ccValor").value);
+    const payload = { valor_contado: val, confirmar_diferenca: pendingRecount };
+    if (needsManagerClose) {
+      const c = document.getElementById("ccMgrCard")?.value.trim() || "";
+      const pin = document.getElementById("ccMgrPin")?.value.trim() || "";
+      const u = document.getElementById("ccMgrUser")?.value.trim() || "";
+      const p = document.getElementById("ccMgrPass")?.value || "";
+      if (c) {
+        payload.manager_card_code = c;
+        if (pin) payload.manager_pin = pin;
+      } else if (u && p) {
+        payload.manager_username = u;
+        payload.manager_password = p;
+      }
+    }
     try {
       const res = await api("/caixa/fechar", {
         method: "POST",
-        body: JSON.stringify({ valor_contado: val, confirmar_diferenca: pendingRecount }),
+        body: JSON.stringify(payload),
       });
       await refreshCashSession();
       if (res.fechamento_cego || res.valor_esperado === null) {
@@ -2989,7 +3200,7 @@ function openCloseCashModal() {
           `<div class="grid-3" style="margin-bottom:12px;">
             <div class="kpi"><div class="kpi-label">Esperado</div><div class="kpi-val tabular">${fmtBRL(res.valor_esperado)}</div></div>
             <div class="kpi"><div class="kpi-label">Contado</div><div class="kpi-val tabular">${fmtBRL(res.valor_contado)}</div></div>
-            <div class="kpi"><div class="kpi-label">Diferença</div><div class="kpi-val tabular" style="color:${res.diferenca === 0 ? "var(--success)" : "var(--danger)"};">${fmtBRL(res.diferenca)}</div></div>
+            <div class="kpi"><div class="kpi-label">Diferença</div><div class="kpi-val tabular" style="color:${res.diferenca === 0 ? "var(--success)" : res.diferenca < 0 ? "var(--danger)" : "var(--warning)"};">${fmtBRL(res.diferenca)}</div></div>
           </div>
           <p class="muted">Total vendas: <strong>${fmtBRL(res.total_vendas)}</strong> (${res.quantidade_vendas} vendas) · Suprimentos: ${fmtBRL(res.total_suprimentos)} · Sangrias: ${fmtBRL(res.total_sangrias)}</p>`
         );
@@ -3001,11 +3212,24 @@ function openCloseCashModal() {
         const box = document.getElementById("ccRecountAlert");
         const btn = document.getElementById("ccSubmitBtn");
         if (box) {
-          box.textContent = err.message + " Confira as cédulas novamente e clique abaixo para confirmar o fechamento.";
+          box.textContent = err.message + " Confira as cédulas novamente e clique abaixo para prosseguir.";
           box.classList.remove("hidden");
         }
         if (btn) btn.textContent = "Confirmar fechamento após recontagem";
         document.getElementById("ccValor")?.select();
+      } else if (err.status === 403 && (pendingRecount || /gerente|autoriza|fechamento cego|diverg/i.test(err.message || ""))) {
+        pendingRecount = true;
+        needsManagerClose = true;
+        const box = document.getElementById("ccRecountAlert");
+        const mgrBox = document.getElementById("ccManagerAuthBox");
+        const btn = document.getElementById("ccSubmitBtn");
+        if (box) {
+          box.textContent = err.message;
+          box.classList.remove("hidden");
+        }
+        if (mgrBox) mgrBox.classList.remove("hidden");
+        if (btn) btn.textContent = "Autorizar com Gerente e Fechar Caixa";
+        document.getElementById("ccMgrCard")?.focus();
       } else {
         toast(err.message, "error");
       }
@@ -3161,7 +3385,10 @@ function renderCmdKResults(q, remote = null) {
           { label: "⚡ Registrar Sangria / Suprimento", sub: "Ação rápida no Caixa", action: "closeCmdK();enterModule('balcao').then(()=>openMovementModal('sangria'));" },
         ]
       : []),
-    ...(canAccessTab("produtos") ? [{ label: "⚡ Cadastrar Novo Produto", sub: "Produtos", action: "goToGestaoTab('produtos');setTimeout(()=>openNewProductModal(),120);" }] : []),
+    ...(canAccessTab("produtos") && state.user?.role !== "CONTADOR" ? [{ label: "⚡ Cadastrar Novo Produto", sub: "Produtos", action: "goToGestaoTab('produtos');setTimeout(()=>openNewProductModal(),120);" }] : []),
+    ...(canAccessTab("produtos") ? [{ label: "⚡ Corrigir Produtos ST sem CEST", sub: "Produtos · Fiscal", action: "goToGestaoTab('produtos');setTimeout(()=>setProdutosFilter('sem_cest'),180);" }] : []),
+    ...(canAccessTab("tributacao") ? [{ label: "⚡ Consultar NCM (Cesta Básica / Monofásico / IBS-CBS)", sub: "Tributação", action: "goToGestaoTab('tributacao');setTimeout(()=>openNcmClassifierModal(),180);" }] : []),
+    ...(canAccessTab("tributacao") ? [{ label: "⚡ Apuração Mensal & Calendário de Guias", sub: "Tributação", action: "goToGestaoTab('tributacao');setTimeout(()=>switchTribSub('apuracao'),180);" }] : []),
     ...(canAccessTab("clientes") ? [{ label: "⚡ Cadastrar Novo Cliente", sub: "Clientes", action: "goToGestaoTab('clientes');setTimeout(()=>openNewCustomerModal(),120);" }] : []),
     ...(canAccessTab("entrada") ? [{ label: "⚡ Importar NF-e XML ou Planilha CSV", sub: "Entrada de NF-e", action: "goToGestaoTab('entrada');" }] : []),
     ...(canAccessTab("contador") ? [{ label: "⚡ Baixar Pacote ZIP do Contador", sub: "Contador", action: "goToGestaoTab('contador');setTimeout(()=>downloadAccountantZip(),200);" }] : []),
@@ -3223,6 +3450,10 @@ function renderCmdKResults(q, remote = null) {
 function selectCmdkProduct(idx) {
   const list = window._cmdkProducts || [];
   const p = list[idx];
+  state.produtosFilter = "todos";
+  document.querySelectorAll("#produtosFilterTabs .pill-tab").forEach((b) => {
+    b.classList.toggle("active", b.getAttribute("data-pfilter") === "todos");
+  });
   goToGestaoTab("produtos");
   const inp = document.getElementById("produtosSearch");
   if (inp && p) inp.value = p.nome || "";

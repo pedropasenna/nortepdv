@@ -76,6 +76,7 @@ class FiscalGroup(Base):
     st_recolhida: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     monofasico: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     aliquota_zero_pis_cofins: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    isencao_icms_simples: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     aliquota_icms: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     reducao_base_icms_pct: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     regime_alvo: Mapped[str] = mapped_column(String(30), nullable=False, default="SIMPLES")

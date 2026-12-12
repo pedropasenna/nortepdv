@@ -230,6 +230,16 @@ def close_or_update_accounting_period(
     if mes < 1 or mes > 12:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Mês deve estar entre 1 e 12.")
 
+    hoje = date.today()
+    if fechado and (ano, mes) >= (hoje.year, hoje.month):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"Não é possível fechar a competência {mes:02d}/{ano} antes do encerramento do mês "
+                f"(hoje é {hoje.strftime('%d/%m/%Y')}). Fechar o mês corrente bloquearia as vendas da loja."
+            ),
+        )
+
     rec = (
         db.query(AccountingPeriodClose)
         .filter(AccountingPeriodClose.ano == ano, AccountingPeriodClose.mes == mes)

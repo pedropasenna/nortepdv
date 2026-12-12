@@ -76,11 +76,13 @@ def _generate_access_key(
     *,
     uf: str = "SP",
     cnpj: str | None = None,
+    tp_emis: str = "1",
 ) -> str:
     now = datetime.now()
     c_uf = _UF_TO_CUF.get((uf or "SP").strip().upper(), "35")
     cnpj_digits = "".join(ch for ch in (cnpj or EMPRESA_CNPJ) if ch.isdigit()).zfill(14)[:14]
-    seed = f"{c_uf}{now.strftime('%y%m')}{cnpj_digits}{modelo}{str(serie).zfill(3)}{str(numero).zfill(9)}1"
+    tp_emis_dig = (str(tp_emis or "1").strip()[:1]) if str(tp_emis or "1").strip()[:1].isdigit() else "1"
+    seed = f"{c_uf}{now.strftime('%y%m')}{cnpj_digits}{modelo}{str(serie).zfill(3)}{str(numero).zfill(9)}{tp_emis_dig}"
     digest_num = str(int(hashlib.sha256(f"{seed}{now.timestamp()}".encode()).hexdigest()[:12], 16))
     raw_43 = (seed + digest_num)[:43]
     # Dígito verificador módulo 11 simplificado
@@ -103,13 +105,38 @@ class FiscalService:
         return not bool(self.token)
 
     def _next_number(self, db: Session, modelo: str, serie: int = 1) -> int:
-        last = (
+        """Retorna o próximo número sequencial de emissão sem saltar para inutilizações futuras isoladas,
+        respeitando intervalos completos [numero_inicial, numero] já inutilizados."""
+        last_issued = (
             db.query(FiscalDocument)
-            .filter(FiscalDocument.modelo == modelo, FiscalDocument.serie == serie)
+            .filter(
+                FiscalDocument.modelo == modelo,
+                FiscalDocument.serie == serie,
+                FiscalDocument.status != FiscalDocStatus.INUTILIZADO.value,
+            )
             .order_by(FiscalDocument.numero.desc())
             .first()
         )
-        return (last.numero + 1) if last else 1
+        candidate = (last_issued.numero + 1) if last_issued else 1
+        inut_ranges = (
+            db.query(FiscalDocument.numero_inicial, FiscalDocument.numero)
+            .filter(
+                FiscalDocument.modelo == modelo,
+                FiscalDocument.serie == serie,
+                FiscalDocument.status == FiscalDocStatus.INUTILIZADO.value,
+                FiscalDocument.numero >= candidate,
+            )
+            .all()
+        )
+        ranges = [(int(ini if ini is not None else fim), int(fim)) for ini, fim in inut_ranges]
+        changed = True
+        while changed:
+            changed = False
+            for ini, fim in ranges:
+                if ini <= candidate <= fim:
+                    candidate = fim + 1
+                    changed = True
+        return candidate
 
     def _resolve_base_url(self, db: Session) -> str:
         from app.services.settings_service import get_or_create_store_settings
@@ -165,8 +192,10 @@ class FiscalService:
 
         for idx, item in enumerate(active_items, start=1):
             prod = db.query(Product).filter(Product.id == item.produto_id).first()
-            fg = fg_map.get(prod.fiscal_group_id) if (prod and prod.fiscal_group_id) else None
-            ncm_val = (prod.ncm if prod and prod.ncm else "21069090")
+            fg_id_eff = getattr(item, "fiscal_group_id_avulso", None) or (prod.fiscal_group_id if prod else None)
+            fg = fg_map.get(fg_id_eff) if fg_id_eff else None
+            ncm_raw = getattr(item, "ncm_avulso", None) or (prod.ncm if prod and prod.ncm else "21069090")
+            ncm_val = "".join(c for c in str(ncm_raw) if c.isdigit()).zfill(8)[:8]
             ncm_prof = classify_ncm_tax_profile(ncm_val, regime=st.regime_tributario, uf=st.uf)
             cfop_val = (fg.cfop_padrao if fg and fg.cfop_padrao else ncm_prof.get("cfop_padrao") or "5102")
             icms_sit = (
@@ -179,6 +208,8 @@ class FiscalService:
                 if fg and fg.pis_cofins_cst
                 else (ncm_prof.get("pis_cofins_cst") or ("01" if regime_normal else "49"))
             )
+            if not regime_normal and pis_cst == "06" and not (fg.monofasico if fg else ncm_prof.get("monofasico")):
+                pis_cst = "49"
             origem_val = str(getattr(prod, "origem", None) or "0") if prod else "0"
             valor_bruto = round(item.preco_unitario * item.quantidade, 2)
             liq_item = max(0.0, round(valor_bruto - float(item.desconto_item or 0.0), 2))
@@ -337,20 +368,26 @@ class FiscalService:
         soma_vprod = 0.0
         soma_vdesc = 0.0
         soma_vicms = 0.0
+        soma_vtottrib = 0.0
 
         for idx, item in enumerate(active_items, start=1):
             prod = db.query(Product).filter(Product.id == item.produto_id).first()
             nome = escape(item.descricao_avulsa or (prod.nome if prod else f"Produto {item.produto_id}"))
-            ncm = escape("".join(c for c in (prod.ncm if prod and prod.ncm else "21069090") if c.isdigit()).zfill(8)[:8])
+            ncm_raw = getattr(item, "ncm_avulso", None) or (prod.ncm if prod and prod.ncm else "21069090")
+            ncm = escape("".join(c for c in str(ncm_raw) if c.isdigit()).zfill(8)[:8])
             cest = "".join(c for c in (prod.cest or "") if c.isdigit()) if prod and getattr(prod, "cest", None) else ""
             origem = escape(str(getattr(prod, "origem", "0") or "0")[:1])
             un = escape(prod.unidade if prod else "UN")
 
-            grp = groups_by_id.get(prod.fiscal_group_id) if (prod and prod.fiscal_group_id) else None
+            fg_id_eff = getattr(item, "fiscal_group_id_avulso", None) or (prod.fiscal_group_id if prod else None)
+            grp = groups_by_id.get(fg_id_eff) if fg_id_eff else None
             ncm_prof = classify_ncm_tax_profile(ncm, regime=st.regime_tributario, uf=st.uf)
             cfop = escape(grp.cfop_padrao if grp else ncm_prof["cfop_padrao"])
             csosn_cst = escape(grp.csosn_cst if grp else ncm_prof["csosn_cst"])
-            pis_cst = escape(grp.pis_cofins_cst if grp else ncm_prof["pis_cofins_cst"])
+            pis_cst_raw = grp.pis_cofins_cst if grp else ncm_prof["pis_cofins_cst"]
+            if not normal and pis_cst_raw == "06" and not (grp.monofasico if grp else ncm_prof["monofasico"]):
+                pis_cst_raw = "49"
+            pis_cst = escape(pis_cst_raw)
 
             vprod = round(item.preco_unitario * item.quantidade, 2)
             liq_item = round(max(0.0, vprod - float(item.desconto_item or 0.0)), 2)
@@ -369,6 +406,11 @@ class FiscalService:
 
             cest_xml = f"<CEST>{escape(cest)}</CEST>" if cest else ""
             vdesc_xml = f"<vDesc>{vdesc:.2f}</vDesc>" if vdesc > 0 else ""
+
+            # Estimativa aproximada de tributos (Lei 12.741/2012 - IBPT referência média varejo)
+            ibpt_pct = 0.095 if (ncm_prof.get("aliquota_zero_pis_cofins") or pis_cst == "06") else (0.315 if (grp and grp.monofasico) else 0.1845)
+            v_tot_trib_item = round(vnet * ibpt_pct, 2)
+            soma_vtottrib = round(soma_vtottrib + v_tot_trib_item, 2)
 
             if normal:
                 aliq_icms = float(grp.aliquota_icms if grp else ncm_prof["aliquota_icms"])
@@ -401,17 +443,20 @@ class FiscalService:
                     pis_xml = f"<PIS><PISNT><CST>{pis_cst}</CST></PISNT></PIS>"
                     cof_xml = f"<COFINS><COFINSNT><CST>{pis_cst}</CST></COFINSNT></COFINS>"
             else:
-                tag_sn = "ICMSSN500" if csosn_cst == "500" else ("ICMSSN400" if csosn_cst == "400" else "ICMSSN102")
+                # XSD NF-e 4.00: CSOSN 102/103/300/400 utilizam a tag <ICMSSN102> (não existe <ICMSSN400>)
+                tag_sn = "ICMSSN500" if csosn_cst == "500" else "ICMSSN102"
                 icms_xml = f"<ICMS><{tag_sn}><orig>{origem}</orig><CSOSN>{csosn_cst}</CSOSN></{tag_sn}></ICMS>"
                 pis_xml = f"<PIS><PISOutr><CST>{pis_cst}</CST><vBC>0.00</vBC><pPIS>0.00</pPIS><vPIS>0.00</vPIS></PISOutr></PIS>"
                 cof_xml = f"<COFINS><COFINSOutr><CST>{pis_cst}</CST><vBC>0.00</vBC><pCOFINS>0.00</pCOFINS><vCOFINS>0.00</vCOFINS></COFINSOutr></COFINS>"
 
             det_parts.append(
                 f"<det nItem=\"{idx}\"><prod>"
-                f"<cProd>{item.produto_id}</cProd><xProd>{nome}</xProd><NCM>{ncm}</NCM>{cest_xml}"
+                f"<cProd>{item.produto_id}</cProd><cEAN>SEM GTIN</cEAN><xProd>{nome}</xProd><NCM>{ncm}</NCM>{cest_xml}"
                 f"<CFOP>{cfop}</CFOP><uCom>{un}</uCom><qCom>{item.quantidade:.4f}</qCom>"
-                f"<vUnCom>{item.preco_unitario:.2f}</vUnCom><vProd>{vprod:.2f}</vProd>{vdesc_xml}"
-                f"</prod><imposto>{icms_xml}{pis_xml}{cof_xml}</imposto></det>"
+                f"<vUnCom>{item.preco_unitario:.2f}</vUnCom><vProd>{vprod:.2f}</vProd>"
+                f"<cEANTrib>SEM GTIN</cEANTrib><uTrib>{un}</uTrib><qTrib>{item.quantidade:.4f}</qTrib>"
+                f"<vUnTrib>{item.preco_unitario:.2f}</vUnTrib>{vdesc_xml}<indTot>1</indTot>"
+                f"</prod><imposto><vTotTrib>{v_tot_trib_item:.2f}</vTotTrib>{icms_xml}{pis_xml}{cof_xml}</imposto></det>"
             )
 
         vnf_calc = round(soma_vprod - soma_vdesc, 2)
@@ -433,8 +478,43 @@ class FiscalService:
 
         cnpj_emit = "".join(c for c in (st.cnpj or EMPRESA_CNPJ) if c.isdigit()).zfill(14)
         nome_emit = escape(st.razao_social or EMPRESA_NOME)
+        fant_emit = escape(st.nome_fantasia or st.razao_social or EMPRESA_NOME)
+        ie_digits = "".join(c for c in (st.inscricao_estadual or "") if c.isdigit()) or "000000000000"
+        uf_emit = escape((st.uf or "SP").strip().upper()[:2])
+        cidade_raw = (st.cidade_uf or "Sao Paulo/SP").split("/")[0].strip() or "Sao Paulo"
+        end_raw = (st.endereco or EMPRESA_ENDERECO).strip()
+        end_parts = [p.strip() for p in end_raw.split(",") if p.strip()]
+        xlgr = escape((end_parts[0] if end_parts else end_raw)[:60])
+        nro_part = end_parts[1].split("-")[0].strip() if len(end_parts) > 1 else "S/N"
+        nro = escape((nro_part or "S/N")[:10])
+        xbairro = escape((end_parts[1].split("-")[1].strip() if (len(end_parts) > 1 and "-" in end_parts[1]) else "Centro")[:40])
+        cmun_map = {"SP": "3550308", "RJ": "3304557", "MG": "3106200", "RS": "4314902", "PR": "4106902", "SC": "4205407", "BA": "2927408", "DF": "5300108"}
+        cmun = cmun_map.get(uf_emit, "3550308")
+        ender_emit_xml = (
+            f"<enderEmit><xLgr>{xlgr}</xLgr><nro>{nro}</nro><xBairro>{xbairro}</xBairro>"
+            f"<cMun>{cmun}</cMun><xMun>{escape(cidade_raw[:60])}</xMun><UF>{uf_emit}</UF><CEP>01001000</CEP></enderEmit>"
+        )
         crt = "3" if normal else "1"
         dh_emi = _now_brt_iso()
+
+        inf_supl_xml = ""
+        if modelo == "65":
+            csc_id_num = str(int("".join(c for c in (st.csc_id or "1") if c.isdigit()) or "1"))
+            csc_tok = (st.csc_token or "SIMULADORCSC").strip()
+            tp_amb_val = "1" if (st.focus_ambiente or "").strip().lower() == "producao" and not self.is_simulator else "2"
+            if str(tp_emis) == "9":
+                dia_emi = dh_emi[8:10]
+                dig_val_hex = hashlib.sha1(f"{chave}{vnf_calc:.2f}".encode("utf-8")).hexdigest().upper()
+                qr_params = f"{chave}|2|{tp_amb_val}|{dia_emi}|{vnf_calc:.2f}|{dig_val_hex}|{csc_id_num}"
+            else:
+                qr_params = f"{chave}|2|{tp_amb_val}|{csc_id_num}"
+            qr_hash = hashlib.sha1(f"{qr_params}{csc_tok}".encode("utf-8")).hexdigest().upper()
+            qr_url = f"https://www.homologacao.nfce.fazenda.sp.gov.br/NFCeConsultaPublica/Paginas/ConsultaQRCode.aspx?p={qr_params}|{qr_hash}"
+            url_chave = "https://www.homologacao.nfce.fazenda.sp.gov.br/NFCeConsultaPublica"
+            inf_supl_xml = (
+                f"\n  <infNFeSupl><qrCode><![CDATA[{qr_url}]]></qrCode>"
+                f"<urlChave>{url_chave}</urlChave></infNFeSupl>"
+            )
 
         xml_str = (
             '<?xml version="1.0" encoding="UTF-8"?>\n'
@@ -442,13 +522,16 @@ class FiscalService:
             f'  <NFe><infNFe Id="NFe{chave}" versao="4.00">\n'
             f"    <ide><mod>{modelo}</mod><serie>{serie}</serie><nNF>{numero}</nNF>"
             f"<dhEmi>{dh_emi}</dhEmi><tpEmis>{tp_emis}</tpEmis><tpAmb>2</tpAmb></ide>\n"
-            f"    <emit><CNPJ>{cnpj_emit}</CNPJ><xNome>{nome_emit}</xNome><CRT>{crt}</CRT></emit>\n"
+            f"    <emit><CNPJ>{cnpj_emit}</CNPJ><xNome>{nome_emit}</xNome><xFant>{fant_emit}</xFant>"
+            f"{ender_emit_xml}<IE>{escape(ie_digits)}</IE><CRT>{crt}</CRT></emit>\n"
             f"    {dest_xml}\n"
             f"    {''.join(det_parts)}\n"
             f"    <total><ICMSTot><vICMS>{soma_vicms:.2f}</vICMS><vProd>{soma_vprod:.2f}</vProd>"
-            f"<vDesc>{soma_vdesc:.2f}</vDesc><vNF>{vnf_calc:.2f}</vNF></ICMSTot></total>\n"
+            f"<vDesc>{soma_vdesc:.2f}</vDesc><vNF>{vnf_calc:.2f}</vNF><vTotTrib>{soma_vtottrib:.2f}</vTotTrib></ICMSTot></total>\n"
+            f"    <transp><modFrete>9</modFrete></transp>\n"
             f"    <pag>{''.join(pag_parts)}{troco_xml}</pag>\n"
-            f"  </infNFe></NFe>\n"
+            f"    <infAdic><infCpl>Valor aproximado dos tributos (Lei 12.741/2012): R$ {soma_vtottrib:.2f}</infCpl></infAdic>\n"
+            f"  </infNFe>{inf_supl_xml}</NFe>\n"
             f'  <protNFe versao="4.00"><infProt><chNFe>{chave}</chNFe><nProt>{protocolo}</nProt>'
             f"<cStat>100</cStat><xMotivo>Autorizado o uso (SIMULADOR LOCAL)</xMotivo></infProt></protNFe>\n"
             "</nfeProc>\n"
@@ -512,7 +595,8 @@ class FiscalService:
         pdf.set_font("Helvetica", "", 9)
         for item in [i for i in sale.items if not i.cancelado]:
             prod = db.query(Product).filter(Product.id == item.produto_id).first()
-            nome = _pdf_safe((prod.nome if prod else f"Produto #{item.produto_id}")[:40])
+            raw_nome = (item.descricao_avulsa or (prod.nome if prod else f"Produto #{item.produto_id}"))
+            nome = _pdf_safe(raw_nome[:40])
             sub = round(item.preco_unitario * item.quantidade - item.desconto_item, 2)
             pdf.cell(85, 6, nome, border=1)
             pdf.cell(20, 6, f"{item.quantidade:.2f}", border=1, align="R")
@@ -617,7 +701,7 @@ class FiscalService:
             )
         else:
             # Modo simulador local automático (gera XML completo validado e DANFE PDF locais)
-            chave = _generate_access_key(modelo_cod, serie_cfg, numero, uf=st.uf, cnpj=st.cnpj)
+            chave = _generate_access_key(modelo_cod, serie_cfg, numero, uf=st.uf, cnpj=st.cnpj, tp_emis=tp_emis)
             protocolo = f"SIM{datetime.now().strftime('%Y%m%d%H%M%S')}{numero:04d}"
             xml_path = self._generate_simulated_xml(
                 db=db,
@@ -754,7 +838,7 @@ class FiscalService:
         fiscal_id: int | None = None,
         ref: str | None = None,
         justificativa: str,
-        cancelar_venda: bool = False,
+        cancelar_venda: bool = True,
         user: User,
     ) -> FiscalDocument:
         if len(justificativa.strip()) < 15:
@@ -766,12 +850,36 @@ class FiscalService:
         doc = query.filter(FiscalDocument.id == fiscal_id).first() if fiscal_id else query.filter(FiscalDocument.ref == ref).first()
         if doc is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Documento fiscal não encontrado.")
-        if doc.status == FiscalDocStatus.CANCELADO.value:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Documento fiscal já está cancelado.")
+        if doc.status != FiscalDocStatus.AUTORIZADO.value:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Somente documentos com status AUTORIZADO podem ser cancelados (status atual: {doc.status}).",
+            )
 
         from app.services.payroll_service import assert_period_open
 
         assert_period_open(db, (doc.criado_em or datetime.now()).date(), "cancelamento de documento fiscal")
+
+        # Verifica se existe outro documento AUTORIZADO vinculado à mesma venda antes de cancelar a venda
+        outro_autorizado = None
+        if cancelar_venda and doc.sale_id is not None:
+            outro_autorizado = (
+                db.query(FiscalDocument)
+                .filter(
+                    FiscalDocument.sale_id == doc.sale_id,
+                    FiscalDocument.id != doc.id,
+                    FiscalDocument.status == FiscalDocStatus.AUTORIZADO.value,
+                )
+                .first()
+            )
+            if outro_autorizado is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=(
+                        f"A venda #{doc.sale_id} possui outra nota fiscal AUTORIZADA (#{outro_autorizado.numero}). "
+                        "Cancele todas as notas autorizadas antes de cancelar a venda."
+                    ),
+                )
 
         # Pré-valida o cancelamento da venda (trava mensal da venda + permissão) ANTES de cancelar na SEFAZ/Focus NFe
         sale_to_cancel = None
@@ -780,7 +888,7 @@ class FiscalService:
             if sale_to_cancel is not None and sale_to_cancel.status != SaleStatus.CANCELADA.value:
                 from app.services.cash_service import _assert_can_cancel_sale
 
-                _assert_can_cancel_sale(db, sale_to_cancel, user)
+                _assert_can_cancel_sale(db, sale_to_cancel, user, allow_fiscal_role=True)
 
         _, endpoint_slug = _normalize_model(doc.modelo)
         is_sim_doc = doc.modo in ("SIMULADOR", "CONTINGENCIA_OFFLINE") or (doc.protocolo or "").startswith("SIM")
@@ -797,28 +905,36 @@ class FiscalService:
             cancel_xml = XML_DIR / f"{doc.ref}_cancelamento.xml"
             cancel_xml.write_text(
                 f'<?xml version="1.0" encoding="UTF-8"?>\n'
-                f'<procEventoNFe><chNFe>{doc.chave_acesso}</chNFe><tpEvento>110111</tpEvento>'
+                f'<procEventoNFe><chNFe>{escape(doc.chave_acesso or "")}</chNFe><tpEvento>110111</tpEvento>'
                 f'<xJust>{escape(justificativa.strip())}</xJust><dhEvento>{_now_brt_iso()}</dhEvento></procEventoNFe>\n',
                 encoding="utf-8",
             )
 
+        # Commita imediatamente o status CANCELADO efetivado na SEFAZ para nunca dessincronizar se o estorno posterior falhar
         doc.status = FiscalDocStatus.CANCELADO.value
         doc.justificativa_cancelamento = justificativa.strip()
+        db.commit()
 
         venda_cancelada = False
+        erro_cancel_venda: str | None = None
         if cancelar_venda and doc.sale_id is not None:
             sale_obj = db.query(Sale).filter(Sale.id == doc.sale_id).first()
             if sale_obj is not None and sale_obj.status != SaleStatus.CANCELADA.value:
                 from app.services.cash_service import cancel_sale
 
-                cancel_sale(
-                    db,
-                    doc.sale_id,
-                    motivo=f"Cancelamento fiscal: {justificativa.strip()}",
-                    user=user,
-                    skip_fiscal_check=True,
-                )
-                venda_cancelada = True
+                try:
+                    cancel_sale(
+                        db,
+                        doc.sale_id,
+                        motivo=f"Cancelamento fiscal: {justificativa.strip()}",
+                        user=user,
+                        skip_fiscal_check=True,
+                    )
+                    venda_cancelada = True
+                except Exception as exc:
+                    db.rollback()
+                    erro_cancel_venda = str(exc)
+                    logger.error("NFC-e #%s cancelada na SEFAZ mas falha ao cancelar venda #%s: %s", doc.id, doc.sale_id, exc)
 
         log_audit(
             db,
@@ -828,12 +944,15 @@ class FiscalService:
                 "ref": doc.ref,
                 "justificativa": justificativa.strip(),
                 "venda_cancelada_junto": venda_cancelada,
+                "erro_cancelamento_venda": erro_cancel_venda,
             },
             user_id=user.id,
             username=user.username,
         )
         db.commit()
         db.refresh(doc)
+        doc.venda_cancelada_junto = venda_cancelada
+        doc.erro_cancelamento_venda = erro_cancel_venda
         return doc
 
     def consultar_situacao_sefaz(self, db: Session, doc_id: int, user: User) -> dict[str, Any]:
@@ -867,6 +986,7 @@ class FiscalService:
         numero_inicial: int,
         numero_final: int,
         justificativa: str,
+        confirmar_salto: bool = False,
         user: User,
     ) -> dict[str, Any]:
         if numero_final < numero_inicial:
@@ -877,35 +997,59 @@ class FiscalService:
                 detail="Justificativa de inutilização deve ter ao menos 15 caracteres.",
             )
         modelo_cod, endpoint_slug = _normalize_model(modelo)
+        # Alerta / trava de salto não contíguo: evita inutilizar nº 5000 por engano quando última nota é 76
+        last_issued = (
+            db.query(FiscalDocument)
+            .filter(
+                FiscalDocument.modelo == modelo_cod,
+                FiscalDocument.serie == serie,
+                FiscalDocument.status != FiscalDocStatus.INUTILIZADO.value,
+            )
+            .order_by(FiscalDocument.numero.desc())
+            .first()
+        )
+        ultimo_num = last_issued.numero if last_issued else 0
+        if numero_inicial > ultimo_num + 1 and not confirmar_salto:
+            lacuna = numero_inicial - (ultimo_num + 1)
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"Faixa fora da sequência: a última nota emitida na série {serie} é #{ultimo_num} "
+                    f"(próxima #{ultimo_num + 1}), e você solicitou inutilizar a partir de #{numero_inicial} "
+                    f"(deixando {lacuna} número(s) antes da faixa). Confirme explicitamente o salto se realmente deseja prosseguir."
+                ),
+            )
         from datetime import date as _date
         from app.services.payroll_service import assert_period_open
 
         assert_period_open(db, _date.today(), "inutilização de numeração fiscal")
 
-        # BLOQUEIO CRÍTICO SEFAZ: nunca permitir inutilizar número que já possui nota AUTORIZADA, CANCELADA ou já INUTILIZADA!
-        conflito = (
+        # BLOQUEIO CRÍTICO SEFAZ: nunca permitir inutilizar número que já possui nota AUTORIZADA, CANCELADA ou já INUTILIZADA (incluindo faixas [numero_inicial, numero])!
+        existing_docs = (
             db.query(FiscalDocument)
             .filter(
                 FiscalDocument.modelo == modelo_cod,
                 FiscalDocument.serie == serie,
-                FiscalDocument.numero >= numero_inicial,
-                FiscalDocument.numero <= numero_final,
                 FiscalDocument.status.in_([
                     FiscalDocStatus.AUTORIZADO.value,
                     FiscalDocStatus.CANCELADO.value,
                     FiscalDocStatus.INUTILIZADO.value,
                 ]),
             )
-            .first()
+            .all()
         )
-        if conflito is not None:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=(
-                    f"Inutilização bloqueada: o número {conflito.numero} (série {serie}, modelo {modelo_cod}) "
-                    f"já possui documento com status '{conflito.status}'. A SEFAZ não permite inutilizar numeração já utilizada."
-                ),
-            )
+        for ex in existing_docs:
+            ex_ini = int(ex.numero_inicial if ex.numero_inicial is not None else ex.numero)
+            ex_fim = int(ex.numero)
+            if not (numero_final < ex_ini or numero_inicial > ex_fim):
+                overlap_num = max(numero_inicial, ex_ini)
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=(
+                        f"Inutilização bloqueada: o número {overlap_num} (série {serie}, modelo {modelo_cod}) "
+                        f"já possui documento com status '{ex.status}'. A SEFAZ não permite inutilizar numeração já utilizada."
+                    ),
+                )
         # Também alerta se for rejeição 539 (duplicidade já existente na SEFAZ)
         erro_539 = (
             db.query(FiscalDocument)
@@ -972,6 +1116,7 @@ class FiscalService:
             sale_id=None,
             ref=ref,
             modelo=modelo_cod,
+            numero_inicial=numero_inicial,
             numero=numero_final,
             serie=serie,
             status=FiscalDocStatus.INUTILIZADO.value,

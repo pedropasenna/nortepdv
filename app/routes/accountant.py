@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import date
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
@@ -15,6 +15,7 @@ from app.models.user import User
 from app.services.accountant_service import (
     build_monthly_accountant_zip,
     calculate_inventory_book,
+    reconcile_external_card_pix_statement,
     render_inventory_csv,
     render_inventory_pdf,
     render_livro_caixa_csv,
@@ -130,6 +131,62 @@ def get_cruzamento_cartao_pix_notas(
     return get_card_pix_fiscal_reconciliation(db, ano=ano, mes=mes)
 
 
+@router.post("/cruzamento-fiscal/extrato")
+@require_permission("CONTADOR")
+async def post_cruzamento_extrato_externo(
+    request: Request,
+    ano: int = Query(default_factory=lambda: date.today().year, ge=2000, le=2100),
+    mes: int = Query(default_factory=lambda: date.today().month, ge=1, le=12),
+    fonte: str = Query(default="ADQUIRENTE", max_length=40),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Importa CSV de extrato de adquirente/maquininha ou PIX (data;meio;valor) para conciliação externa DIMP."""
+    content_type = (request.headers.get("content-type") or "").lower()
+    max_bytes = 5 * 1024 * 1024
+
+    async def _read_bounded_body() -> bytes:
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in request.stream():
+            total += len(chunk)
+            if total > max_bytes:
+                raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="Arquivo excede 5 MB.")
+            chunks.append(chunk)
+        return b"".join(chunks)
+
+    if "multipart/form-data" in content_type:
+        cl_header = request.headers.get("content-length")
+        if cl_header:
+            try:
+                if int(cl_header) > max_bytes + 256 * 1024:
+                    raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="Arquivo excede 5 MB.")
+            except ValueError:
+                pass
+        form = await request.form()
+        upload = form.get("file") or form.get("csv")
+        if upload is None:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Envie o arquivo CSV no campo 'file'.")
+        raw = await upload.read(max_bytes + 1) if hasattr(upload, "read") else str(upload).encode("utf-8")
+        if len(raw) > max_bytes:
+            raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="Arquivo excede 5 MB.")
+    elif "application/json" in content_type:
+        raw_body = await _read_bounded_body()
+        try:
+            import json as _json
+            body = _json.loads(raw_body.decode("utf-8"))
+        except Exception as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="JSON inválido.") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Corpo JSON deve ser um objeto com 'csv_content'.")
+        raw = str(body.get("csv_content") or "").encode("utf-8")
+    else:
+        raw = await _read_bounded_body()
+    if len(raw) > max_bytes:
+        raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="Arquivo excede 5 MB.")
+    return reconcile_external_card_pix_statement(db, csv_bytes=raw, ano=ano, mes=mes, fonte=fonte)
+
+
 class AccountingCloseRequest(BaseModel):
     model_config = ConfigDict(allow_inf_nan=False)
 
@@ -153,7 +210,7 @@ def list_fechamentos(
         .limit(24)
         .all()
     )
-    return [serialize_period_close(r) for r in rows]
+    return [serialize_period_close(r, db=db) for r in rows]
 
 
 @router.post("/fechamento-mes")

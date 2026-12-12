@@ -144,6 +144,7 @@ def post_fiscal_inutilizar(
         numero_inicial=payload.numero_inicial,
         numero_final=payload.numero_final,
         justificativa=payload.justificativa,
+        confirmar_salto=payload.confirmar_salto,
         user=current_user,
     )
 

@@ -362,35 +362,52 @@ def get_expiry_summary(
     dinheiro_em_risco = 0.0
     volta_com_promocao = 0.0
     rows: list[dict[str, Any]] = []
+    consumed_demand_by_prod: dict[int, float] = {}
 
     for b in batches:
         prod = b.product
         dias_rest = (b.data_validade - hoje).days
         custo_unit = b.custo_unitario if b.custo_unitario > 0 else prod.custo_atual
-        valor_risco = round(b.quantidade * custo_unit, 2)
-        dinheiro_em_risco = round(dinheiro_em_risco + valor_risco, 2)
-
+        valor_total_lote = round(b.quantidade * custo_unit, 2)
         vencido = dias_rest < 0
         if vencido:
             ja_vencidos += 1
 
         venda_media_dia = daily_velocity.get(prod.id, 0.0)
-        dias_uteis_venda = max(1, dias_rest + 1) if not vencido else 0
-        qtd_vendavel_est = round(min(b.quantidade, venda_media_dia * dias_uteis_venda), 3) if not vencido else 0.0
+        # Avalia se o lote é não-vendável (vencido ou DESCARTAR) ANTES de consumir demanda acumulada de lotes ATIVOS
+        is_descarte_lote = vencido or (b.status == BatchStatus.DESCARTAR.value) or (prod.tipo_produto == ProductType.PREPARO.value and dias_rest <= PREPARO_DIAS_DESCARTE)
+        dias_uteis_venda = max(1, dias_rest + 1) if not is_descarte_lote else 0
+        demanda_acum_ate_vencer = venda_media_dia * dias_uteis_venda
+        demanda_ja_consumida = consumed_demand_by_prod.get(prod.id, 0.0)
+        demanda_disponivel_lote = max(0.0, demanda_acum_ate_vencer - demanda_ja_consumida)
+        qtd_vendavel_est = round(min(b.quantidade, demanda_disponivel_lote), 3) if not is_descarte_lote else 0.0
+        if not is_descarte_lote:
+            consumed_demand_by_prod[prod.id] = round(demanda_ja_consumida + qtd_vendavel_est, 4)
         qtd_sobra_est = round(max(0.0, b.quantidade - qtd_vendavel_est), 3)
         ultimo_dia = dias_rest == 0
 
+        # Dinheiro em risco REAL: apenas a quantidade que tende a sobrar (ou o lote todo se vencido / DESCARTAR)
+        qtd_em_risco = b.quantidade if is_descarte_lote else qtd_sobra_est
+        valor_risco = round(qtd_em_risco * custo_unit, 2)
+        dinheiro_em_risco = round(dinheiro_em_risco + valor_risco, 2)
+
         pode_promo = (not vencido) and (prod.tipo_produto == ProductType.CONSUMO_IMEDIATO.value) and (b.status != BatchStatus.DESCARTAR.value)
         sobra_pct = (qtd_sobra_est / b.quantidade) if b.quantidade > 0 else 0.0
-        precisa_promocao = pode_promo and (
+        promocao_desnecessaria = bool(
             b.promocao_ativa
+            and not vencido
+            and qtd_sobra_est <= 0
+            and (b.preco_promocional is not None and b.preco_promocional < custo_unit)
+        )
+        precisa_promocao = pode_promo and (
+            (b.promocao_ativa and not promocao_desnecessaria)
             or (venda_media_dia <= 0 and dias_rest <= 5)
             or (qtd_sobra_est > 0 and sobra_pct >= 0.15)
         )
         if pode_promo:
             if b.preco_promocional is not None and b.promocao_ativa:
-                preco_sugerido = round(b.preco_promocional, 2)
-                acao = "PROMOCAO"
+                preco_sugerido = round(prod.preco_venda, 2) if promocao_desnecessaria else round(b.preco_promocional, 2)
+                acao = "ENCERRAR_PROMO" if promocao_desnecessaria else "PROMOCAO"
             elif precisa_promocao:
                 # Só sugere desconto proporcional à sobra, com piso no custo (exceto último dia com sobra relevante)
                 piso_custo = round(max(custo_unit, calculate_promo_price(custo_unit, prod.fator_piso)), 2)
@@ -405,7 +422,7 @@ def get_expiry_summary(
                 # Tende a escoar normalmente (ou sobra irrisória < 15%): não sugerir queima!
                 preco_sugerido = round(prod.preco_venda, 2)
                 acao = "ACOMPANHAR"
-            volta_lote = round(b.quantidade * preco_sugerido, 2)
+            volta_lote = round(qtd_em_risco * preco_sugerido, 2) if qtd_em_risco > 0 else 0.0
             if acao == "PROMOCAO":
                 volta_com_promocao = round(volta_com_promocao + volta_lote, 2)
         else:
@@ -415,6 +432,11 @@ def get_expiry_summary(
 
         if vencido:
             alerta_giro = "Lote vencido — venda bloqueada no caixa; confirme o descarte."
+        elif promocao_desnecessaria:
+            alerta_giro = (
+                f"⚠ Promoção ativa abaixo do custo (R$ {b.preco_promocional:.2f} < custo R$ {custo_unit:.2f}) "
+                f"em lote que tende a escoar (~{venda_media_dia:g} {prod.unidade}/dia). Encerre a promoção para evitar prejuízo."
+            )
         elif venda_media_dia <= 0:
             alerta_giro = f"Sem histórico de venda nos últimos 30d ({b.quantidade:g} {prod.unidade} em risco)."
         elif qtd_sobra_est > 0:
@@ -441,6 +463,7 @@ def get_expiry_summary(
                 "ultimo_dia_abaixo_custo": ultimo_dia and pode_promo,
                 "status": b.status,
                 "custo_unitario": round(custo_unit, 2),
+                "valor_total_lote": valor_total_lote,
                 "valor_em_risco": valor_risco,
                 "preco_venda": round(prod.preco_venda, 2),
                 "preco_promocional": round(b.preco_promocional, 2) if b.preco_promocional is not None else None,
@@ -451,6 +474,7 @@ def get_expiry_summary(
                 "qtd_sobra_estimada": qtd_sobra_est,
                 "alerta_giro": alerta_giro,
                 "promocao_ativa": b.promocao_ativa,
+                "promocao_desnecessaria": promocao_desnecessaria,
                 "pode_promocao": pode_promo,
                 "acao_sugerida": acao,
             }
@@ -535,5 +559,46 @@ def apply_batch_promotion(
         "preco_promocional": novo_preco,
         "piso_sugerido": piso,
         "abaixo_piso": novo_preco < piso,
+        "status": batch.status,
+    }
+
+
+def deactivate_batch_promotion(
+    db: Session,
+    batch_id: int,
+    *,
+    user_id: int | None = None,
+    username: str | None = None,
+) -> dict[str, Any]:
+    """Encerra a promoção de validade de um lote, restaurando o preço normal do produto."""
+    batch = db.query(Batch).filter(Batch.id == batch_id).first()
+    if batch is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Lote não encontrado.")
+    product = batch.product
+    batch.promocao_ativa = False
+    batch.preco_promocional = None
+    batch.data_fim_promocao = datetime.now()
+    if batch.status == BatchStatus.PROMOCAO.value and batch.quantidade > 0:
+        batch.status = BatchStatus.DESCARTAR.value if batch.data_validade < date.today() else BatchStatus.ATIVO.value
+    sync_product_promo_price(db, product)
+    log_audit(
+        db,
+        acao="DESATIVAR_PROMOCAO_LOTE",
+        detalhes={
+            "batch_id": batch.id,
+            "codigo_lote": batch.codigo_lote,
+            "produto_id": product.id,
+            "produto_nome": product.nome,
+        },
+        user_id=user_id,
+        username=username,
+    )
+    db.commit()
+    db.refresh(batch)
+    return {
+        "batch_id": batch.id,
+        "produto_id": product.id,
+        "promocao_ativa": False,
+        "preco_venda": product.preco_venda,
         "status": batch.status,
     }
