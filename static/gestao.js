@@ -1288,10 +1288,11 @@ async function loadDre() {
         : "";
     }
 
+    const despOp = Number(r.despesas_operacionais_total ?? Math.max(0, (r.despesas_total || 0) - (r.custo_folha_total || 0) - (r.perdas_validade || 0)));
     document.getElementById("dreKpis").innerHTML = `
       <div class="kpi"><div class="kpi-label">Receita Bruta</div><div class="kpi-val tabular">${fmtBRL(r.receita_total)}</div><div class="kpi-desc">${r.quantidade_vendas} venda(s) · Líquida: ${fmtBRL(r.receita_liquida ?? (r.receita_total - r.impostos))}</div></div>
       <div class="kpi"><div class="kpi-label">Lucro Bruto</div><div class="kpi-val tabular">${fmtBRL(r.lucro_bruto)}</div><div class="kpi-desc">CMV: ${fmtBRL(r.cmv)} · Margem bruta: ${r.margem_bruta_pct}%</div></div>
-      <div class="kpi"><div class="kpi-label">Desp. + Folha + Perdas</div><div class="kpi-val tabular">${fmtBRL(r.despesas_total + (r.custo_folha_total || 0) + (r.perdas_validade || 0))}</div><div class="kpi-desc">Desp.: ${fmtBRL(r.despesas_total)} · Folha: ${fmtBRL(r.custo_folha_total || 0)} · Perdas: ${fmtBRL(r.perdas_validade || 0)}</div></div>
+      <div class="kpi"><div class="kpi-label">Desp. + Folha + Perdas</div><div class="kpi-val tabular">${fmtBRL(r.despesas_total)}</div><div class="kpi-desc">Desp. Op.: ${fmtBRL(despOp)} · Folha: ${fmtBRL(r.custo_folha_total || 0)} · Perdas: ${fmtBRL(r.perdas_validade || 0)}</div></div>
       <div class="kpi"><div class="kpi-label">Lucro Líquido ${fech.fechado ? "🔒" : ""}</div><div class="kpi-val tabular" style="color:${r.lucro_liquido >= 0 ? "var(--success)" : "var(--danger)"};">${fmtBRL(r.lucro_liquido)}</div><div class="kpi-desc">Margem líquida: ${r.margem_liquida_pct}% ${r.ajuste_contador ? `· Ajuste cont.: ${fmtBRL(r.ajuste_contador)}` : ""}</div></div>
     `;
 
